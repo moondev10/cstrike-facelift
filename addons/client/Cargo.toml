@@ -1,0 +1,39 @@
+[package]
+name = "cstrike-facelift"
+description = "The game with the facelift's plugins built in (the CS2 layer, the net graph, the texture upscaler), and the CS2 layer's offline shots"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cstrike-game"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+glam.workspace = true
+log.workspace = true
+wgpu.workspace = true
+rfd.workspace = true
+game = { package = "cstrike-game", git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+cs-plugin.workspace = true
+gs-assets.workspace = true
+gs-render.workspace = true
+cs2-assets.workspace = true
+cs2-goldsrc.workspace = true
+cs2-items.workspace = true
+cs2-level.workspace = true
+cs2-models.workspace = true
+cs2-particles.workspace = true
+cs2-plugin.workspace = true
+cs2-render.workspace = true
+csgo-netgraph.workspace = true
+texture-upscale.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[lints]
+workspace = true

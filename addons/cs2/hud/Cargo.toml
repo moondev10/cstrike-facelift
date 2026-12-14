@@ -1,0 +1,19 @@
+[package]
+name = "cs2-hud"
+description = "Counter-Strike 2's HUD as a Panorama document of the installed game's HUD layouts, driven by the engine's HUD state instead of its scripts"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs2-assets.workspace = true
+cs2-panorama.workspace = true
+log.workspace = true
+# The radar's map.
+tiny-skia.workspace = true
+# hudshot's output, and the original's overviews (8-bit BMPs) it puts under the radar.
+image = { workspace = true, features = ["bmp", "tga"] }
+
+[lints]
+workspace = true

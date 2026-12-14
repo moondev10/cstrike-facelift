@@ -1,0 +1,24 @@
+[package]
+name = "cs2-panorama"
+description = "Panorama, Counter-Strike 2's UI framework, from the installed game's files (layouts, style sheets, images, fonts): documents laid out and painted on the CPU, driven by code instead of the game's scripts"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+cs2-assets.workspace = true
+cs2-particles.workspace = true
+cs2-render.workspace = true
+fontdue.workspace = true
+gs-common.workspace = true
+kurbo.workspace = true
+log.workspace = true
+# Offline drawing (tools): a device without a window.
+pollster.workspace = true
+tiny-skia.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

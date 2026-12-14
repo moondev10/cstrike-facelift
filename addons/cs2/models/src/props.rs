@@ -1,0 +1,52 @@
+//! CS2 models drawn as they are (unposed: their bind pose) in the world, where the caller
+//! places them: a particle system's models (`C_OP_RenderModels`: the shells a gun ejects).
+
+use std::sync::Arc;
+
+use cs2_render::models::{Placement, Weather};
+use glam::{Mat4, Vec3};
+use gs_render::LayerDraw;
+
+use crate::loader::Want;
+use crate::Layer;
+
+/// Particle models cast no shadows [INFERENCE: C_OP_RenderModels' m_bCastShadows off].
+/// A model to draw: its path in CS2's package and its placement (model space into the world).
+pub struct Prop<'a> {
+    pub model: &'a str,
+    pub transform: Mat4,
+}
+
+/// The frame's models, seen through `view_proj` from `eye`, lit by `light`.
+pub struct PropsFrame<'a> {
+    pub props: &'a [Prop<'a>],
+    pub view_proj: Mat4,
+    pub eye: Vec3,
+    pub light: cs2_render::models::Light,
+}
+
+impl Layer {
+    /// The frame's models, each asked for at its first draw and drawn once it is loaded; one
+    /// that cannot be loaded is left out.
+    pub fn props(&mut self, device: &wgpu::Device, f: &PropsFrame) -> Option<Arc<dyn LayerDraw>> {
+        self.collect();
+        let mut draws = Vec::new();
+        let mut ao = Vec::new();
+        for p in f.props {
+            if !self.props.contains_key(p.model) {
+                self.ask(Want::Prop(p.model.to_owned()));
+            }
+            let Some(Some(model)) = self.props.get(p.model) else { continue };
+            let at = Placement { view_proj: f.view_proj, transform: p.transform, eye: f.eye, light: f.light, weather: Weather::default(), view_model: false, legs: None, opacity: 1.0 };
+            // In its bind pose every bone's skinning matrix is the identity.
+            let bytes = model.pose(&at, &vec![Mat4::IDENTITY; model.bones.len().max(1)]);
+            // Unposed: every bone at its bind pose under the model's place.
+            ao.extend(model.ao_object(&[], p.transform));
+            if self.prop_instances.len() <= draws.len() {
+                self.prop_instances.push(Arc::new(self.pipeline.instance(device, "cs2 prop")));
+            }
+            draws.push((Arc::clone(&self.prop_instances[draws.len()]), Arc::clone(model), bytes));
+        }
+        (!draws.is_empty()).then(|| cs2_goldsrc::layer(Arc::new(cs2_render::models::Pipeline::no_shadows(self.pipeline.draw_instances(draws)).with_ao(ao))))
+    }
+}

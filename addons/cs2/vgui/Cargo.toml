@@ -1,0 +1,19 @@
+[package]
+name = "cs2-vgui"
+description = "Counter-Strike 2's look for the original's game UI (VGUI2: main menu, options, server browser, console): the engine scheme in CS2's colours and Stratum2, the control icons drawn anew, and a skin of flat rounded controls"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs2-assets.workspace = true
+# Panorama's vector images (the title bars' logo).
+cs2-panorama.workspace = true
+gs-fs.workspace = true
+gs-vgui.workspace = true
+log.workspace = true
+tiny-skia.workspace = true
+
+[lints]
+workspace = true

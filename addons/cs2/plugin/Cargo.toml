@@ -1,0 +1,34 @@
+[package]
+name = "cs2-plugin"
+description = "The CS2 layer as a plugin of the game: its parts (CS2's models, world, effects, HUD, menus, sounds and game UI look, each a crate of its own) wired to what the game tells its plugins"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-client.workspace = true
+cs-plugin.workspace = true
+cs2-effects.workspace = true
+cs2-frontend.workspace = true
+cs2-gamehud.workspace = true
+cs2-goldsrc.workspace = true
+cs2-items.workspace = true
+cs2-level.workspace = true
+cs2-menu.workspace = true
+cs2-models.workspace = true
+cs2-render.workspace = true
+cs2-sound.workspace = true
+cs2-vgui.workspace = true
+gs-assets.workspace = true
+gs-console.workspace = true
+gs-draw.workspace = true
+gs-fs.workspace = true
+gs-render.workspace = true
+gs-vgui.workspace = true
+log.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

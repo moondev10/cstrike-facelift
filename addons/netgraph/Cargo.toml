@@ -1,0 +1,15 @@
+[package]
+name = "csgo-netgraph"
+description = "CS:GO's net_graph as an addon of the game: the engine's net graph drawn as CS:GO's CNetGraphPanel draws it, with its fonts, colours, layout and cvars"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-plugin.workspace = true
+gs-console.workspace = true
+gs-draw.workspace = true
+
+[lints]
+workspace = true

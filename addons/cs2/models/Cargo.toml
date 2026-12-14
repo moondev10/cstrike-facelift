@@ -1,0 +1,23 @@
+[package]
+name = "cs2-models"
+description = "CS2's models over the engine's: the view model with CS2's arms and animation, the teams' agents on the players, CS2's weapons in the world, the main menu's agent"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-client.workspace = true
+cs2-anim.workspace = true
+cs2-assets.workspace = true
+cs2-goldsrc.workspace = true
+cs2-items.workspace = true
+cs2-render.workspace = true
+glam.workspace = true
+gs-render.workspace = true
+gs-studio.workspace = true
+log.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

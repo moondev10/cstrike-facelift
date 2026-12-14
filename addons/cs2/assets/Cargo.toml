@@ -1,0 +1,28 @@
+[package]
+name = "cs2-assets"
+description = "Reads Counter-Strike 2's installed files: VPK archives, Source 2 resources, KV3, meshes, textures, materials, skeletons and animation clips"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Panorama's `.uifont` packages.
+aes.workspace = true
+glam.workspace = true
+# cs2dump's previews.
+image.workspace = true
+# The game's FFmpeg, for Panorama's videos.
+libloading.workspace = true
+log.workspace = true
+lz4_flex.workspace = true
+nanomp3-core.workspace = true
+ruzstd.workspace = true
+texture2ddecoder.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[lints]
+workspace = true

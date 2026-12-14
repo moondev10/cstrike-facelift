@@ -1,0 +1,15 @@
+[package]
+name = "cs2-goldsrc"
+description = "CS2's drawing over the GoldSrc engine: cs2-render's draws as the engine's frame layers, CS2's post-processing as its high-range resolve"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs2-render.workspace = true
+gs-render.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

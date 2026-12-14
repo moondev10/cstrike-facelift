@@ -1,0 +1,16 @@
+[package]
+name = "cs2-audio"
+description = "CS2's audio, read from the installed CS2: its sound events as the csgo_mega stack plays them, its mixer's groups and layers, its voice and main mix graphs (vmix: filters, reverbs, dynamics), Steam Audio's HRTF, and the voices mixed into a stream"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs2-assets.workspace = true
+# CS2's Steam Audio (phonon.dll), loaded at run time.
+libloading.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

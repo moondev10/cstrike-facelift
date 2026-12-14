@@ -1,0 +1,113 @@
+[workspace]
+resolver = "3"
+members = ["addons/cs2/*", "addons/upscale", "addons/netgraph", "addons/launcher", "addons/client"]
+# The CS2 layer's WGSL is not a crate.
+exclude = ["addons/cs2/shaders"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.96"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+# The game (cstrike_rust), at the commit these addons are built against.
+cs-client = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+cs-plugin = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-assets = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-common = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-console = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-draw = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-formats = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-fs = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-render = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-serverquery = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-sound = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-steam = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-studio = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-vgui = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+gs-world = { git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+
+csgo-netgraph = { path = "addons/netgraph" }
+texture-upscale = { path = "addons/upscale" }
+cs2-anim = { path = "addons/cs2/anim" }
+cs2-assets = { path = "addons/cs2/assets" }
+cs2-audio = { path = "addons/cs2/audio" }
+cs2-effects = { path = "addons/cs2/effects" }
+cs2-frontend = { path = "addons/cs2/frontend" }
+cs2-gamehud = { path = "addons/cs2/gamehud" }
+cs2-goldsrc = { path = "addons/cs2/goldsrc" }
+cs2-sound = { path = "addons/cs2/sound" }
+cs2-hud = { path = "addons/cs2/hud" }
+cs2-panorama = { path = "addons/cs2/panorama" }
+cs2-particles = { path = "addons/cs2/particles" }
+cs2-items = { path = "addons/cs2/items" }
+cs2-level = { path = "addons/cs2/level" }
+cs2-menu = { path = "addons/cs2/menu" }
+cs2-models = { path = "addons/cs2/models" }
+cs2-plugin = { path = "addons/cs2/plugin" }
+cs2-render = { path = "addons/cs2/render" }
+cs2-screen = { path = "addons/cs2/screen" }
+cs2-vgui = { path = "addons/cs2/vgui" }
+
+anyhow = "1.0"
+arboard = { version = "3.6", default-features = false }
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+# Links the icon resource into the executable.
+embed-resource = "3.0"
+env_logger = "0.11"
+fontdue = "0.9"
+glam = { version = "0.34", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libloading = "0.8"
+log = "0.4"
+# Layer III only, like Miles' mssmp3.asi.
+nanomp3-core = { version = "0.2", default-features = false, features = ["wide"] }
+pollster = "1.0"
+thiserror = "2.0"
+wgpu = "30.0"
+winit = "0.30"
+# CS2 resources (cs2-assets): KV3 and texture mip LZ4, KV3 and mesh zstd, BCn texture blocks.
+lz4_flex = "0.14"
+ruzstd = "0.9"
+texture2ddecoder = "0.1"
+# Panorama (cs2-panorama): its fonts are AES-encrypted (cs2-assets), panels are drawn on the
+# CPU, SVG paths parsed.
+aes = "0.8"
+tiny-skia = "0.11"
+kurbo = "0.13"
+# The launcher's downloads.
+ureq = "3.1"
+# The texture upscaler's network (texture-upscale): ONNX Runtime 1.24 loaded at run time from
+# the game's directory, on the GPU through DirectML.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "directml", "api-24"] }
+# The launcher's window (cstrike-launcher).
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts"] }
+# The launcher takes ONNX Runtime's DLLs out of its Python wheel.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# What the launcher downloads is checked against the digests it pins.
+sha2 = "0.10"
+# The folder pickers and the crash window: the platform's own dialogs.
+rfd = { version = "0.18", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+debug = false
+incremental = false
+
+[profile.dev]
+opt-level = 1
+debug = false
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,20 @@
+[package]
+name = "cs2-menu"
+description = "The CS2 layer's menus: CS2's loadout screen as a Panorama document (both teams' slots, agents, knives, gloves, finishes with wear and pattern, stickers, charms), and CS2's main and pause menu with its settings, each drawn on a thread of its own"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-plugin.workspace = true
+cs2-assets.workspace = true
+cs2-items.workspace = true
+cs2-panorama.workspace = true
+# menushot's output.
+image.workspace = true
+log.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

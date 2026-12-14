@@ -1,0 +1,29 @@
+[package]
+name = "cs2-frontend"
+description = "CS2's front end in the game: its main and pause menu and its loadout menu (cs2-menu) run from the game's menu state and drawn on the engine's screen, the intro movie, and the scene behind the main menu"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-plugin.workspace = true
+cs2-assets.workspace = true
+cs2-goldsrc.workspace = true
+cs2-items.workspace = true
+cs2-menu.workspace = true
+cs2-models.workspace = true
+cs2-particles.workspace = true
+cs2-render.workspace = true
+cs2-screen.workspace = true
+glam.workspace = true
+gs-console.workspace = true
+gs-draw.workspace = true
+gs-fs.workspace = true
+gs-render.workspace = true
+log.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

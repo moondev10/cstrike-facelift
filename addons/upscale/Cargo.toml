@@ -1,0 +1,21 @@
+[package]
+name = "texture-upscale"
+description = "The map's textures upscaled by a neural network as an addon of the game, kept in a cache beside the executable"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-client.workspace = true
+cs-plugin.workspace = true
+gs-assets.workspace = true
+gs-console.workspace = true
+gs-draw.workspace = true
+gs-render.workspace = true
+image.workspace = true
+log.workspace = true
+ort.workspace = true
+
+[lints]
+workspace = true

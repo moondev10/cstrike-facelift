@@ -1,0 +1,19 @@
+[package]
+name = "cs2-render"
+description = "Counter-Strike 2's rendering, read from the installed CS2: its own compiled shaders as wgpu pipelines, its models with their materials and generated skins, its maps with their baked lighting, its skies; drawn into a render pass of the caller's"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+cs2-assets.workspace = true
+glam.workspace = true
+log.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+wgpu = { workspace = true, features = ["spirv", "naga-ir"] }
+
+[lints]
+workspace = true

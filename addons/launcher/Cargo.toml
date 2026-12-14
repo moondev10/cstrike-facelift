@@ -1,0 +1,32 @@
+[package]
+name = "cstrike-launcher"
+description = "A small launcher beside the game: where Half-Life and Counter-Strike 2 are, a few switches, the texture upscaler's files downloaded, the game started"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cstrike-launcher"
+path = "src/main.rs"
+
+[dependencies]
+cs2-assets.workspace = true
+eframe.workspace = true
+gs-fs.workspace = true
+gs-serverquery.workspace = true
+gs-steam.workspace = true
+# The background picture is a JPEG.
+image = { workspace = true, features = ["jpeg"] }
+libloading.workspace = true
+rfd.workspace = true
+sha2.workspace = true
+texture-upscale.workspace = true
+ureq.workspace = true
+zip.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[lints]
+workspace = true

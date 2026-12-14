@@ -1,0 +1,19 @@
+[package]
+name = "cs2-sound"
+description = "CS2's sounds in place of the original's: the engine's sound cues matched to CS2's sound events and played by cs2-audio as the game's plugin audio"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-plugin.workspace = true
+cs2-assets.workspace = true
+cs2-audio.workspace = true
+# The CS2 weapon standing in for each of the original's (its shot sounds).
+cs2-items.workspace = true
+gs-sound.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

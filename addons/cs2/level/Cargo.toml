@@ -1,0 +1,23 @@
+[package]
+name = "cs2-level"
+description = "A 1.6 map as a CS2 scene: its faces as CS2's lightmapped geometry and water, its textures as CS2 materials, its light baked as CS2 bakes its maps' (sun, sky, lamps, bounces), under CS2's sky, fog and post-processing"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+cs2-assets.workspace = true
+cs2-goldsrc.workspace = true
+cs2-render.workspace = true
+glam.workspace = true
+gs-assets.workspace = true
+gs-formats.workspace = true
+gs-render.workspace = true
+gs-world.workspace = true
+log.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

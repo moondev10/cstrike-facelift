@@ -1,0 +1,17 @@
+[package]
+name = "cs2-particles"
+description = "CS2's particle systems, read from the installed CS2: the systems run as CS2 runs them and drawn by its spritecard shaders, in a UI panel's scene or in the game's world"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+cs2-assets.workspace = true
+cs2-render.workspace = true
+log.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

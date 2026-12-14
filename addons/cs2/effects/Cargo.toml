@@ -1,0 +1,23 @@
+[package]
+name = "cs2-effects"
+description = "CS2's effects in the game's world, in place of the engine's: muzzle flashes, shell casings, grenade explosions and bursts, voxel smokes, rain and snow, run from the installed CS2's particle systems where the engine's events start them"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs-plugin.workspace = true
+cs2-assets.workspace = true
+cs2-goldsrc.workspace = true
+cs2-level.workspace = true
+cs2-models.workspace = true
+cs2-particles.workspace = true
+cs2-render.workspace = true
+glam.workspace = true
+gs-render.workspace = true
+log.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

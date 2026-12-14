@@ -1,0 +1,26 @@
+[package]
+name = "cs2-viewer"
+description = "Flies a camera around a CS2 map from the installed CS2 (CS2_DIR), drawn by the CS2 renderer"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cs2-assets.workspace = true
+cs2-goldsrc.workspace = true
+cs2-particles.workspace = true
+cs2-render.workspace = true
+env_logger.workspace = true
+glam.workspace = true
+gs-render.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

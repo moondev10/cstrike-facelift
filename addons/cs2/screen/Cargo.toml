@@ -1,0 +1,16 @@
+[package]
+name = "cs2-screen"
+description = "A Panorama document's elements drawn on the GoldSrc engine's screen: cs2-panorama's GPU canvases as the engine's overlay images"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs2-panorama.workspace = true
+gs-draw.workspace = true
+gs-render.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

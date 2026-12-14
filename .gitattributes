@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.bsp binary
+*.wad binary
+*.jpg binary
+*.ico binary
