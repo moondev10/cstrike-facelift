@@ -17,7 +17,7 @@ glam.workspace = true
 log.workspace = true
 wgpu.workspace = true
 rfd.workspace = true
-game = { package = "cstrike-game", git = "https://github.com/moondev10/cstrike_rust", rev = "750ef12521bda8f3741bc1efd44de3359c3bc4e6" }
+game = { package = "cstrike-game", git = "https://github.com/moondev10/cstrike_rust", rev = "717da88aa38b5a63a8fdc0adedcabeedbb37130b" }
 cs-plugin.workspace = true
 gs-assets.workspace = true
 gs-render.workspace = true
