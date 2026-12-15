@@ -327,12 +327,16 @@ impl Cs2Hud {
             let info = eng.player_info(shown)?;
             let number = hud.players.get(shown as usize).map_or(0, |p| p.teamnumber);
             let side = side_of(number);
+            let knife = cs2_items::team_knife(inputs.loadout, side);
+            let item = death_item(&d.weapon, knife).to_owned();
             Some(cs2_hud::deathpanel::Killer {
                 name: info.name.clone(),
                 team: team_of(number),
                 agent: inputs.loadout.filter(|_| info.thisplayer).map(|l| l.teams[side].agent.clone()),
                 avatar: steam_avatar(eng, &info),
-                item: death_item(&d.weapon, cs2_items::team_knife(inputs.loadout, side)).to_owned(),
+                weapon: (d.weapon == "knife").then(|| knife.token.to_owned()),
+                finish: finish(inputs.loadout, side, &item),
+                item,
                 health: k.map(|k| hud.players[k].health).filter(|&h| h > 0),
                 suicide,
             })
@@ -825,6 +829,12 @@ fn side_of(number: i32) -> usize {
     if number == 1 { cs2_items::loadout::T } else { cs2_items::loadout::CT }
 }
 
+/// The finish (a paint kit) team `side` has on the CS2 item with equipment icon `icon` (the
+/// item's name without `weapon_`) as `loadout` has it.
+fn finish(loadout: Option<&cs2_items::Loadout>, side: usize, icon: &str) -> Option<String> {
+    loadout?.teams.get(side)?.skins.get(&format!("weapon_{icon}")).map(|s| s.paint.clone())
+}
+
 /// The CS2 item standing in for a death message's weapon (`knife`: the killer's team's knife as
 /// the loadout has it, the world's icon).
 fn death_item<'a>(weapon: &'a str, knife: &'static cs2_items::Knife) -> &'a str {
@@ -873,19 +883,22 @@ fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match, loadout: Opt
     DeathNotices { notices }
 }
 
-/// The weapon selection: the weapons owned as the CS2 items standing in for them (the knife the
-/// shown player's team carries in `loadout`), the one `held`, the weapon menu's pick while it
-/// is open, the slots' keys (`slot1`…), the grenades one can carry as pips, the defuse kit.
+/// The weapon selection: the weapons owned as the CS2 items standing in for them, with the
+/// finishes the shown player's team has on them in `loadout` (the knife the team carries
+/// there), the one `held`, the weapon menu's pick while it is open, the slots' keys (`slot1`…),
+/// the grenades one can carry as pips, the defuse kit.
 fn weapon_selection(shown: &HudSnapshot, held: Option<i32>, eng: &dyn HudEngine, kit: bool, loadout: Option<&cs2_items::Loadout>) -> WeaponSelection {
-    let knife = cs2_items::team_knife(loadout, side_of(shown.team));
+    let side = side_of(shown.team);
+    let knife = cs2_items::team_knife(loadout, side);
     let picked = shown.weapon_menu.and_then(|m| m.selected);
     let weapons = shown
         .weapons
         .iter()
         .filter_map(|w| {
             let (icon, token) = cs2_weapon(w.id, knife)?;
+            let finish = finish(loadout, side, icon);
             let icon = (!icon.is_empty()).then(|| format!("panorama/images/icons/equipment/{icon}.vsvg"));
-            Some(Weapon { slot: w.slot, icon, name: token.to_owned(), count: w.count, picked: picked == Some(w.id), held: held == Some(w.id) })
+            Some(Weapon { slot: w.slot, icon, name: token.to_owned(), finish, count: w.count, picked: picked == Some(w.id), held: held == Some(w.id) })
         })
         .collect();
     let bindings: [String; SLOTS] = std::array::from_fn(|k| eng.key_for_binding(&format!("slot{}", k + 1)).map(gs_console::keys::key_name).unwrap_or_default());

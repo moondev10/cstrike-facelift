@@ -19,6 +19,10 @@ pub struct Killer {
     pub avatar: Option<SteamAvatar>,
     /// The CS2 item killed with (`ak47`; `world` for none).
     pub item: String,
+    /// Its name token where `SFUI_WPNHUD_<item>` is not it (a knife's, `#SFUI_WPNHUD_KnifeKaram`).
+    pub weapon: Option<String>,
+    /// Its finish (a paint kit, `aa_fade`), whose name follows its own.
+    pub finish: Option<String>,
     /// The killer's health, when the server tells it.
     pub health: Option<i32>,
     /// The local player killed themself.
@@ -57,7 +61,8 @@ pub fn apply(tree: &mut Tree, root: usize, killer: Option<&Killer>, econ: &Econ,
         let text = if k.suicide {
             localize("DeathPanel_KilledSelf").unwrap_or_default()
         } else {
-            let weapon = localize(&format!("SFUI_WPNHUD_{}", k.item)).unwrap_or_else(|| k.item.to_uppercase());
+            let token = k.weapon.clone().unwrap_or_else(|| format!("#SFUI_WPNHUD_{}", k.item));
+            let weapon = if token.strip_prefix('#').and_then(localize).is_some() { econ.item_name(&token, k.finish.as_deref(), localize) } else { k.item.to_uppercase() };
             localize("DeathPanel_Killer1_Weapon").unwrap_or_default().replace("%s1", &weapon)
         };
         changed |= tree.set_literal(i, &text);

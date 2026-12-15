@@ -39,8 +39,10 @@ pub struct Weapon {
     pub slot: usize,
     /// Its icon (`panorama/images/icons/equipment/usp_silencer.vsvg`).
     pub icon: Option<String>,
-    /// Its name as shown.
+    /// Its name as shown (a token, `#SFUI_WPNHUD_AK47`, or the text itself).
     pub name: String,
+    /// Its finish (a paint kit, `aa_fade`), whose name follows its own.
+    pub finish: Option<String>,
     /// How many (grenades of a kind).
     pub count: i32,
     /// Picked in the open list.
@@ -101,8 +103,9 @@ impl WeaponSelectionView {
         Some(WeaponSelectionView { root, embedded, rows, owned: false })
     }
 
-    /// `state` into the panels, names localized by `localize`; whether anything changed.
-    pub fn apply(&mut self, tree: &mut Tree, state: &WeaponSelection, localize: &dyn Fn(&str) -> Option<String>) -> bool {
+    /// `state` into the panels, names localized by `localize` with their finishes' from `econ`;
+    /// whether anything changed.
+    pub fn apply(&mut self, tree: &mut Tree, state: &WeaponSelection, econ: &crate::econ::Econ, localize: &dyn Fn(&str) -> Option<String>) -> bool {
         let mut changed = false;
         let grenades = state.weapons.iter().filter(|w| w.slot == GRENADES).count();
         for n in 1..=5 {
@@ -171,7 +174,7 @@ impl WeaponSelectionView {
                 item.shows = Some((w.name.clone(), w.count));
                 changed |= tree.set_class(item.panel, "weapon-selection-item--selected", selected(w));
                 changed |= tree.set_class(item.panel, "weapon-selection-item--has-multiple", w.count > 1);
-                changed |= tree.set_panel_var(item.panel, "WeaponIcon--name", localize_name(&w.name, localize));
+                changed |= tree.set_panel_var(item.panel, "WeaponIcon--name", econ.item_name(&w.name, w.finish.as_deref(), localize));
                 changed |= tree.set_panel_var(item.panel, "WeaponIcon--itemcount", w.count.to_string());
                 if let Some(icon) = item.icon {
                     changed |= tree.set_src(icon, w.icon.as_deref());
@@ -187,9 +190,4 @@ impl WeaponSelectionView {
         self.owned = !state.weapons.is_empty();
         changed
     }
-}
-
-/// A token's text (`#SFUI_WPNHUD_AK47`), or the name itself.
-fn localize_name(name: &str, localize: &dyn Fn(&str) -> Option<String>) -> String {
-    name.strip_prefix('#').and_then(localize).unwrap_or_else(|| name.to_owned())
 }

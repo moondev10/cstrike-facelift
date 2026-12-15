@@ -103,7 +103,7 @@ fn run(out: &str, (width, height): (u32, u32), kills: usize, at: f64, print: boo
         pain: if std::env::args().any(|a| a == "--pain") { [0.0, 0.9, 0.0, 0.6] } else { [0.0; 4] },
         progress: std::env::args().any(|a| a == "--progress").then_some(cs2_hud::progress::Progress { elapsed: 2.3, total: 10.0, kind: cs2_hud::progress::Kind::Defuse }),
         spec_bar: std::env::args().any(|a| a == "--specbar").then(spec_bar),
-        killer: std::env::args().any(|a| a == "--death").then(|| cs2_hud::deathpanel::Killer { name: "Leet".into(), team: Team::Terrorist, agent: None, avatar: Some(steam_avatar(76561197960287930)), item: "ak47".into(), health: Some(54), suicide: false }),
+        killer: std::env::args().any(|a| a == "--death").then(|| cs2_hud::deathpanel::Killer { name: "Leet".into(), team: Team::Terrorist, agent: None, avatar: Some(steam_avatar(76561197960287930)), item: "ak47".into(), weapon: None, finish: None, health: Some(54), suicide: false }),
         win: None,
         speakers: if std::env::args().any(|a| a == "--voice") { vec!["Gordon".into()] } else { Vec::new() },
         menu: std::env::args().any(|a| a == "--radio").then(|| cs2_hud::radio::lines("\\yRadio Commands\\w\n\n1. \"Cover Me\"\n2. \"You Take the Point\"\n3. \"Hold This Position\"\n\n0. Exit")),
@@ -310,7 +310,7 @@ fn counter_players() -> Vec<cs2_hud::controllers::CounterPlayer> {
 /// with `open` (`--bombzone`: the bomb in a bomb zone), the AK-47 not yet owned `before_pickup`.
 fn weapon_selection(open: bool, before_pickup: bool) -> cs2_hud::weaponselection::WeaponSelection {
     use cs2_hud::weaponselection::{Weapon, WeaponSelection};
-    let weapon = |slot, icon: &str, name: &str, count, picked| Weapon { slot, icon: Some(format!("panorama/images/icons/equipment/{icon}.vsvg")), name: name.to_owned(), count, picked, held: picked };
+    let weapon = |slot, icon: &str, name: &str, count, picked| Weapon { slot, icon: Some(format!("panorama/images/icons/equipment/{icon}.vsvg")), name: name.to_owned(), finish: None, count, picked, held: picked };
     WeaponSelection {
         weapons: vec![
             weapon(0, "ak47", "#SFUI_WPNHUD_AK47", if before_pickup { 0 } else { 1 }, !before_pickup),

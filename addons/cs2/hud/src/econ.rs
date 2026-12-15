@@ -1,7 +1,7 @@
 //! What CS2's items schema (`scripts/items/items_game.txt`) gives the HUD: the agents' portraits
 //! (the scoreboard's avatars), each team's default agent (`flexible_loadout_default`, the
-//! `*_map_based` one), and the default music kit (`music_definitions` 1, which every player
-//! without one of their own has).
+//! `*_map_based` one), the default music kit (`music_definitions` 1, which every player
+//! without one of their own has), and the finishes' names (`paint_kits`' `description_tag`).
 
 use std::collections::HashMap;
 
@@ -18,6 +18,8 @@ pub struct Econ {
     defaults: [Option<String>; 2],
     /// The default music kit's name token and image.
     pub music_kit: Option<(String, String)>,
+    /// The finishes' name tokens by paint kit (`aa_fade` → `#PaintKit_aa_fade_Tag`).
+    kit_tags: HashMap<String, String>,
 }
 
 impl Econ {
@@ -33,7 +35,7 @@ impl Econ {
         }
     }
 
-    /// The schema's agents and music kit; `exists` tells which images the package has.
+    /// The schema's agents, music kit and finishes; `exists` tells which images the package has.
     fn from_schema(doc: &Value, exists: &dyn Fn(&str) -> bool) -> Econ {
         let game = doc.get("items_game").unwrap_or(doc);
         let mut econ = Econ::default();
@@ -59,7 +61,24 @@ impl Econ {
             let image = kit.str("image_inventory")?;
             Some((kit.str("loc_name")?.to_owned(), format!("panorama/images/{image}_png.vtex")))
         });
+        for (_, kit) in game.all("paint_kits") {
+            if let (Some(name), Some(tag)) = (kit.str("name"), kit.str("description_tag")) {
+                econ.kit_tags.insert(name.to_owned(), tag.to_owned());
+            }
+        }
         econ
+    }
+
+    /// An item's name as shown: its own (a token, `#SFUI_WPNHUD_AK47`, or the text itself), then
+    /// its finish's (a paint kit, `aa_fade`) after a bar, as CS2 names a painted item
+    /// (`AK-47 | Fade`).
+    pub fn item_name(&self, name: &str, finish: Option<&str>, localize: &dyn Fn(&str) -> Option<String>) -> String {
+        let text = |token: &str| token.strip_prefix('#').and_then(localize).unwrap_or_else(|| token.to_owned());
+        let own = text(name);
+        match finish {
+            Some(kit) => format!("{own} | {}", self.kit_tags.get(kit).map_or_else(|| kit.to_owned(), |tag| text(tag))),
+            None => own,
+        }
     }
 
     /// The avatar of a player with agent `agent` (an item name), else their team's default.
@@ -95,5 +114,19 @@ mod tests {
         assert_eq!(econ.avatar(Some("customplayer_ctm_st6_variante"), Some(Team::Ct)), Some("panorama/images/econ/characters/customplayer_ctm_st6_variante_png.vtex"), "a chosen agent over the default");
         assert_eq!(econ.avatar(Some("weapon_deagle"), Some(Team::Ct)), Some("panorama/images/econ/characters/customplayer_ctm_sas_square_png.vtex"), "only agents");
         assert_eq!(econ.music_kit, Some(("#musickit_valve_cs2_01".to_owned(), "panorama/images/econ/music_kits/valve_cs2_01_png.vtex".to_owned())));
+    }
+
+    #[test]
+    fn a_painted_item_is_named_by_its_kit_s_own_tag() {
+        let text = r##""items_game" { "paint_kits" { "44" { "name" "aq_oiled_knife" "description_tag" "#PaintKit_aq_oiled_Tag" } } }"##;
+        let doc = keyvalues::parse(text.as_bytes()).unwrap_or(Value::Block(Vec::new()));
+        let econ = Econ::from_schema(&doc, &|_| false);
+        let localize = |t: &str| match t {
+            "SFUI_WPNHUD_KnifeKaram" => Some("Karambit".to_owned()),
+            "PaintKit_aq_oiled_Tag" => Some("Case Hardened".to_owned()),
+            _ => None,
+        };
+        assert_eq!(econ.item_name("#SFUI_WPNHUD_KnifeKaram", Some("aq_oiled_knife"), &localize), "Karambit | Case Hardened", "the tag the kit names, not one made from its name");
+        assert_eq!(econ.item_name("#SFUI_WPNHUD_KnifeKaram", None, &localize), "Karambit");
     }
 }

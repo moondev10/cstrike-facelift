@@ -271,7 +271,7 @@ pub fn apply(hud: &mut Panorama, screen: &mut Document, views: &mut Views, state
         changed[0] |= view.apply(tree, state.spec_bar.as_ref(), &mut screen.buttons);
     }
     if let Some(view) = views.buy_menu_weapons.as_mut() {
-        changed[5] |= view.apply(tree, &state.weapon_selection, &localize);
+        changed[5] |= view.apply(tree, &state.weapon_selection, &views.econ, &localize);
     }
     if let (Some(Some(root)), Some(view)) = (elements.get(6), views.chat.as_mut()) {
         let caret_x = |tree: &cs2_panorama::tree::Tree, label: usize, text: &str| hud.caret_x(tree, label, text);
@@ -281,7 +281,7 @@ pub fn apply(hud: &mut Panorama, screen: &mut Document, views: &mut Views, state
         changed[7] = view.apply(tree, &state.death_notices, &localize);
     }
     if let Some(view) = views.weapon_selection.as_mut() {
-        changed[8] = view.apply(tree, &state.weapon_selection, &localize);
+        changed[8] = view.apply(tree, &state.weapon_selection, &views.econ, &localize);
     }
     if let Some(view) = views.target_id.as_mut() {
         changed[9] = view.apply(tree, &state.target_id);
