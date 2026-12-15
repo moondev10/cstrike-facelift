@@ -322,11 +322,10 @@ fn cs2_item(command: &str) -> Option<Cs2Item> {
 }
 
 /// The CS2 item standing in for weapon `id` (`m_iId`): its icon (`icons/equipment/<icon>.vsvg`)
-/// and name; the knife a team's own (the terrorists' with `terrorist`), the bomb CS2's.
-pub(crate) fn cs2_weapon(weapon: i32, terrorist: bool) -> Option<(&'static str, &'static str)> {
+/// and name; the knife as `knife` (the team's), the bomb CS2's.
+pub(crate) fn cs2_weapon(weapon: i32, knife: &'static cs2_items::Knife) -> Option<(&'static str, &'static str)> {
     match weapon {
-        id::KNIFE if terrorist => Some(("knife_t", "#SFUI_WPNHUD_Knife_T")),
-        id::KNIFE => Some(("knife", "#SFUI_WPNHUD_Knife")),
+        id::KNIFE => Some((knife.icon(), knife.token)),
         id::C4 => Some(("c4", "#SFUI_WPNHUD_C4")),
         0 => None,
         _ => ITEMS.iter().find(|(_, item)| item.weapon == weapon).map(|(_, item)| (item.icon, item.token)),

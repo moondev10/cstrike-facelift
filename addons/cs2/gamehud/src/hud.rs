@@ -326,23 +326,23 @@ impl Cs2Hud {
             let shown = if suicide { d.victim } else { d.killer };
             let info = eng.player_info(shown)?;
             let number = hud.players.get(shown as usize).map_or(0, |p| p.teamnumber);
-            let side = if number == 1 { cs2_items::loadout::T } else { cs2_items::loadout::CT };
+            let side = side_of(number);
             Some(cs2_hud::deathpanel::Killer {
                 name: info.name.clone(),
                 team: team_of(number),
                 agent: inputs.loadout.filter(|_| info.thisplayer).map(|l| l.teams[side].agent.clone()),
                 avatar: steam_avatar(eng, &info),
-                item: death_item(&d.weapon, number).to_owned(),
+                item: death_item(&d.weapon, cs2_items::team_knife(inputs.loadout, side)).to_owned(),
                 health: k.map(|k| hud.players[k].health).filter(|&h| h > 0),
                 suicide,
             })
         });
-        state.death_notices = death_notices(hud, eng, &mut self.tally);
+        state.death_notices = death_notices(hud, eng, &mut self.tally, inputs.loadout);
         // The held weapon as the newest command leaves it, when the HUD knows it as owned: a
         // switch shows at once, as CS2's predicted one does, not with `CurWeapon` a tick or a
         // ping later (the old one selected again in between, once the menu's pick closed).
         let held = inputs.weapon.filter(|id| shown.weapons.iter().any(|w| w.id == *id)).or(shown.weapon.map(|(id, _, _)| id));
-        state.weapon_selection = weapon_selection(&shown, held, eng, cx.owned.defuser);
+        state.weapon_selection = weapon_selection(&shown, held, eng, cx.owned.defuser, inputs.loadout);
         // The list shows a second after what is owned or held changes (client.dll's sync shows
         // it and hides it at the time plus 1 s, 0xed1970), as well as while the original's menu
         // is open; a HUD time gone back (a new map) shows it no longer.
@@ -820,10 +820,16 @@ fn radar(hud: &Hud, eng: &dyn HudEngine, alive: bool, map: Option<RadarMap>) -> 
     }
 }
 
-/// The CS2 item standing in for a death message's weapon (a team's own knife, the world's icon).
-fn death_item(weapon: &str, killer_team: i32) -> &str {
+/// The loadout's team index for team `number` (`TeamInfo`: 1 T, else CT).
+fn side_of(number: i32) -> usize {
+    if number == 1 { cs2_items::loadout::T } else { cs2_items::loadout::CT }
+}
+
+/// The CS2 item standing in for a death message's weapon (`knife`: the killer's team's knife as
+/// the loadout has it, the world's icon).
+fn death_item<'a>(weapon: &'a str, knife: &'static cs2_items::Knife) -> &'a str {
     match weapon {
-        "knife" if killer_team == 1 => "knife_t",
+        "knife" => knife.icon(),
         "worldspawn" => "world",
         w => cs2_items::stand_in_item(w).unwrap_or(w),
     }
@@ -831,10 +837,10 @@ fn death_item(weapon: &str, killer_team: i32) -> &str {
 
 /// The kill feed from the deaths `tally` keeps: each shown for `huddeathnotice.css`'s lifetime
 /// (longer for the local player's), then fading; names and teams from the client, the weapon as
-/// the CS2 item standing in for it (a team's own knife). As `CCSGO_HudDeathNotice` reads a death:
-/// none killing (the world) or oneself is a suicide, the victim's name then in the killer's place
-/// in the killer's colour (none for the world).
-fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match) -> DeathNotices {
+/// the CS2 item standing in for it (the knife the killer's team carries in `loadout`). As
+/// `CCSGO_HudDeathNotice` reads a death: none killing (the world) or oneself is a suicide, the
+/// victim's name then in the killer's place in the killer's colour (none for the world).
+fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match, loadout: Option<&cs2_items::Loadout>) -> DeathNotices {
     use cs2_hud::deathnotice::{FADE_OUT, LIFETIME, LOCAL_LIFETIME_MOD};
     let local = hud.local_index(eng).map(|l| l as i32);
     let lifetime = |d: &Death| if local.is_some_and(|l| d.killer == l || d.victim == l) { LIFETIME * LOCAL_LIFETIME_MOD } else { LIFETIME };
@@ -850,7 +856,7 @@ fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match) -> DeathNoti
             let victim = who(d.victim)?;
             let killer = who(d.killer);
             let suicide = d.killer == d.victim || killer.is_none();
-            let item = death_item(&d.weapon, team(d.killer));
+            let item = death_item(&d.weapon, cs2_items::team_knife(loadout, side_of(team(d.killer))));
             Some(Notice {
                 id: d.id,
                 attacker: if suicide { Some(Who { team: killer.and_then(|k| k.team), ..victim.clone() }) } else { killer },
@@ -867,16 +873,17 @@ fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match) -> DeathNoti
     DeathNotices { notices }
 }
 
-/// The weapon selection: the weapons owned as the CS2 items standing in for them (the team's
-/// own knife), the one `held`, the weapon menu's pick while it is open, the slots' keys
-/// (`slot1`…), the grenades one can carry as pips, the defuse kit.
-fn weapon_selection(shown: &HudSnapshot, held: Option<i32>, eng: &dyn HudEngine, kit: bool) -> WeaponSelection {
+/// The weapon selection: the weapons owned as the CS2 items standing in for them (the knife the
+/// shown player's team carries in `loadout`), the one `held`, the weapon menu's pick while it
+/// is open, the slots' keys (`slot1`…), the grenades one can carry as pips, the defuse kit.
+fn weapon_selection(shown: &HudSnapshot, held: Option<i32>, eng: &dyn HudEngine, kit: bool, loadout: Option<&cs2_items::Loadout>) -> WeaponSelection {
+    let knife = cs2_items::team_knife(loadout, side_of(shown.team));
     let picked = shown.weapon_menu.and_then(|m| m.selected);
     let weapons = shown
         .weapons
         .iter()
         .filter_map(|w| {
-            let (icon, token) = cs2_weapon(w.id, shown.team == 1)?;
+            let (icon, token) = cs2_weapon(w.id, knife)?;
             let icon = (!icon.is_empty()).then(|| format!("panorama/images/icons/equipment/{icon}.vsvg"));
             Some(Weapon { slot: w.slot, icon, name: token.to_owned(), count: w.count, picked: picked == Some(w.id), held: held == Some(w.id) })
         })

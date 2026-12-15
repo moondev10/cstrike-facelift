@@ -1260,9 +1260,9 @@ impl MenuView {
                 }
             }
             (Slot::Knife, Mode::Model) => {
-                for k in KNIVES {
+                for k in KNIVES.iter().map(|k| k.name) {
                     if let Some(i) = knife_item(&catalog, k) {
-                        all.push((Choice::Knife(k), look(&catalog, &TeamLoadout { skins: Default::default(), ..tl.clone() }, &i.name), tl.knife == *k));
+                        all.push((Choice::Knife(k), look(&catalog, &TeamLoadout { skins: Default::default(), ..tl.clone() }, &i.name), tl.knife == k));
                     }
                 }
             }
