@@ -27,7 +27,9 @@ struct FramePost {
 // amount]; the histogram [log2 low end, 1 / range, 0, 0]; `g_vBloomUvScaleClamp` (as
 // `g_vQuarterResBlurredUnthresholdedScaleClamp`: the two quarter-size textures alike);
 // `g_vViewFadeColor`; [`g_flFadeMode`, `g_flFullScreenGamma`, `g_vNormalizedUvToColorBufferUv`];
-// not CS2's: the player's grade ([saturation, black point, 1 / (1 − black point), 0]).
+// not CS2's: the player's grade ([saturation, black point, 1 / (1 − black point), 0]), and
+// [1 / the frame's width, 1 / its height, 0, 0] (the light may be drawn at a share of the frame:
+// the render scale).
 struct View {
     screen: vec4<f32>,
     dither: vec4<f32>,
@@ -36,6 +38,7 @@ struct View {
     fade: vec4<f32>,
     misc: vec4<f32>,
     grade: vec4<f32>,
+    frame: vec4<f32>,
 }
 
 struct Constants {
@@ -190,7 +193,7 @@ fn srgb(c: f32) -> f32 {
 fn fs_post(in: Out) -> @location(0) vec4<f32> {
     let p = c.post;
     let v = c.view;
-    let uv = in.clip.xy * v.screen.yz;
+    let uv = in.clip.xy * v.frame.xy;
     let raw = textureSampleLevel(colour_buffer, post_linear, uv * v.misc.zw, 0.0);
     var hdr = decode(raw.rgb);
     let b = textureSampleLevel(bloom, post_linear, min(uv, v.quarter.zw) * v.quarter.xy, 0.0).rgb;

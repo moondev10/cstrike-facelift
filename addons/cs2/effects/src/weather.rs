@@ -156,7 +156,7 @@ impl Collide for Ground<'_> {
 
 impl Weather {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &Renderer) -> Weather {
-        let painter = Painter::new(device, queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::SAMPLES);
+        let painter = Painter::new(device, queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::samples());
         Weather { rain: None, snow: None, running: None, painter, last: None, logged: f64::MIN, now: None, gun: Gun::default() }
     }
 

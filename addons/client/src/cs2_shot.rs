@@ -188,7 +188,7 @@ impl game::shot::ShotLayers for Cs2Layers {
         }
         // The CS2 models placed in the map draw with it, in its shadows.
         let props = (!self.props.is_empty() && self.map_name.is_some())
-            .then(|| cs2_models::Layer::new(&gpu.device, &gpu.queue, (cs2_render::post::FORMAT, renderer.depth_format()), cs2_render::post::SAMPLES, cs2_items::Loadout::default(), "english"))
+            .then(|| cs2_models::Layer::new(&gpu.device, &gpu.queue, (cs2_render::post::FORMAT, renderer.depth_format()), cs2_render::post::samples(), cs2_items::Loadout::default(), "english"))
             .transpose()?;
         let map_shadows = props.as_ref().map_or_else(|| cs2_render::shadows::Shadows::new(&gpu.device), |l| l.shadows());
         let cs2_map = self.map_name.as_deref().map(|name| cs2_render::map::Map::load(&gpu.device, &gpu.queue, cs2_goldsrc::targets(renderer), name, map_shadows)).transpose()?;
@@ -203,7 +203,7 @@ impl game::shot::ShotLayers for Cs2Layers {
                 }
             }
         }
-        let painter = (!effects.is_empty()).then(|| cs2_particles::world::Painter::new(&gpu.device, &gpu.queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::SAMPLES));
+        let painter = (!effects.is_empty()).then(|| cs2_particles::world::Painter::new(&gpu.device, &gpu.queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::samples()));
         let shared = cs2_map.as_ref().map(|m| m.shadows()).or_else(|| scene.as_ref().map(|s| s.shadows()));
         let post = shared.map(|s| Arc::new(cs2_goldsrc::Post { post: cs2_render::post::Post::new(&gpu.device, &gpu.queue, s), format: renderer.color_format() }) as Arc<dyn gs_render::HdrResolve>);
         self.drawn = Some(Drawn { scene, map: cs2_map, effects, painter, props, post });

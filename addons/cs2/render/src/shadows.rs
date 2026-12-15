@@ -7,7 +7,7 @@
 //! of the screen the light covers). The map fills them each frame and draws into them first;
 //! the models draw into them after; both read them.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytemuck::{Pod, Zeroable};
@@ -24,7 +24,20 @@ pub const LAYERS: usize = CASCADES + 1;
 pub const VIEW_MODEL_CASCADE: usize = CASCADES;
 const VIEW_MODEL_NEAR: f32 = 0.5;
 const VIEW_MODEL_REACH: f32 = 21.0;
-pub const SIZE: u32 = 2048;
+/// The cascades' side: the preset's 2048, or less as the player sets it ([`set_size`]).
+static SIZE: AtomicU32 = AtomicU32::new(2048);
+
+/// The sun's shadow maps' side (texels, [`SIZE`]).
+pub fn size() -> u32 {
+    SIZE.load(Ordering::Relaxed)
+}
+
+/// Sets the sun's shadow maps' side: 2048, 1024 or 512 (any other side is 2048). Only before
+/// the [`Shadows`] are made.
+pub fn set_size(side: u32) {
+    SIZE.store(if matches!(side, 1024 | 512) { side } else { 2048 }, Ordering::Relaxed);
+}
+
 /// How far the sun's shadows reach (the preset's `csm_max_shadow_dist_override` 560, which
 /// scenesystem's cascade setup takes over the view's default 1000).
 const SHADOW_DISTANCE: f32 = 560.0;
@@ -359,7 +372,7 @@ impl Cascades {
             let points: Vec<Vec3> = (0..4).flat_map(|c| [at(c, d0), at(c, d1)]).collect();
             let centre = points.iter().sum::<Vec3>() / points.len() as f32;
             let reach = points.iter().map(|p| (*p - centre).length()).fold(0.0, f32::max).max(1.0).ceil();
-            let texel = 2.0 * reach / SIZE as f32;
+            let texel = 2.0 * reach / size() as f32;
             let c = look.transform_point3(centre);
             let (cx, cy) = ((c.x / texel).round() * texel, (c.y / texel).round() * texel);
             let proj = directx::orthographic(cx - reach, cx + reach, cy - reach, cy + reach, -c.z - DEPTH, -c.z + DEPTH);
@@ -375,7 +388,7 @@ impl Cascades {
         // −(1 − d) D / (D d) and 1 / (D d) [INFERENCE: D the shadows' reach].
         let (c, d) = (CROSS_FADE, DISTANCE_FADE);
         let fade = [-(1.0 - c) / c, 1.0 / c, -(1.0 - d) * z_far / (z_far * d), 1.0 / (z_far * d)];
-        Cascades { view_proj: out, bias: CASCADE_BIAS, params: [1.0 / SIZE as f32, 0.0, 0.0, 1.0], fade, eye: [eye.x, eye.y, eye.z, 0.0] }
+        Cascades { view_proj: out, bias: CASCADE_BIAS, params: [1.0 / size() as f32, 0.0, 0.0, 1.0], fade, eye: [eye.x, eye.y, eye.z, 0.0] }
     }
 }
 
@@ -494,7 +507,7 @@ impl Shadows {
                 view_formats: &[],
             })
         };
-        let texture = depth_texture("cs2 sun shadows", (SIZE, SIZE, LAYERS as u32));
+        let texture = depth_texture("cs2 sun shadows", (size(), size(), LAYERS as u32));
         let layers = (0..LAYERS as u32)
             .map(|k| texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: k, array_layer_count: Some(1), ..Default::default() }))
             .collect();

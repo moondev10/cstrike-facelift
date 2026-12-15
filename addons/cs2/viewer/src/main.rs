@@ -153,7 +153,7 @@ fn effects(gpu: &Gpu, renderer: &Renderer, map: &cs2_render::map::Map) -> Option
     if effects.is_empty() {
         return None;
     }
-    let painter = cs2_particles::world::Painter::new(&gpu.device, &gpu.queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::SAMPLES);
+    let painter = cs2_particles::world::Painter::new(&gpu.device, &gpu.queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::samples());
     Some(Effects { effects, painter })
 }
 

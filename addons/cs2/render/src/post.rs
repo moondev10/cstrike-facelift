@@ -22,8 +22,21 @@ use crate::shadows::{AutoExposure, FramePost, Shadows};
 /// The format the frame's light is drawn in.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The samples the frame's light is drawn with: CS2's `msaa_samples` 4 (its High preset's, and
-/// the player's own `cs2_video.txt`'s), which every device takes.
-pub const SAMPLES: u32 = 4;
+/// the player's own `cs2_video.txt`'s), which every device takes, or 1 as the player sets it
+/// ([`set_samples`]).
+static SAMPLES: AtomicU32 = AtomicU32::new(4);
+
+/// The samples the frame's light is drawn with ([`SAMPLES`]).
+pub fn samples() -> u32 {
+    SAMPLES.load(Ordering::Relaxed)
+}
+
+/// Sets the samples the frame's light is drawn with: 4 or 1 (any other count is 4). Only before
+/// the layer, the effects and [`Post`] are made: every pipeline drawing the light is made for it.
+pub fn set_samples(samples: u32) {
+    SAMPLES.store(if samples == 1 { 1 } else { 4 }, Ordering::Relaxed);
+}
+
 /// The bloom's and local contrast's textures' fraction of the frame (`sub_1811FD680`'s 4,
 /// `CCsgoPostProcessRenderer`'s 4).
 const QUARTER: u32 = 4;
@@ -101,6 +114,9 @@ struct View {
     misc: [f32; 4],
     /// [`Grade`]: [saturation, black point, 1 / (1 − black point), 0].
     grade: [f32; 4],
+    /// Not CS2's: [1 / the frame's width, 1 / its height, 0, 0], the final pass's (the light
+    /// drawn at a share of the frame: the render scale).
+    frame: [f32; 4],
 }
 
 /// Not CS2's: the player's grade of the post-processed frame, before the view's fade: its
@@ -243,6 +259,9 @@ pub struct Post {
     random: AtomicU32,
     /// The player's grade of the frames resolved from now on ([`Post::set_grade`]).
     grade: Mutex<Grade>,
+    /// The share of the frame's width and height the light is drawn at ([`Post::set_render_scale`];
+    /// an `f32`'s bits).
+    render_scale: AtomicU32,
 }
 
 /// The sniper scope's layer by the format and samples it draws into (`None` when it cannot be
@@ -282,7 +301,7 @@ const MAX_BLURS: u64 = 2 * (LEVELS as u64 * 4);
 
 impl Post {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, shadows: Arc<Shadows>) -> Post {
-        let samples = SAMPLES;
+        let samples = samples();
         let resolved_format = resolved_format(device);
         let stored_format = stored_format(device, resolved_format);
         let (source_type, load) = if samples > 1 { ("texture_multisampled_2d<f32>", "textureLoad(source, p, s)") } else { ("texture_2d<f32>", "textureLoad(source, p, 0)") };
@@ -445,6 +464,7 @@ impl Post {
             refraction: Mutex::new(None),
             random: AtomicU32::new(0x9E37_79B9),
             grade: Mutex::new(Grade::NONE),
+            render_scale: AtomicU32::new(1.0f32.to_bits()),
         }
     }
 
@@ -462,15 +482,15 @@ impl Post {
         self.passes.prepass()
     }
 
-    /// Records the copy of the frame's light drawn so far (`light`, [`SAMPLES`] samples)
+    /// Records the copy of the frame's light drawn so far (`light`, [`samples`] samples)
     /// into the water's view of the frame, when water is drawn this frame.
     pub fn copy_frame(&self, encoder: &mut wgpu::CommandEncoder, light: &wgpu::TextureView) {
         if let Some(r) = self.refraction.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            r.copy(encoder, light, SAMPLES);
+            r.copy(encoder, light, samples());
         }
     }
 
-    /// Records the post-processing of `light` (the frame's light, [`SAMPLES`] samples) into
+    /// Records the post-processing of `light` (the frame's light, [`samples`] samples) into
     /// `target` (`format`, `samples` samples).
     pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder, light: &wgpu::TextureView, target: &wgpu::TextureView, format: wgpu::TextureFormat, samples: u32) {
         let size = light.texture().size();
@@ -499,6 +519,10 @@ impl Post {
                 let g = *self.grade.lock().unwrap_or_else(PoisonError::into_inner);
                 let black = g.black.clamp(0.0, 0.9);
                 [g.saturation.max(0.0), black, 1.0 / (1.0 - black), 0.0]
+            },
+            frame: {
+                let t = target.texture().size();
+                [1.0 / t.width.max(1) as f32, 1.0 / t.height.max(1) as f32, 0.0, 0.0]
             },
         };
         self.queue.write_buffer(&self.constants, self.blur_stride * MAX_BLURS, bytemuck::bytes_of(&Constants { post, view }));
@@ -535,7 +559,7 @@ impl Post {
             match (dof.lens, self.passes.prepass(), camera) {
                 (Some(lens), Some(depth), Some(camera)) => {
                     let depth = depth.texture().create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-                    let pass = dof.pass.get_or_insert_with(|| crate::dof::Pass::new(&self.device, self.resolved_format, SAMPLES));
+                    let pass = dof.pass.get_or_insert_with(|| crate::dof::Pass::new(&self.device, self.resolved_format, crate::post::samples()));
                     Some(pass.draw(&self.device, &self.queue, encoder, &f.resolved, &depth, camera, &lens, size))
                 }
                 _ => None,
@@ -650,6 +674,18 @@ impl Post {
     /// The player's grade of the frames resolved from now on ([`Grade::NONE`]: CS2's colours).
     pub fn set_grade(&self, grade: Grade) {
         *self.grade.lock().unwrap_or_else(PoisonError::into_inner) = grade;
+    }
+
+    /// The share of the frame's width and height the light is drawn at from now on (the
+    /// player's render scale, a quarter to all of it); the resolve brings it to the frame's.
+    pub fn set_render_scale(&self, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { 1.0 };
+        self.render_scale.store(scale.to_bits(), Ordering::Relaxed);
+    }
+
+    /// [`Post::set_render_scale`]'s share.
+    pub fn render_scale(&self) -> f32 {
+        f32::from_bits(self.render_scale.load(Ordering::Relaxed))
     }
 
     /// The light this frame's post-processing shows as each display level (0, 1/255 … 1 of a

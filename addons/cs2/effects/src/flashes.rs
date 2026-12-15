@@ -94,7 +94,7 @@ impl Flashes {
             thrown: Vec::new(),
             view_model: Vec::new(),
             world: Vec::new(),
-            painter: Painter::new(device, queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::SAMPLES),
+            painter: Painter::new(device, queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::samples()),
             last: None,
             seed: 1,
         }

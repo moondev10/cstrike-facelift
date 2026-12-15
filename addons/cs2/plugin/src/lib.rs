@@ -138,7 +138,7 @@ fn layer(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &Renderer, fs: &F
         }
     }
     let language = fs.language().unwrap_or("english");
-    Layer::new(device, queue, (cs2_render::post::FORMAT, renderer.depth_format()), cs2_render::post::SAMPLES, loadout, language).map_err(|e| log::warn!("CS2 layer: {e}")).ok()
+    Layer::new(device, queue, (cs2_render::post::FORMAT, renderer.depth_format()), cs2_render::post::samples(), loadout, language).map_err(|e| log::warn!("CS2 layer: {e}")).ok()
 }
 
 impl Plugin for Cs2 {
@@ -152,9 +152,9 @@ impl Plugin for Cs2 {
     /// (`WaveActiveBitOr`: every particle), it cannot unroll the light loops of the map's
     /// foliage, complex and glass programs nor the AO proxies' (the game stopped there), and
     /// each smoke program takes it half a minute. CS2's HUD blends in linear light, as Panorama
-    /// blends.
+    /// blends. The view is drawn at CS2's own 4× samples and resolved by its post-processing.
     fn video_needs(&self) -> VideoNeeds {
-        VideoNeeds { unsupported: vec![wgpu::Backend::Gl, wgpu::Backend::Dx12], preferred: vec![wgpu::Backend::Vulkan], linear_blending: true }
+        VideoNeeds { unsupported: vec![wgpu::Backend::Gl, wgpu::Backend::Dx12], preferred: vec![wgpu::Backend::Vulkan], linear_blending: true, own_multisampling: true }
     }
 
     /// The inspect (as CS2's `+lookatweapon`), the loadout menu, the view model's placement, the
@@ -177,7 +177,14 @@ impl Plugin for Cs2 {
         Some(Box::new(cs2_vgui::Cs2Skin::default()))
     }
 
+    /// The layer and what draws with it, at the antialiasing and the shadow maps' size the last
+    /// session saved ([`switches::MSAA`], [`switches::SHADOWS`]).
     fn start(&mut self, host: &Host, renderer: &Renderer) {
+        let config = host.fs.read("config.cfg").unwrap_or_default();
+        let saved = |(name, _): (&str, &str)| switches::saved(&config, name).unwrap_or_default();
+        cs2_render::post::set_samples(switches::msaa_samples(&saved(switches::MSAA)));
+        cs2_render::shadows::set_size(switches::shadow_size(&saved(switches::SHADOWS)));
+        log::info!("CS2 layer: {}x samples, {}-texel sun shadow maps", cs2_render::post::samples(), cs2_render::shadows::size());
         self.layer = layer(host.device, host.queue, renderer, host.fs);
         if let Some(layer) = self.layer.as_mut() {
             precache::Precache::start(layer);

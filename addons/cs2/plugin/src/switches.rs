@@ -76,6 +76,48 @@ pub(crate) const PLAYER_COUNTS: (&str, &str) = ("cl_teamcounter_playercount_inst
 /// The engine's switch of a fullscreen mode of another shape than the screen stretched over all
 /// of it instead of letterboxed (`vid_stretch`), on the video tab.
 pub(crate) const STRETCH: (&str, &str) = ("vid_stretch", "#CS2Port_Stretch");
+/// The share of the screen's width and height the world is drawn at (`cs2_render_scale`,
+/// percent; an archived, hidden cvar; not CS2's): all of it by default, less for a weak GPU,
+/// the post-processing bringing the frame to the screen's size. At once.
+pub(crate) const RENDER_SCALE: (&str, &str) = ("cs2_render_scale", "#CS2Port_RenderScale");
+const RENDER_SCALE_OPTIONS: &[(&str, &str)] =
+    &[("#CS2Port_RenderScale_100", "100"), ("#CS2Port_RenderScale_85", "85"), ("#CS2Port_RenderScale_75", "75"), ("#CS2Port_RenderScale_67", "67"), ("#CS2Port_RenderScale_50", "50")];
+/// The world's antialiasing (`cs2_msaa`: CS2's 4× samples, or "0" none; an archived, hidden
+/// cvar): from the next start, as every pipeline drawing the world is made for its samples.
+pub(crate) const MSAA: (&str, &str) = ("cs2_msaa", "#CS2Port_Msaa");
+const MSAA_OPTIONS: &[(&str, &str)] = &[("#CS2Port_Msaa_4", "4"), ("#CS2Port_Msaa_Off", "0")];
+/// The sun's shadow maps' side (`cs2_shadows`: "high" CS2's preset's 2048, "medium" 1024,
+/// "low" 512; an archived, hidden cvar): from the next start, as the maps are made then.
+pub(crate) const SHADOWS: (&str, &str) = ("cs2_shadows", "#CS2Port_Shadows");
+const SHADOWS_OPTIONS: &[(&str, &str)] = &[("#CS2Port_Shadows_High", "high"), ("#CS2Port_Shadows_Medium", "medium"), ("#CS2Port_Shadows_Low", "low")];
+
+/// [`RENDER_SCALE`]'s share of `value` (percent); all of it for anything else.
+pub(crate) fn render_scale(value: &str) -> f32 {
+    value.trim().parse::<f32>().ok().filter(|p| p.is_finite()).map_or(1.0, |p| (p / 100.0).clamp(0.25, 1.0))
+}
+
+/// The samples [`MSAA`]'s `value` draws the world with.
+pub(crate) fn msaa_samples(value: &str) -> u32 {
+    if value.trim() == "0" { 1 } else { 4 }
+}
+
+/// The shadow maps' side [`SHADOWS`]'s `value` gives.
+pub(crate) fn shadow_size(value: &str) -> u32 {
+    match value.trim() {
+        "medium" => 1024,
+        "low" => 512,
+        _ => 2048,
+    }
+}
+
+/// `name`'s value as the last session left it (its line in `config.cfg`): what is set up
+/// before the config runs (the device's pipelines and the shadow maps) goes by it.
+pub(crate) fn saved(config: &[u8], name: &str) -> Option<String> {
+    String::from_utf8_lossy(config).lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(char::is_whitespace)?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
 
 /// The switches in the main menu's settings: CS2's sounds on the audio tab after its own audio
 /// section, the players' look on the game tab after the HUD's, the view's after those, then the
@@ -93,6 +135,18 @@ const SOUND_ROWS: [(&str, &str); cs2_sound::CVARS.len() + 1] = {
 
 pub(crate) const SWITCHES: &[Switches] = &[
     Switches { after: "SettingsVideo", id: "SettingsCs2Screen", title: "#CS2Port_Screen", note: "#CS2Port_Screen_Note", rows: &[STRETCH], choices: &[] },
+    Switches {
+        after: "SettingsCs2Screen",
+        id: "SettingsCs2Performance",
+        title: "#CS2Port_Performance",
+        note: "#CS2Port_Performance_Note",
+        rows: &[],
+        choices: &[
+            Choice { cvar: RENDER_SCALE.0, label: RENDER_SCALE.1, options: RENDER_SCALE_OPTIONS },
+            Choice { cvar: MSAA.0, label: MSAA.1, options: MSAA_OPTIONS },
+            Choice { cvar: SHADOWS.0, label: SHADOWS.1, options: SHADOWS_OPTIONS },
+        ],
+    },
     Switches { after: "SettingsAudioSettings", id: "SettingsCs2Sounds", title: "#CS2Port_Sounds", note: "#CS2Port_Sounds_Note", rows: &SOUND_ROWS, choices: &[] },
     Switches { after: "SettingsHudSettings", id: "SettingsCs2Players", title: "#CS2Port_Players", note: "#CS2Port_Players_Note", rows: &[TARGET_ID, PLAYER_MODELS, WORLD_WEAPONS, LEGS, OWN_SHADOW, GLOW_TEAMMATES], choices: &[] },
     Switches {
@@ -147,5 +201,24 @@ pub(crate) fn register(console: &mut Console) {
     console.register_cvar(COLOURS.0, "cs2", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(weather::SWITCH.0, weather::MAP, flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(PLAYER_COUNTS.0, PLAYER_COUNTS.1, flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
+    console.register_cvar(RENDER_SCALE.0, "100", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
+    console.register_cvar(MSAA.0, "4", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
+    console.register_cvar(SHADOWS.0, "high", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_settings_come_from_the_saved_config() {
+        let config = b"cs2_msaa_extra \"4\"\r\ncs2_render_scale \"75\"\r\nCS2_MSAA \"0\"\r\ncs2_shadows \"medium\"\r\n";
+        let saved = |name| saved(config, name).unwrap_or_default();
+        assert_eq!(msaa_samples(&saved(MSAA.0)), 1, "the name whole, any case");
+        assert_eq!(shadow_size(&saved(SHADOWS.0)), 1024);
+        assert_eq!(render_scale(&saved(RENDER_SCALE.0)), 0.75);
+        assert_eq!((msaa_samples(""), shadow_size(""), render_scale("")), (4, 2048, 1.0), "unsaved: CS2's own");
+        assert_eq!(render_scale("5"), 0.25, "held to a quarter");
+    }
 }
 

@@ -46,9 +46,9 @@ pub fn layer(draw: Arc<dyn cs2_render::Draw>) -> Arc<dyn LayerDraw> {
 }
 
 /// What the CS2 layers draw into: the plugins' high-range target ([`cs2_render::post::FORMAT`]
-/// at CS2's own samples, [`cs2_render::post::SAMPLES`]; resolved by [`Post`]) and depth.
+/// at CS2's own samples, [`cs2_render::post::samples`]; resolved by [`Post`]) and depth.
 pub fn targets(renderer: &Renderer) -> cs2_render::Targets {
-    cs2_render::Targets { color: cs2_render::post::FORMAT, depth: renderer.depth_format(), samples: cs2_render::post::SAMPLES }
+    cs2_render::Targets { color: cs2_render::post::FORMAT, depth: renderer.depth_format(), samples: cs2_render::post::samples() }
 }
 
 /// CS2's post-processing as the engine's resolve of the plugins' high-range layers into its
@@ -65,7 +65,11 @@ impl gs_render::HdrResolve for Post {
     }
 
     fn samples(&self) -> u32 {
-        cs2_render::post::SAMPLES
+        cs2_render::post::samples()
+    }
+
+    fn scale(&self) -> f32 {
+        self.post.render_scale()
     }
 
     fn prepare(&self, encoder: &mut wgpu::CommandEncoder, view: &View, size: (u32, u32)) {

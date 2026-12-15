@@ -29,7 +29,9 @@ changes, and only on your screen.
   Each part has its own switch in the main menu's settings, kept as cvars (`cs2_world`,
   `cs2_world_colours`, `cs2_player_models`, `cs2_world_weapons`, `cs2_legs`, `cs2_own_shadow`,
   `cs2_scope`, `cs2_sky`, `cs2_grenades`, `cs2_target_id`, `cs2_glow_teammates`,
-  `cs2_viewmodel_motion`).
+  `cs2_viewmodel_motion`). For a weaker GPU the video tab's *Performance* section draws the world
+  at a share of the resolution (`cs2_render_scale`, at once) and turns down the antialiasing
+  (`cs2_msaa`) and the sun's shadows (`cs2_shadows`), those two from the next start.
 - **The texture upscaler** (`addons/upscale`): the map's textures redrawn four times sharper by a
   neural network, and a relief map the CS2 world lights per texel. It runs ONNX Runtime with
   DirectML on the GPU; the launcher downloads the runtime and the models (pinned addresses and

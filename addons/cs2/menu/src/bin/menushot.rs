@@ -119,6 +119,18 @@ fn run(out: &str, (width, height): (u32, u32), args: &[String]) -> Result<(), St
 /// Switches as the plugin's, for settings.
 const SWITCHES: &[cs2_menu::settings::Switches] = &[
     cs2_menu::settings::Switches { after: "SettingsVideo", id: "SettingsCs2Screen", title: "#CS2Port_Screen", note: "#CS2Port_Screen_Note", rows: &[("vid_stretch", "#CS2Port_Stretch")], choices: &[] },
+    cs2_menu::settings::Switches {
+        after: "SettingsCs2Screen",
+        id: "SettingsCs2Performance",
+        title: "#CS2Port_Performance",
+        note: "#CS2Port_Performance_Note",
+        rows: &[],
+        choices: &[
+            cs2_menu::settings::Choice { cvar: "cs2_render_scale", label: "#CS2Port_RenderScale", options: &[("#CS2Port_RenderScale_100", "100"), ("#CS2Port_RenderScale_75", "75"), ("#CS2Port_RenderScale_50", "50")] },
+            cs2_menu::settings::Choice { cvar: "cs2_msaa", label: "#CS2Port_Msaa", options: &[("#CS2Port_Msaa_4", "4"), ("#CS2Port_Msaa_Off", "0")] },
+            cs2_menu::settings::Choice { cvar: "cs2_shadows", label: "#CS2Port_Shadows", options: &[("#CS2Port_Shadows_High", "high"), ("#CS2Port_Shadows_Medium", "medium"), ("#CS2Port_Shadows_Low", "low")] },
+        ],
+    },
     cs2_menu::settings::Switches { after: "SettingsAudioSettings", id: "SettingsCs2Sounds", title: "#CS2Port_Sounds", note: "#CS2Port_Sounds_Note", rows: &[("cs2_snd_shots", "#CS2Port_Snd_Shots"), ("cs2_snd_steps", "#CS2Port_Snd_Steps")], choices: &[] },
     cs2_menu::settings::Switches { after: "SettingsHudSettings", id: "SettingsCs2Players", title: "#CS2Port_Players", note: "#CS2Port_Players_Note", rows: &[("cs2_target_id", "#CS2Port_TargetId"), ("cs2_player_models", "#CS2Port_PlayerModels"), ("cs2_world_weapons", "#CS2Port_WorldWeapons"), ("cs2_legs", "#CS2Port_Legs"), ("cs2_own_shadow", "#CS2Port_OwnShadow")], choices: &[] },
     cs2_menu::settings::Switches {
@@ -147,7 +159,7 @@ fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) ->
         view.set_vanity(Some(cs2_menu::game::Vanity { team: 0, weapons, weapon: 3 }));
     }
     // Some of the game's variables, for settings' rows.
-    let known = [("brightness", "1"), ("gamma", "2.5"), ("gl_vsync", "0"), ("m_filter", "0"), ("m_pitch", "0.022"), ("name", "Player"), ("hisound", "1"), ("mp3volume", "0.8"), ("cl_righthand", "1"), ("sensitivity", "2.5"), ("zoom_sensitivity_ratio", "1.2"), ("volume", "0.8"), ("cl_hud_color", "0"), ("fps_max", "100"), ("cl_crosshairstyle", "4"), ("cl_crosshair_length", "8"), ("cl_crosshair_gap", "4"), ("cl_crosshair_thickness", "2"), ("cl_crosshairdot", "0"), ("cl_crosshair_drawoutline", "1"), ("cl_crosshair_t", "0"), ("cl_crosshair_recoil", "1"), ("cl_crosshaircolor_r", "0"), ("cl_crosshaircolor_g", "255"), ("cl_crosshaircolor_b", "0"), ("cl_crosshairoutline_r", "0"), ("cl_crosshairoutline_g", "0"), ("cl_crosshairoutline_b", "0"), ("cs2_snd_shots", "1"), ("cl_skip_loading_screen", "1"), ("map_loading_screen", "1"), ("cs2_snd_steps", "0"), ("cs2_target_id", "1"), ("cs2_player_models", "0"), ("cs2_world_weapons", "1"), ("cs2_legs", "1"), ("cs2_own_shadow", "1"), ("cs2_punch_smooth", "1"), ("cs2_viewmodel_motion", "1"), ("cs2_scope", "1"), ("cs2_grenades", "1"), ("cs2_world", "1"), ("cs2_sky", "auto"), ("cs2_weather", "map"), ("vid_stretch", "0")];
+    let known = [("brightness", "1"), ("gamma", "2.5"), ("gl_vsync", "0"), ("m_filter", "0"), ("m_pitch", "0.022"), ("name", "Player"), ("hisound", "1"), ("mp3volume", "0.8"), ("cl_righthand", "1"), ("sensitivity", "2.5"), ("zoom_sensitivity_ratio", "1.2"), ("volume", "0.8"), ("cl_hud_color", "0"), ("fps_max", "100"), ("cl_crosshairstyle", "4"), ("cl_crosshair_length", "8"), ("cl_crosshair_gap", "4"), ("cl_crosshair_thickness", "2"), ("cl_crosshairdot", "0"), ("cl_crosshair_drawoutline", "1"), ("cl_crosshair_t", "0"), ("cl_crosshair_recoil", "1"), ("cl_crosshaircolor_r", "0"), ("cl_crosshaircolor_g", "255"), ("cl_crosshaircolor_b", "0"), ("cl_crosshairoutline_r", "0"), ("cl_crosshairoutline_g", "0"), ("cl_crosshairoutline_b", "0"), ("cs2_snd_shots", "1"), ("cl_skip_loading_screen", "1"), ("map_loading_screen", "1"), ("cs2_snd_steps", "0"), ("cs2_target_id", "1"), ("cs2_player_models", "0"), ("cs2_world_weapons", "1"), ("cs2_legs", "1"), ("cs2_own_shadow", "1"), ("cs2_punch_smooth", "1"), ("cs2_viewmodel_motion", "1"), ("cs2_scope", "1"), ("cs2_grenades", "1"), ("cs2_world", "1"), ("cs2_sky", "auto"), ("cs2_weather", "map"), ("vid_stretch", "0"), ("cs2_render_scale", "100"), ("cs2_msaa", "4"), ("cs2_shadows", "high")];
     let values = view.settings.as_ref().map(|s| s.cvars.iter().map(|c| known.iter().find(|(k, _)| k == c).map(|(_, v)| (*v).to_owned())).collect()).unwrap_or_default();
     view.set_values(values);
     let bound = [("+forward", "w"), ("+back", "s"), ("+moveleft", "a"), ("+moveright", "d"), ("+jump", "SPACE"), ("+duck", "CTRL"), ("+attack", "MOUSE1"), ("+attack2", "MOUSE2"), ("+reload", "r"), ("buymenu", "b")];

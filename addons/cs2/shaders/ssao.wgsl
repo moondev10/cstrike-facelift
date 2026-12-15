@@ -104,6 +104,14 @@ const WEIGHTS = array<f32, 5>(0.15317, 0.144893, 0.122649, 0.092902, 0.06297);
 
 fn blur(q: vec2<i32>, step: vec2<f32>) -> vec4<f32> {
     let here = textureLoad(source, q, 0);
+    // Not the view model (cleared depth: no obscurance, the far plane's key): nothing reads it
+    // but the blur, whose taps there weigh nothing on the view model (the keys differ), and the
+    // nine taps would only average it with its like into the same 1. Most of the frame.
+    let far = params.linear.x / (params.linear.y + params.linear.z);
+    // (The key went through the half-float target: within its rounding.)
+    if here.x == 1.0 && abs(here.y - clamp(abs(far) * 0.0002, 0.0, 1.0)) <= 0.002 {
+        return here;
+    }
     var sum = here.x * WEIGHTS[0];
     var total = WEIGHTS[0];
     for (var i = -4; i <= 4; i++) {

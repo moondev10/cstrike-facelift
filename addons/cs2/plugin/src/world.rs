@@ -61,6 +61,8 @@ impl Cs2 {
             post.post.set_flash(flash.map(|f| cs2_render::flash::Params::of(&cs2_render::flash::Flashed { age: f.age, length: f.length, max_alpha: f.max_alpha, alpha: f.alpha }, began)));
             // The player's colours of the CS2 world; CS2's over the engine's.
             post.post.set_grade(if lit { crate::switches::grade(host.cvars.string(COLOURS.0)) } else { cs2_render::post::Grade::NONE });
+            // The player's share of the screen the world is drawn at.
+            post.post.set_render_scale(crate::switches::render_scale(host.cvars.string(crate::switches::RENDER_SCALE.0)));
             frame.draw_in_high_range(Arc::clone(post) as Arc<dyn gs_render::HdrResolve>);
             if !lit {
                 frame.draw(Stage::World, cs2_goldsrc::layer(post.post.without_volume()));

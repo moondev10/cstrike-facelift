@@ -199,7 +199,7 @@ impl Smokes {
         if let Err(e) = std::thread::Builder::new().name("cs2 smoke pipelines".to_owned()).spawn(move || warmed.warm(&mut Library::new())) {
             log::warn!("CS2 smokes: no thread to build their pipelines ahead: {e}");
         }
-        let mut painter = Painter::new(device, queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::SAMPLES);
+        let mut painter = Painter::new(device, queue, cs2_render::post::FORMAT, Some(renderer.depth_format()), cs2_render::post::samples());
         painter.mboit_always = true;
         let atlas = |label: &str, format: wgpu::TextureFormat| {
             device.create_texture(&wgpu::TextureDescriptor {
