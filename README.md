@@ -39,7 +39,8 @@ changes, and only on your screen.
 - **The launcher** (`addons/launcher`): where Half-Life and Counter-Strike 2 are, the switches,
   the upscaler's downloads, recent servers, Steam friends in Counter-Strike, and Play. The first
   Play in the CS2 look takes a few seconds more while the game prepares its shaders (kept in
-  `cs2_shaders/` beside it).
+  `cs2_shaders/` beside it). As it opens it asks GitHub for the latest release and, when there
+  is a newer one, shows a link to its page; nothing is downloaded or installed by itself.
 - **The executable** (`addons/client`): the game (`cstrike-game` from cstrike_rust) with these
   plugins built in.
 

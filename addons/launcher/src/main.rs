@@ -3,7 +3,8 @@
 //! Half-Life and Counter-Strike 2 are, the CS2 look and the texture upscaler, the upscaler's
 //! files downloaded, more launch options). Play in the CS2 look first translates CS2's shaders
 //! this PC has not yet, behind a progress window ([`shaders`]). The game runs without it as well;
-//! the launcher only fills in its command line and environment.
+//! the launcher only fills in its command line and environment. A newer release on GitHub is
+//! shown under the title, a link to its page ([`update`]); nothing updates by itself.
 
 #![windows_subsystem = "windows"]
 
@@ -13,6 +14,7 @@ mod friends;
 mod motion;
 mod servers;
 mod shaders;
+mod update;
 
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
@@ -74,6 +76,8 @@ fn main() -> eframe::Result {
             });
             let repaint = ctx.clone();
             let servers = servers::ask(Path::new(&config.half_life), RECENT, move || repaint.request_repaint());
+            let repaint = ctx.clone();
+            let update = update::check(env!("CARGO_PKG_VERSION"), move || repaint.request_repaint());
             let profile = profile();
             // Steam's library beside the launcher (where `gs-steam` found it), for the friends.
             let dll = std::env::var_os("CSTRIKE_GAME_STEAM_API").map_or_else(|| dir.join("steam_api64.dll"), PathBuf::from);
@@ -104,6 +108,7 @@ fn main() -> eframe::Result {
                 shaders: None,
                 after_shaders: None,
                 repaint: ctx.clone(),
+                update,
             }))
         }),
     )
@@ -212,6 +217,8 @@ struct Launcher {
     after_shaders: Option<Option<String>>,
     /// The window's context: threads ask it to paint again.
     repaint: egui::Context,
+    /// A newer release on GitHub, once asked.
+    update: update::Shared,
 }
 
 impl Launcher {
@@ -377,6 +384,20 @@ impl Launcher {
         let painter = ui.painter().clone();
         let title = painter.text(pos2(x - 2.0, y), Align2::LEFT_TOP, "Counter-Strike", font("semibold", 58.0), TEXT);
         painter.text(pos2(title.right() + 12.0, title.bottom() - 13.0), Align2::LEFT_BOTTOM, "1.6", font("semibold", 26.0), MUTED);
+        // A newer release: a link to its page.
+        let release = update::lock(&self.update).clone();
+        if let Some(release) = release {
+            let text = painter.layout_no_wrap(format!("New version {} available ↗", release.tag), font("semibold", 15.0), ACCENT);
+            let at = Rect::from_min_size(pos2(x, title.bottom() + 2.0), text.size());
+            let link = ui.interact(at, egui::Id::new("update"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            painter.galley(at.min, text, ACCENT);
+            if link.hovered() {
+                painter.hline(at.x_range(), at.bottom(), Stroke::new(1.0, ACCENT));
+            }
+            if link.clicked() {
+                open_in_browser(&release.page);
+            }
+        }
         y += 100.0;
         // The name the game plays under: its config's, changed here for the next start.
         let name = Rect::from_min_size(pos2(x, y), vec2(328.0, 36.0));
@@ -740,6 +761,17 @@ impl Launcher {
             }
         });
     }
+}
+
+/// `url` in the default browser.
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    let opener = "explorer";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let opener = "xdg-open";
+    let _ = Command::new(opener).arg(url).spawn();
 }
 
 /// A window button in the corner, as the system's: a cross for `danger` (the close button, red

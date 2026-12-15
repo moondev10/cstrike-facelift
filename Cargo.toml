@@ -7,7 +7,7 @@ exclude = ["addons/cs2/shaders"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.96"
-version = "0.1.0"
+version = "0.1.2"
 publish = false
 
 [workspace.dependencies]
