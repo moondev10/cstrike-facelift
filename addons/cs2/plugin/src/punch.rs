@@ -4,12 +4,21 @@
 //! [`TAU`]; the punch's own decay passes as the engine has it. Pitch and yaw only (a landing's
 //! roll stays the engine's), and only the view: the server's shots, the predicted weapons and
 //! what demos record keep the engine's punch. Switched in settings ([`SWITCH`], on by default).
+//!
+//! While CS2's crosshair shows where the shots go (`cl_crosshair_recoil`), the view takes CS2's
+//! share of the recoil ([`VIEW_RECOIL_TRACKING`]) and the crosshair climbs with the spray by the
+//! rest; otherwise the view takes it all, as 1.6's does, and the shots go to its centre.
 
 /// The switch (an archived, hidden cvar) and its label's token.
 pub const SWITCH: (&str, &str) = ("cs2_punch_smooth", "#CS2Port_PunchSmooth");
 /// The easing's time constant in seconds: a kick is 98% in by an AK's next shot (0.0955 s), so
 /// the crosshair is where the shot goes.
 const TAU: f32 = 0.025;
+/// CS2's `view_recoil_tracking`: the share of the recoil the view takes.
+pub const VIEW_RECOIL_TRACKING: f32 = 0.45;
+/// The time constant in seconds of the view's share changing as the crosshair starts or stops
+/// following the recoil (a weapon switched, the scope up).
+const TRACKING_TAU: f32 = 0.1;
 
 #[derive(Default)]
 pub struct Ease {
@@ -40,6 +49,27 @@ impl Ease {
     }
 }
 
+/// The view's share of the recoil.
+pub struct Tracking {
+    share: f32,
+}
+
+impl Default for Tracking {
+    fn default() -> Self {
+        Tracking { share: 1.0 }
+    }
+}
+
+impl Tracking {
+    /// `punch` (the view's) with the view's share of its pitch and yaw after `dt` seconds:
+    /// CS2's while the crosshair is `following` the recoil, all of it otherwise.
+    pub fn view(&mut self, following: bool, punch: [f32; 3], dt: f32) -> [f32; 3] {
+        let target = if following { VIEW_RECOIL_TRACKING } else { 1.0 };
+        self.share += (target - self.share) * (1.0 - (-dt / TRACKING_TAU).exp());
+        [punch[0] * self.share, punch[1] * self.share, punch[2]]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +93,22 @@ mod tests {
         // Off: the engine's punch, and nothing left over.
         assert_eq!(e.view(false, [-5.0, 1.0, 0.0], dt), [-5.0, 1.0, 0.0]);
         assert_eq!(e.view(true, [-5.0, 1.0, 0.0], dt), [-5.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn the_view_takes_cs2_s_share_while_the_crosshair_follows_and_all_of_it_after() {
+        let mut t = Tracking::default();
+        assert_eq!(t.view(false, [-4.0, 2.0, 3.0], 0.01), [-4.0, 2.0, 3.0], "all of it, as 1.6's view");
+        let mut v = [0.0; 3];
+        for _ in 0..100 {
+            v = t.view(true, [-4.0, 2.0, 3.0], 0.01);
+        }
+        assert!((v[0] + 4.0 * VIEW_RECOIL_TRACKING).abs() < 1e-3 && (v[1] - 2.0 * VIEW_RECOIL_TRACKING).abs() < 1e-3 && v[2] == 3.0, "CS2's share, the roll whole: {v:?}");
+        let first = t.view(false, [-4.0, 2.0, 3.0], 0.01);
+        assert!(first[0] > -4.0 && first[0] < -4.0 * VIEW_RECOIL_TRACKING, "no jump back: {first:?}");
+        for _ in 0..100 {
+            v = t.view(false, [-4.0, 2.0, 3.0], 0.01);
+        }
+        assert!((v[0] + 4.0).abs() < 1e-3, "{v:?}");
     }
 }

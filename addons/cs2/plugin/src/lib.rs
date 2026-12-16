@@ -109,6 +109,10 @@ struct Cs2 {
     unseen_body: bool,
     /// The view's recoil, eased in ([`punch`]).
     punch: punch::Ease,
+    /// The view's share of the recoil ([`punch::Tracking`]), and whether CS2's crosshair showed
+    /// where the shots go at the last frame drawn.
+    tracking: punch::Tracking,
+    recoil_shown: bool,
     /// What has been loaded ahead of the frames ([`precache`]).
     precache: precache::Precache,
     /// CS2's crosshair, drawn by its own program; `None` when it cannot be built.
@@ -398,6 +402,7 @@ impl Plugin for Cs2 {
         let Some(crosshair) = self.crosshair.as_mut() else { return };
         let mut settings = cs2_gamehud::crosshair::Settings::read(&|name| cvars.value(name));
         settings.rescale(screen.height);
+        self.recoil_shown = settings.recoil && self.aim.is_some();
         let (w, h) = (screen.width as f32, screen.height as f32);
         let frame = cs2_gamehud::crosshair::Frame {
             center: [(w * 0.5).floor(), (h * 0.5).floor()],
@@ -413,8 +418,11 @@ impl Plugin for Cs2 {
         crosshair.draw(renderer, screen, &settings, &frame);
     }
 
+    /// The view's punch: eased in, and CS2's share of it while CS2's crosshair shows where the
+    /// shots go (the crosshair climbing with the spray by the rest).
     fn view_punch(&mut self, cvars: &gs_console::cvar::Cvars, punch: [f32; 3], frametime: f32) -> [f32; 3] {
-        self.punch.view(cvars.value(punch::SWITCH.0) != 0.0, punch, frametime)
+        let eased = self.punch.view(cvars.value(punch::SWITCH.0) != 0.0, punch, frametime);
+        self.tracking.view(std::mem::take(&mut self.recoil_shown), eased, frametime)
     }
 
     /// A stock view model the layer has a CS2 model for, or, for a server's own model of the

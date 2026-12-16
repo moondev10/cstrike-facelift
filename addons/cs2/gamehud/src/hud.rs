@@ -117,6 +117,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_SIZE: i32 = 4;
 /// The history's selection, as the entry's (`CTextEntry`'s `0x9f00ffff`), over the text.
 const HISTORY_SELECTION: [i32; 4] = [255, 255, 0, 159];
+/// Players a side's team counter shows avatars for: more, and both sides show their counts.
+const COUNTER_AVATARS: usize = 10;
 
 /// A place in the chat's history: a line's number and a byte of its text.
 type Place = (u64, usize);
@@ -362,9 +364,12 @@ impl Cs2Hud {
         state.speakers = shown.speaking.iter().filter_map(|&i| eng.player_info(i as i32).map(|p| p.name.clone())).collect();
         // CS2's team counter (`sub_180ECFBC0`): the players' avatars; the alive counts in their
         // place only with `cl_teamcounter_playercount_instead_of_avatars` while the round is
-        // played (not over, not in its freeze time) and the local player lives.
+        // played (not over, not in its freeze time) and the local player lives. More than
+        // [`COUNTER_AVATARS`] on a side run over the radar: the counts then, whatever the round
+        // (not in CS2, whose servers hold ten a side at most).
         state.team_counter.players = counter_players(hud, eng, &self.tally, inputs.loadout, &shown);
-        state.team_counter.counts = inputs.player_counts && shown.alive && view.freeze_over && !self.tally.round_over();
+        let crowded = [true, false].into_iter().any(|ct| state.team_counter.players.iter().filter(|p| p.ct == ct).count() > COUNTER_AVATARS);
+        state.team_counter.counts = crowded || (inputs.player_counts && shown.alive && view.freeze_over && !self.tally.round_over());
         let localize_arg = |a: String| if a.starts_with('#') { ((inputs.localize)(&a), a) } else { (a.clone(), a) };
         state.hint = shown.hint.as_ref().map(|text| {
             let (token, args) = self.hint.clone().unwrap_or_default();
