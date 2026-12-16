@@ -1,5 +1,5 @@
-//! The net graph's looks of its own beside CS:GO's (`net_graphstyle`): the same readings (frame
-//! rate, ping, loss and choke, the flows, the interpolation) and the same packets, drawn plainer:
+//! The net graph's own looks (`net_graphstyle`): the connection's readings (frame rate, ping,
+//! loss and choke, the flows, the interpolation) and its packets, drawn plainly:
 //! - 1, a line: the readings in a row, each name muted and its value bright, coloured only when
 //!   it is bad;
 //! - 2, a panel: the readings over a card, the packets' latency a line over its own area with
@@ -16,24 +16,24 @@ use cs_plugin::{NetGraphView, NetLink};
 use gs_console::cvar::Cvars;
 use gs_draw::{FontId, Screen};
 
-use super::{DROPPED, FRAMERATE_AVG_FRAC, INVALID, NetGraphPanel, SCHEME_NAME, SKIPPED, TIMINGS, fill};
+use super::{DROPPED, FPS_SMOOTHING, INVALID, NetGraphPanel, SCHEME_NAME, TIMINGS, fill};
 
-/// The looks: CS:GO's ([`super`]) and these.
+/// The looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Style {
-    CsGo,
     Line,
     Panel,
     Bars,
 }
 
 impl Style {
-    pub(super) fn from_cvar(value: f32) -> Style {
+    /// The look `net_graphstyle` names; none for another value.
+    pub(super) fn from_cvar(value: f32) -> Option<Style> {
         match value as i32 {
-            1 => Style::Line,
-            2 => Style::Panel,
-            3 => Style::Bars,
-            _ => Style::CsGo,
+            1 => Some(Style::Line),
+            2 => Some(Style::Panel),
+            3 => Some(Style::Bars),
+            _ => None,
         }
     }
 }
@@ -218,8 +218,7 @@ fn draw_row(screen: &mut Screen, items: &[Item], (x, y): (i32, i32), name: FontI
 }
 
 impl NetGraphPanel {
-    /// The net graph in `style` at `level` (`net_graph`), from the packets [`Self::frame_data`]
-    /// and [`Self::command_info`] took in this frame.
+    /// The net graph in `style` at `level` (`net_graph`), from the packets taken in this frame.
     pub(super) fn paint_style(&mut self, style: Style, view: &NetGraphView, cvars: &Cvars, screen: &mut Screen, level: i32) {
         let font = |screen: &mut Screen, name: &str| screen.plugin_font(SCHEME_NAME, name, true);
         let (Some(value), Some(big), Some(label), Some(small)) = (font(screen, "NetStyleValue"), font(screen, "NetStyleBig"), font(screen, "NetStyleLabel"), font(screen, "NetStyleSmall")) else {
@@ -232,14 +231,13 @@ impl NetGraphPanel {
             Style::Line => self.paint_line(screen, fonts, &readings, level, pos),
             Style::Panel => self.paint_panel(screen, fonts, &readings, level, pos),
             Style::Bars => self.paint_bars(screen, fonts, &readings, level, pos),
-            Style::CsGo => {}
         }
     }
 
-    /// The readings: the frame rate smoothed as CS:GO's text does, the window's averages, the
-    /// flows, the interpolation and the rates asked for.
+    /// The readings: the frame time smoothed over the frames, the window's averages, the flows,
+    /// the interpolation and the rates asked for.
     fn readings(&mut self, view: &NetGraphView, cvars: &Cvars) -> Readings {
-        self.framerate = FRAMERATE_AVG_FRAC * self.framerate + (1.0 - FRAMERATE_AVG_FRAC) * view.frametime as f32;
+        self.framerate = FPS_SMOOTHING * self.framerate + (1.0 - FPS_SMOOTHING) * view.frametime as f32;
         if self.framerate <= 0.0 {
             self.framerate = 1.0;
         }
@@ -316,7 +314,7 @@ impl NetGraphPanel {
             let p = self.latency[self.incoming.wrapping_sub(a as u32) as usize & (TIMINGS - 1)];
             match p.latency {
                 DROPPED => Some((a, None)),
-                INVALID | SKIPPED => None,
+                INVALID => None,
                 ms => Some((a, Some((ms, p.choked)))),
             }
         })

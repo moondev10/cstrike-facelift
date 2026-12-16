@@ -1,6 +1,6 @@
 [package]
 name = "csgo-netgraph"
-description = "CS:GO's net_graph as an addon of the game: the engine's net graph drawn as CS:GO's CNetGraphPanel draws it, with its fonts, colours, layout and cvars"
+description = "The net graph as an addon of the game: the connection's readings and packets in looks of its own (a line, a panel, bars)"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

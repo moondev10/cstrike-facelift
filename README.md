@@ -40,8 +40,8 @@ changes, and only on your screen.
   neural network, and a relief map the CS2 world lights per texel. It runs ONNX Runtime with
   DirectML on the GPU; the launcher downloads the runtime and the models (pinned addresses and
   SHA-256). Upscaled textures are cached beside the game. `upscale 0` turns it off.
-- **CS:GO's net graph** (`addons/netgraph`): the engine's `net_graph` drawn as CS:GO draws it, or
-  in looks of its own (`net_graphstyle` 1 a line, 2 a panel, 3 bars; `net_graphpos` 0 to 5 the
+- **The net graph** (`addons/netgraph`): the engine's `net_graph` in looks of its own
+  (`net_graphstyle` 1 a line, the default, 2 a panel, 3 bars; `net_graphpos` 0 to 5 the
   bottom's or the top's left, right or middle). On unless `CSGO_NETGRAPH=0`.
 - **The launcher** (`addons/launcher`): the recent servers in a slide show over CS2's
   screenshots of their maps, Steam friends in Counter-Strike, the releases, Start Game, and the
