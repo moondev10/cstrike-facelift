@@ -7,26 +7,26 @@ exclude = ["addons/cs2/shaders"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.96"
-version = "0.1.12"
+version = "0.1.13"
 publish = false
 
 [workspace.dependencies]
 # The game (cstrike_rust), at the commit these addons are built against.
-cs-client = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-cs-plugin = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-assets = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-common = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-console = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-draw = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-formats = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-fs = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-render = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-serverquery = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-sound = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-steam = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-studio = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-vgui = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
-gs-world = { git = "https://github.com/moondev10/cstrike_rust", rev = "d3ae10f0754786a2009abe9d59d2440913b3bbc1" }
+cs-client = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+cs-plugin = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-assets = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-common = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-console = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-draw = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-formats = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-fs = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-render = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-serverquery = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-sound = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-steam = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-studio = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-vgui = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
+gs-world = { git = "https://github.com/moondev10/cstrike_rust", rev = "96e2ece03dece9a4529b1dc3320e27b038a683ef" }
 
 csgo-netgraph = { path = "addons/netgraph" }
 texture-upscale = { path = "addons/upscale" }

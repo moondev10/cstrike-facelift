@@ -8,8 +8,9 @@
 //!   of the readings and one of the flows.
 //!
 //! Each follows `net_graph`'s level (2: the flows and the interpolation; 3: the frames' times)
-//! and `net_graphpos` (left, right, centred, else 640ths of the width), over the HUD's bottom
-//! row.
+//! and stands where `net_graphpos` puts it ([`place`]): at the bottom left, right or middle (0,
+//! 1, 2, as CS:GO's), at the top left, right or middle (3, 4, 5), else at the bottom that many
+//! 640ths of the width across; against the edge, clear of the HUD that stays in that place.
 
 use cs_plugin::{NetGraphView, NetLink};
 use gs_console::cvar::Cvars;
@@ -56,9 +57,16 @@ const CAP: [u8; 4] = [255, 255, 255, 235];
 const BASE: [u8; 4] = [255, 255, 255, 56];
 /// The frame time the frames' bars reach the top at, seconds (30 frames a second).
 const FRAME_TOP: f32 = 1.0 / 30.0;
-/// How far over the screen's bottom the looks end, at 1080 lines: clear of the HUD's bottom row
-/// (CS2's health, emblem and ammo; 1.6's numbers).
-const BOTTOM: f32 = 112.0;
+/// How far off the edge a look stands, at 1080 lines, at the bottom left, middle and right and
+/// at the top left, middle and right: clear of the HUD always there (CS2's money, its health and
+/// ammo bar, its weapon selection up to 240 over the bottom at the right as it comes and goes;
+/// its radar, its scores), for the look not to move with it.
+const BOTTOM_LEFT: f32 = 78.0;
+const BOTTOM_MIDDLE: f32 = 96.0;
+const BOTTOM_RIGHT: f32 = 252.0;
+const TOP_LEFT: f32 = 340.0;
+const TOP_MIDDLE: f32 = 124.0;
+const TOP_RIGHT: f32 = 12.0;
 
 /// What is read out.
 struct Readings {
@@ -128,8 +136,8 @@ fn scale_ms(highest: i32) -> i32 {
     if m <= 200 { (m + 49) / 50 * 50 } else { (m + 99) / 100 * 100 }
 }
 
-/// Where a block `w` wide stands across a screen `sw` wide by `net_graphpos`, `margin` off the
-/// edges.
+/// Where a block `w` wide stands across a screen `sw` wide by CS:GO's `net_graphpos` (left,
+/// right, centred, else 640ths of the width), `margin` off the sides.
 fn block_x(sw: i32, w: i32, pos: i32, margin: i32) -> i32 {
     match pos {
         0 => margin,
@@ -137,6 +145,28 @@ fn block_x(sw: i32, w: i32, pos: i32, margin: i32) -> i32 {
         2 => (sw - w) / 2,
         _ => ((pos as f32 * sw as f32 / 640.0) as i32).clamp(margin, (sw - w - margin).max(margin)),
     }
+}
+
+/// Where a look `w` by `h` stands on the screen by `net_graphpos` (0, 1, 2 the bottom's left,
+/// right and middle; 3, 4, 5 the top's; else the bottom, that many 640ths across), against the
+/// edge and clear of the HUD there; and whether at the top.
+fn place(screen: &Screen, (w, h): (i32, i32), pos: i32) -> (i32, i32, bool) {
+    let s = screen.height as f32 / 1080.0;
+    let (sw, sh) = (screen.width as i32, screen.height as i32);
+    let (top, across) = match pos {
+        3..=5 => (true, pos - 3),
+        _ => (false, pos),
+    };
+    let off = match (top, across) {
+        (false, 0) => BOTTOM_LEFT,
+        (false, 2) => BOTTOM_MIDDLE,
+        (false, _) => BOTTOM_RIGHT,
+        (true, 0) => TOP_LEFT,
+        (true, 2) => TOP_MIDDLE,
+        (true, _) => TOP_RIGHT,
+    };
+    let y = if top { px(s, off) } else { sh - px(s, off) - h };
+    (block_x(sw, w, across, px(s, 12.0)), y, top)
 }
 
 /// How far below a `big` font's cell top a `small` font's cell starts for their baselines to
@@ -252,21 +282,30 @@ impl NetGraphPanel {
         items
     }
 
-    /// The line: the readings in a row at the bottom, the flows in a smaller one over it.
+    /// The line: the readings in a row against the edge, the flows in a smaller one on its
+    /// inner side (over it at the bottom, under it at the top), each row aligned as the look.
     fn paint_line(&self, screen: &mut Screen, f: Fonts, r: &Readings, level: i32, pos: i32) {
         let s = screen.height as f32 / 1080.0;
-        let (sw, sh) = (screen.width as i32, screen.height as i32);
-        let (gap, space, margin) = (px(s, 18.0), px(s, 5.0), px(s, 12.0));
+        let (gap, space, between) = (px(s, 18.0), px(s, 5.0), px(s, 3.0));
         let main = Self::main_items(r);
-        let w = row_width(screen, &main, f.label, f.value, gap, space);
-        let y = sh - px(s, BOTTOM) - screen.font_tall(f.value);
-        draw_row(screen, &main, (block_x(sw, w, pos, margin), y), f.label, f.value, gap, space);
-        if level >= 2 {
-            let detail = Self::detail_items(r, level);
-            let (gap, space) = (px(s, 12.0), px(s, 4.0));
-            let w = row_width(screen, &detail, f.label, f.small, gap, space);
-            let y = y - px(s, 3.0) - screen.font_tall(f.small);
-            draw_row(screen, &detail, (block_x(sw, w, pos, margin), y), f.label, f.small, gap, space);
+        let main_w = row_width(screen, &main, f.label, f.value, gap, space);
+        let main_tall = screen.font_tall(f.value);
+        let detail = if level >= 2 { Self::detail_items(r, level) } else { Vec::new() };
+        let (dgap, dspace) = (px(s, 12.0), px(s, 4.0));
+        let detail_w = row_width(screen, &detail, f.label, f.small, dgap, dspace);
+        let detail_tall = if detail.is_empty() { 0 } else { screen.font_tall(f.small) + between };
+        let w = main_w.max(detail_w);
+        let (x, y, top) = place(screen, (w, main_tall + detail_tall), pos);
+        // Each row placed in the block as the block is on the screen: left, right or centred.
+        let row_x = |rw: i32| match pos % 3 {
+            0 if pos < 6 => x,
+            1 if pos < 6 => x + w - rw,
+            _ => x + (w - rw) / 2,
+        };
+        let (main_y, detail_y) = if top { (y, y + main_tall + between) } else { (y + detail_tall, y) };
+        draw_row(screen, &main, (row_x(main_w), main_y), f.label, f.value, gap, space);
+        if !detail.is_empty() {
+            draw_row(screen, &detail, (row_x(detail_w), detail_y), f.label, f.small, dgap, dspace);
         }
     }
 
@@ -288,12 +327,11 @@ impl NetGraphPanel {
         self.packets(n).filter_map(|(_, p)| p.map(|(ms, _)| ms)).max().unwrap_or(0)
     }
 
-    /// The panel: a card at the bottom with the readings in four cells, the packets' latency as
-    /// a line over its area (lost packets red, choked ones amber at its foot), the flows
-    /// (level 2) and the frames' times (level 3).
+    /// The panel: a card with the readings in four cells, the packets' latency as a line over
+    /// its area (lost packets red, choked ones amber at its foot), the flows (level 2) and the
+    /// frames' times (level 3).
     fn paint_panel(&self, screen: &mut Screen, f: Fonts, r: &Readings, level: i32, pos: i32) {
         let s = screen.height as f32 / 1080.0;
-        let (sw, sh) = (screen.width as i32, screen.height as i32);
         let (pad, w) = (px(s, 12.0), px(s, 312.0));
         let (label_tall, big_tall, small_tall) = (screen.font_tall(f.label), screen.font_tall(f.big), screen.font_tall(f.small));
         let cells_h = label_tall + px(s, 2.0) + big_tall;
@@ -301,7 +339,7 @@ impl NetGraphPanel {
         let flows_h = if level >= 2 { px(s, 10.0) + small_tall } else { 0 };
         let frames_h = if level >= 3 { px(s, 12.0) + label_tall + px(s, 4.0) + px(s, 24.0) } else { 0 };
         let h = pad + cells_h + px(s, 12.0) + chart_h + flows_h + frames_h + pad;
-        let (x, y) = (block_x(sw, w, pos, px(s, 12.0)), sh - px(s, BOTTOM) - h);
+        let (x, y, _) = place(screen, (w, h), pos);
         fill(screen, x, y, w, h, CARD);
         for (ex, ey, ew, eh) in [(x, y, w, 1), (x, y + h - 1, w, 1), (x, y + 1, 1, h - 2), (x + w - 1, y + 1, 1, h - 2)] {
             fill(screen, ex, ey, ew, eh, EDGE);
@@ -400,7 +438,6 @@ impl NetGraphPanel {
     /// value at its end), the flows under them (level 2).
     fn paint_bars(&self, screen: &mut Screen, f: Fonts, r: &Readings, level: i32, pos: i32) {
         let s = screen.height as f32 / 1080.0;
-        let (sw, sh) = (screen.width as i32, screen.height as i32);
         let (w, h, stride) = (px(s, 264.0), px(s, 40.0), px(s, 3.0));
         let bar = (stride * 2 / 3).max(1);
         let (gap, space) = (px(s, 14.0), px(s, 4.0));
@@ -409,8 +446,7 @@ impl NetGraphPanel {
         let detail = if level >= 2 { Self::detail_items(r, level) } else { Vec::new() };
         let below = if detail.is_empty() { 0 } else { px(s, 6.0) + small_tall };
         let total = small_tall + px(s, 6.0) + h + below;
-        let x = block_x(sw, w, pos, px(s, 12.0));
-        let mut y = sh - px(s, BOTTOM) - total;
+        let (x, mut y, _) = place(screen, (w, total), pos);
         draw_row(screen, &main, (x, y), f.label, f.small, gap, space);
         y += small_tall + px(s, 6.0);
         let n = w / stride;
