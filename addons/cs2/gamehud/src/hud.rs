@@ -41,8 +41,9 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 /// menus); the others stand in for HUD elements and draw under that text.
 const VIEWPORT: [(&str, &str); 5] = [cs2_hud::BUY_MENU, cs2_hud::TEAM_SELECT, cs2_hud::CLASS_SELECT, cs2_hud::MOTD, cs2_hud::SCOREBOARD];
 
-/// The elements the original's status bar keeps clear of: those always in place on the screen
-/// where the original shows nothing (the radar, the scores, the money, the health and ammo bar).
+/// The elements the original's text (the server's messages, the status bar) keeps clear of:
+/// those always in place on the screen where the original shows nothing (the radar, the scores,
+/// the money, the health and ammo bar).
 const FIXED: [(&str, &str); 4] = [cs2_hud::RADAR, cs2_hud::TEAM_COUNTER, cs2_hud::MONEY, cs2_hud::HEALTH_AMMO];
 
 pub struct Cs2Hud {

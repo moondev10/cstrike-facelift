@@ -14,14 +14,20 @@
 //! The server's tick rate and frame rate are not known to a GoldSrc client: the `tick`/`sv`
 //! line and the rate colours compared with the tick rate are left out (the update rate's
 //! comparison with the interpolation stays).
+//!
+//! `net_graphstyle` (not CS:GO's) draws the same readings and packets in looks of the port's
+//! own ([`styles`]).
+
+mod styles;
 
 use cs_plugin::{NetGraphView, NetLink};
 use gs_console::cvar::Cvars;
 use gs_draw::{FontId, Screen};
 
 /// CS:GO's own cvars, with their defaults (`net_graph`, `net_graphpos` and `net_scale` are the
-/// engine's).
-pub const CVARS: [(&str, &str); 7] = [
+/// engine's), and the look (`net_graphstyle`, the port's: 0 CS:GO's, 1 a line, 2 a panel, 3
+/// bars).
+pub const CVARS: [(&str, &str); 8] = [
     ("net_graphheight", "64"),
     ("net_graphsolid", "1"),
     ("net_graphtext", "1"),
@@ -29,6 +35,7 @@ pub const CVARS: [(&str, &str); 7] = [
     ("net_graphshowlatency", "1"),
     ("net_graphshowinterp", "1"),
     ("net_graphproportionalfont", "1"),
+    ("net_graphstyle", "0"),
 ];
 
 /// The fonts the panel asks its scheme for (`ApplySchemeSettings`).
@@ -41,6 +48,9 @@ pub const CVARS: [(&str, &str); 7] = [
 /// them in the original). Its proportional size (`net_graphproportionalfont`) is a font of its
 /// own, 7 at the 480-line base: 15 at 1080 lines, 21 at 1440 [INFERENCE: the guessed 14 scaled
 /// by `SH / 480` outgrows the screen's text].
+///
+/// The `NetStyle` fonts are the port's looks' ([`styles`]), proportional: Bahnschrift for the
+/// values and the smaller rows, Segoe UI Semibold for the names.
 const SCHEME: &str = r#"Scheme
 {
 	Fonts
@@ -65,6 +75,49 @@ const SCHEME: &str = r#"Scheme
 				"weight"	"0"
 				"outline"	"1"
 				"antialias"	"1"
+			}
+		}
+		"NetStyleValue"
+		{
+			"1"
+			{
+				"name"		"Bahnschrift"
+				"tall"		"8"
+				"weight"	"0"
+				"antialias"	"1"
+				"dropshadow"	"1"
+			}
+		}
+		"NetStyleBig"
+		{
+			"1"
+			{
+				"name"		"Bahnschrift"
+				"tall"		"10"
+				"weight"	"0"
+				"antialias"	"1"
+			}
+		}
+		"NetStyleLabel"
+		{
+			"1"
+			{
+				"name"		"Segoe UI Semibold"
+				"tall"		"6"
+				"weight"	"600"
+				"antialias"	"1"
+				"dropshadow"	"1"
+			}
+		}
+		"NetStyleSmall"
+		{
+			"1"
+			{
+				"name"		"Bahnschrift"
+				"tall"		"6"
+				"weight"	"0"
+				"antialias"	"1"
+				"dropshadow"	"1"
 			}
 		}
 		"DefaultVerySmall"
@@ -240,6 +293,9 @@ pub struct NetGraphPanel {
     frame_times: [f32; FRAME_HISTORY],
     frame_index: usize,
     variability: f32,
+    /// Every frame's time, the latest at `frame_head` (the looks' frame bars).
+    frames: Vec<f32>,
+    frame_head: usize,
     lines: Vec<Segment>,
     netgraph_height: i32,
 }
@@ -265,6 +321,8 @@ impl Default for NetGraphPanel {
             frame_times: [0.0; FRAME_HISTORY],
             frame_index: 0,
             variability: 0.0,
+            frames: vec![0.0; TIMINGS],
+            frame_head: 0,
             lines: Vec::new(),
             netgraph_height: 100,
         }
@@ -321,6 +379,13 @@ impl NetGraphPanel {
             return;
         }
         screen.add_plugin_scheme(SCHEME_NAME, SCHEME);
+        let style = styles::Style::from_cvar(cvars.value("net_graphstyle"));
+        if style != styles::Style::CsGo {
+            self.frame_data(view, cvars);
+            self.command_info(view);
+            self.paint_style(style, view, cvars, screen, graphtype);
+            return;
+        }
         let (Some(fixed), Some(proportional), Some(small)) = (
             screen.plugin_font(SCHEME_NAME, "DefaultFixedOutline", false),
             screen.plugin_font(SCHEME_NAME, "DefaultFixedOutlineProportional", true),
@@ -356,6 +421,8 @@ impl NetGraphPanel {
     /// `CFrameTimer::ComputeFrameVariability`'s deviation of the frame times over the last
     /// [`FRAME_HISTORY`] frames (each at most a quarter second); kept while fewer than two.
     fn frame_variability(&mut self, frametime: f32) {
+        self.frame_head = (self.frame_head + 1) & (TIMINGS - 1);
+        self.frames[self.frame_head] = frametime;
         self.frame_times[self.frame_index] = frametime;
         self.frame_index = (self.frame_index + 1) % FRAME_HISTORY;
         let times: Vec<f64> = self.frame_times.iter().filter(|&&t| t != 0.0).map(|&t| f64::from(t).min(0.25)).collect();

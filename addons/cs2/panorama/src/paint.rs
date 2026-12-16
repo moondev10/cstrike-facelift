@@ -116,6 +116,16 @@ fn reach(s: &Option<Shadow>) -> f32 {
 /// The bounds of what panel `i` and its shown descendants draw (empty containers left out,
 /// shadows and blurs included), their transforms applied under `parent`, joined to `acc`.
 pub(crate) fn bounds(tree: &Tree, i: usize, parent: Transform, acc: Option<Rect>, skip: &[usize]) -> Option<Rect> {
+    bounds_of(tree, i, parent, acc, skip, true)
+}
+
+/// [`bounds`] without the particle scenes, which draw only while an effect plays (a kill's
+/// flourish over the ammo): the box of what stays on the screen.
+pub(crate) fn solid_bounds(tree: &Tree, i: usize, parent: Transform, acc: Option<Rect>, skip: &[usize]) -> Option<Rect> {
+    bounds_of(tree, i, parent, acc, skip, false)
+}
+
+fn bounds_of(tree: &Tree, i: usize, parent: Transform, acc: Option<Rect>, skip: &[usize], particles: bool) -> Option<Rect> {
     let p = &tree.panels[i];
     if !p.style.visible || p.style.opacity <= 0.0 {
         return acc;
@@ -124,7 +134,8 @@ pub(crate) fn bounds(tree: &Tree, i: usize, parent: Transform, acc: Option<Rect>
     let abs = panel_transform(parent, s, p.rect);
     let mut acc = acc;
     let r = p.rect;
-    if draws(tree, i) && r.w > 0.0 && r.h > 0.0 {
+    let draws = draws(tree, i) && (particles || p.kind != "ParticleScenePanel");
+    if draws && r.w > 0.0 && r.h > 0.0 {
         let m = reach(&s.text_shadow).max(reach(&s.img_shadow)).max(reach(&s.box_shadow));
         let mut corners = [(r.x - m, r.y - m), (r.x + r.w + m, r.y - m), (r.x - m, r.y + r.h + m), (r.x + r.w + m, r.y + r.h + m)].map(|(x, y)| Point::from_xy(x, y));
         abs.map_points(&mut corners);
@@ -135,7 +146,7 @@ pub(crate) fn bounds(tree: &Tree, i: usize, parent: Transform, acc: Option<Rect>
     let before = acc;
     let mut children = None;
     for &c in p.children.iter().filter(|c| !skip.contains(c)) {
-        children = bounds(tree, c, abs, children, skip);
+        children = bounds_of(tree, c, abs, children, skip, particles);
     }
     // A clipping panel's children show within its cut only.
     if let Some(cut) = s.cut(r)
@@ -153,7 +164,7 @@ pub(crate) fn bounds(tree: &Tree, i: usize, parent: Transform, acc: Option<Rect>
     }
     // A blurred panel spreads what it and its children draw.
     if s.blur > 0.0
-        && let Some(b) = acc.filter(|_| acc != before || draws(tree, i))
+        && let Some(b) = acc.filter(|_| acc != before || draws)
     {
         let m = s.blur * 3.0 * scale_of(&abs);
         acc = Some(Rect { x: b.x - m, y: b.y - m, w: b.w + 2.0 * m, h: b.h + 2.0 * m });

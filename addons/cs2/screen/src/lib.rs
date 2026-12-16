@@ -68,11 +68,12 @@ impl Frames {
         }
     }
 
-    /// Element `k`'s box on the screen (`x y w h`, pixels) as last drawn; `None` showing nothing.
+    /// Element `k`'s box on the screen (`x y w h`, pixels) as last drawn, its particle scenes
+    /// (drawing only while an effect plays) left out; `None` showing nothing else.
     pub fn bounds(&self, k: usize) -> Option<[i32; 4]> {
         let e = self.gpu.element(k)?;
-        let t = [&e.normal, &e.additive, &e.blur].into_iter().flatten().next()?;
-        Some([e.x, e.y, t.width as i32, t.height as i32])
+        [&e.normal, &e.additive, &e.blur].into_iter().flatten().next()?;
+        e.solid
     }
 
     /// How many elements the document has.

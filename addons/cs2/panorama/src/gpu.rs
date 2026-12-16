@@ -70,6 +70,8 @@ pub struct Target {
 pub struct Element {
     pub x: i32,
     pub y: i32,
+    /// Its box but its particle scenes ([`Canvas::solid`]).
+    pub solid: Option<[i32; 4]>,
     pub normal: Option<Target>,
     pub additive: Option<Target>,
     pub blur: Option<Target>,
@@ -354,6 +356,7 @@ impl Renderer {
             }
             self.elements[k].x = canvas.x;
             self.elements[k].y = canvas.y;
+            self.elements[k].solid = canvas.solid;
         }
         self.run(device, queue, plan);
         for p in &mut self.pool {

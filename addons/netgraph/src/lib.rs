@@ -1,7 +1,9 @@
 //! CS:GO's `net_graph` as an addon of the game (a [`cs_plugin::Plugin`]): the engine's net graph
 //! drawn as CS:GO's `CNetGraphPanel` draws it (cstrike15 `game/client/vgui_netgraphpanel.cpp`,
 //! ported in [`graph`]), with its fonts, colours, layout and cvars, from what the GoldSrc client
-//! knows of its connection. On unless `CSGO_NETGRAPH=0` is in the environment.
+//! knows of its connection; or, by `net_graphstyle`, in looks of its own (a line of readings, a
+//! panel with the latency's line, latency bars). On unless `CSGO_NETGRAPH=0` is in the
+//! environment.
 
 mod graph;
 
@@ -27,8 +29,8 @@ impl Plugin for NetGraphAddon {
     }
 
     /// CS:GO's own net_graph cvars (`net_graph`, `net_graphpos` and `net_scale` are the
-    /// engine's, with the same defaults), archived and hidden from the server like the CS2
-    /// layer's.
+    /// engine's, with the same defaults) and the look's, archived and hidden from the server
+    /// like the CS2 layer's.
     fn register(&self, console: &mut Console) {
         for (name, default) in graph::CVARS {
             console.register_cvar(name, default, flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);

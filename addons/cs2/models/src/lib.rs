@@ -790,11 +790,13 @@ impl Layer {
         // graph, over the time the game takes. In CS2's look a draw, a reload or a silencer
         // change, near its own pace, ready at CS2's ready moment; in time with the game a bolt's
         // or pump's shot too, each played whole by then, and a shotgun's next shell put in when
-        // the game credits it.
-        let shot = f.in_time && action == Some(WeaponAction::Fire) && CYCLED.contains(&key.as_str());
+        // the game credits it. A knife keeps CS2's look even in time with the game: its clips
+        // sped up or slowed down that far break up.
+        let in_time = f.in_time && key != weapons::KNIFE;
+        let shot = in_time && action == Some(WeaponAction::Fire) && CYCLED.contains(&key.as_str());
         let paced = if driver.take_timed() || shot {
-            f.busy_for.map(|left| (driver.ready_event(f.in_time), left))
-        } else if f.in_time {
+            f.busy_for.map(|left| (driver.ready_event(in_time), left))
+        } else if in_time {
             shell_time(&key, action).map(|shell| ("WPN_RELOAD_ADD_AMMO", shell - age))
         } else {
             None
@@ -804,8 +806,8 @@ impl Layer {
             let measuring = std::time::Instant::now();
             if let Some(own) = player.time_to(event, (&first, &then), PROBE, &mut self.graphs, &self.vpk, &vm.rig) {
                 let pace = own / (left + age);
-                let pace = if f.in_time { pace } else { pace.clamp(PACE.0, PACE.1) };
-                driver.set_speed(pace, f.in_time);
+                let pace = if in_time { pace } else { pace.clamp(PACE.0, PACE.1) };
+                driver.set_speed(pace, in_time);
                 log::debug!(
                     "CS2 view model {key}: {:?} {own:.3} s in CS2, {left:.3} s left in the game at {:.3}: pace {pace:.3} (to {event}, measured in {} ms)",
                     driver.action(),

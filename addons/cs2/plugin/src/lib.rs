@@ -377,7 +377,8 @@ impl Plugin for Cs2 {
         }
     }
 
-    /// The CS2 HUD's fixed elements: the original's status bar keeps clear of them.
+    /// The CS2 HUD's fixed elements: the original's text (the server's messages, the status
+    /// bar) keeps clear of them.
     fn hud_boxes(&self) -> Vec<[i32; 4]> {
         self.hud.as_ref().map(Cs2Hud::boxes).unwrap_or_default()
     }

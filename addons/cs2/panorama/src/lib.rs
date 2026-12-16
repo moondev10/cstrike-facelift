@@ -540,6 +540,8 @@ impl Panorama {
             let shown_at = el.filter(|&i| shown(tree, i)).and_then(|i| {
                 let skip: Vec<usize> = roots.iter().copied().filter(|&r| r != i).collect();
                 let bounds = paint::bounds(tree, i, Transform::identity(), None, &skip)?;
+                let solid = paint::solid_bounds(tree, i, Transform::identity(), None, &skip)
+                    .map(|b| [(b.x * scale).floor() as i32, (b.y * scale).floor() as i32, (b.w * scale).ceil() as i32, (b.h * scale).ceil() as i32]);
                 // A margin for transforms and antialiasing past the boxes.
                 let pad = 4.0;
                 let (mut x0, mut y0) = ((bounds.x * scale).floor() - pad, (bounds.y * scale).floor() - pad);
@@ -552,9 +554,9 @@ impl Panorama {
                     (x0, y0) = (x0.max(0.0), y0.max(0.0));
                     (w, h) = (x1 - x0, y1 - y0);
                 }
-                (w > 0.0 && h > 0.0).then_some((i, x0 as i32, y0 as i32, w as u32, h as u32))
+                (w > 0.0 && h > 0.0).then_some((i, x0 as i32, y0 as i32, w as u32, h as u32, solid))
             });
-            let Some((i, x0, y0, width, height)) = shown_at else {
+            let Some((i, x0, y0, width, height, solid)) = shown_at else {
                 screen.store.finish_element(k, false);
                 if std::mem::replace(&mut screen.shown[k], false) || forced[k] {
                     canvases.push((k, None));
@@ -565,7 +567,7 @@ impl Panorama {
                 .paint(i, Transform::from_translate(-x0 as f32, -y0 as f32).pre_scale(scale, scale));
             screen.store.finish_element(k, true);
             screen.shown[k] = true;
-            canvases.push((k, Some(Canvas { x: x0, y: y0, width, height, normal: lists.normal, additive: lists.additive, blur: lists.blur })));
+            canvases.push((k, Some(Canvas { x: x0, y: y0, width, height, solid, normal: lists.normal, additive: lists.additive, blur: lists.blur })));
         }
         let textures = screen.store.finish();
         let buttons = screen

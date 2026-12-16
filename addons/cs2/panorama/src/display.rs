@@ -176,6 +176,9 @@ pub struct Canvas {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    /// The box (`x y w h`, screen pixels) of what it draws but its particle scenes, which draw
+    /// only while an effect plays; none when they are all it has.
+    pub solid: Option<[i32; 4]>,
     pub normal: Vec<Cmd>,
     pub additive: Vec<Cmd>,
     pub blur: Vec<Cmd>,
