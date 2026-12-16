@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-anim"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-assets",
  "glam",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-assets"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aes",
  "glam",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-audio"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-assets",
  "libloading 0.8.9",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-effects"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-frontend"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-gamehud"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "arboard",
  "cs-client",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-goldsrc"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-render",
  "gs-render",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-hud"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-assets",
  "cs2-panorama",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-items"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-assets",
  "log",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-level"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-menu"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-models"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-client",
  "cs2-anim",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-panorama"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-particles"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-plugin"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-client",
  "cs-plugin",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-render"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-screen"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-panorama",
  "gs-draw",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-sound"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-vgui"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-assets",
  "cs2-panorama",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-viewer"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "csgo-netgraph"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-plugin",
  "gs-console",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "cstrike-facelift"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "cstrike-launcher"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs2-assets",
  "eframe",
@@ -1252,6 +1252,7 @@ dependencies = [
  "image",
  "libloading 0.8.9",
  "rfd",
+ "serde_json",
  "sha2",
  "texture-upscale",
  "ureq",
@@ -4406,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "texture-upscale"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cs-client",
  "cs-plugin",

@@ -1,22 +1,31 @@
-//! A small launcher beside the game (`cstrike-game.exe`): a home page (the game, Play, the
-//! servers last played on and how they are now, the Steam profile) and a settings page (where
-//! Half-Life and Counter-Strike 2 are, the CS2 look and the texture upscaler, the upscaler's
-//! files downloaded, more launch options). Play in the CS2 look first translates CS2's shaders
-//! this PC has not yet, behind a progress window ([`shaders`]). The game runs without it as well;
-//! the launcher only fills in its command line and environment. A newer release on GitHub is
-//! shown under the title, a link to its page ([`update`]); nothing updates by itself.
+//! A small launcher beside the game (`cstrike-game.exe`). The picture fills the window; a dark
+//! bar down its left edge holds the Steam user, the game and a button to the game's folder. Over
+//! the picture: the game's name, version and look, a button to the releases (a newer one when
+//! there is: [`update`]), then a panel: a slide show of the servers played on and those the
+//! friends are on (each over CS2's screenshot of its map: [`maps`]; a click joins it), and under
+//! it three lists: the recent servers, the friends in Counter-Strike and the releases. The
+//! friends online stand down the right edge. Start Game is in the bottom corner, with a menu
+//! beside it (the player's name, the Steam login, the game's folder, the settings) and, left of
+//! it, what is under way (CS2's shaders translated before a start in the CS2 look: [`shaders`];
+//! the upscaler's files downloaded) or wrong. The settings (where Half-Life and Counter-Strike 2
+//! are, the CS2 look and the texture upscaler, more launch options) open in a window over it
+//! all. The game runs without the launcher as well; it only fills in its command line and
+//! environment. Nothing updates by itself.
 
 #![windows_subsystem = "windows"]
 
 mod config;
 mod download;
 mod friends;
+mod maps;
 mod motion;
 mod servers;
 mod shaders;
 mod update;
 
 use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::ffi::OsStr;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,30 +33,61 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use config::Config;
-use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2, emath::easing, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2, emath::easing, pos2, vec2};
 
-const SIZE: Vec2 = vec2(1120.0, 700.0);
-/// The text, muted text, accent (what is on, what to press), found and not found, and the
-/// smoked glass the panels are.
+const SIZE: Vec2 = vec2(1280.0, 720.0);
+/// The text, muted text, the accent (Start Game, the list shown, what is on) lighter under a
+/// hover and darker pressed, the lines under the game's name, found and not found, and the ink
+/// on the accent.
 const TEXT: Color32 = Color32::from_rgb(242, 242, 245);
 const MUTED: Color32 = Color32::from_rgb(170, 174, 184);
-const ACCENT: Color32 = Color32::from_rgb(232, 160, 48);
+const ACCENT: Color32 = Color32::from_rgb(255, 210, 46);
+const ACCENT_HOT: Color32 = Color32::from_rgb(255, 224, 110);
+const ACCENT_DOWN: Color32 = Color32::from_rgb(230, 186, 30);
+const GOLD: Color32 = Color32::from_rgb(244, 226, 186);
 const GOOD: Color32 = Color32::from_rgb(110, 210, 120);
 const BAD: Color32 = Color32::from_rgb(235, 100, 90);
-const GLASS: Color32 = Color32::from_rgba_premultiplied(10, 11, 14, 170);
+const INK: Color32 = Color32::from_rgb(14, 14, 16);
+/// The dark bar down the left edge, the smoked glass under the slide show, the windows over the
+/// page (the menu, the settings) and their edges.
+const BAR: Color32 = Color32::from_rgba_premultiplied(8, 8, 10, 205);
+const GLASS: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 120);
+const WINDOW: Color32 = Color32::from_rgba_premultiplied(20, 21, 25, 248);
 const GLASS_LINE: Color32 = Color32::from_rgba_premultiplied(30, 30, 32, 40);
 /// The picture behind it all.
 const BACKGROUND: &[u8] = include_bytes!("../assets/background.jpg");
+/// Where in the picture the game's tile on the left bar is cut from (the gate and its crates),
+/// and the slides without a map's screenshot (as wide as the slide show for its height).
+const TILE_ART: Rect = Rect::from_min_max(pos2(0.62, 0.40), pos2(0.893, 0.81));
+const SLIDE_ART: [Rect; 3] = [Rect::from_min_max(pos2(0.3615, 0.29), pos2(0.9585, 0.71)), Rect::from_min_max(pos2(0.3015, 0.21), pos2(0.8985, 0.63)), Rect::from_min_max(pos2(0.3915, 0.35), pos2(0.9885, 0.77))];
 /// The servers last played on that are asked about.
 const RECENT: usize = 6;
 /// How often Steam is asked who is online and what they play.
 const FRIENDS_EVERY: Duration = Duration::from_secs(5);
 /// The friends' avatars down the right edge.
 const RAIL: usize = 10;
-/// The right column's width, a row of its lists and their title's height.
-const CARD: Vec2 = vec2(300.0, 64.0);
-const ROW: f32 = 46.0;
-const LIST_TITLE: f32 = 34.0;
+/// The left bar's width, and where the game's column starts.
+const SIDEBAR: f32 = 64.0;
+const LEFT: f32 = 128.0;
+/// The panel: where it starts, its size, the slide show's height at its top and its corners.
+const PANEL_TOP: f32 = 360.0;
+const PANEL: Vec2 = vec2(384.0, 316.0);
+const BANNER: f32 = 180.0;
+const BANNER_CORNERS: CornerRadius = CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 };
+/// A row of the panel's lists, and how many show at once (the rest scroll).
+const ROW: f32 = 24.0;
+const ROWS: usize = 3;
+/// How long a slide shows, how long the next takes to come in, and the slides at most.
+const SLIDE_EVERY: f32 = 6.0;
+const SLIDE_FADE: f32 = 0.45;
+const SLIDES: usize = 6;
+/// Start Game's size and its middle from the window's bottom-right corner; the menu button's.
+const START: Vec2 = vec2(236.0, 56.0);
+const START_FROM: Vec2 = vec2(241.0, 88.0);
+const MENU_FROM: Vec2 = vec2(87.0, 88.0);
+const MENU_RADIUS: f32 = 27.0;
+/// The settings window's size.
+const SETTINGS: Vec2 = vec2(800.0, 520.0);
 
 fn main() -> eframe::Result {
     let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
@@ -77,7 +117,9 @@ fn main() -> eframe::Result {
             let repaint = ctx.clone();
             let servers = servers::ask(Path::new(&config.half_life), RECENT, move || repaint.request_repaint());
             let repaint = ctx.clone();
-            let update = update::check(env!("CARGO_PKG_VERSION"), move || repaint.request_repaint());
+            let news = update::check(move || repaint.request_repaint());
+            let repaint = ctx.clone();
+            let maps = maps::Maps::new(config::cs2_package(&config.cs2), move || repaint.request_repaint());
             let profile = profile();
             // Steam's library beside the launcher (where `gs-steam` found it), for the friends.
             let dll = std::env::var_os("CSTRIKE_GAME_STEAM_API").map_or_else(|| dir.join("steam_api64.dll"), PathBuf::from);
@@ -89,7 +131,6 @@ fn main() -> eframe::Result {
                 missing,
                 download: None,
                 error: None,
-                page: Page::Home,
                 background,
                 servers,
                 profile,
@@ -98,8 +139,15 @@ fn main() -> eframe::Result {
                 polled: None,
                 friend_servers: (Vec::new(), Arc::default()),
                 avatars: HashMap::new(),
+                maps,
                 opened: Instant::now(),
-                page_shown: Instant::now(),
+                slide: 0,
+                slide_at: Instant::now(),
+                slide_from: None,
+                list: List::Servers,
+                menu: false,
+                settings: false,
+                tab: Tab::Games,
                 launching: None,
                 player_name: config_name.clone(),
                 config_name,
@@ -108,7 +156,7 @@ fn main() -> eframe::Result {
                 shaders: None,
                 after_shaders: None,
                 repaint: ctx.clone(),
-                update,
+                news,
             }))
         }),
     )
@@ -149,7 +197,7 @@ fn style(ctx: &egui::Context) {
         s.spacing.interact_size.y = 28.0;
         let v = &mut s.visuals;
         v.extreme_bg_color = Color32::from_rgba_premultiplied(0, 0, 0, 150);
-        v.selection.bg_fill = ACCENT.linear_multiply(0.6);
+        v.selection.bg_fill = ACCENT.linear_multiply(0.5);
         v.override_text_color = Some(TEXT);
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
             w.corner_radius = 8.into();
@@ -157,7 +205,7 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-/// The logged-on Steam user: the name and avatar on the top bar.
+/// The logged-on Steam user: the avatar at the top of the left bar.
 struct Profile {
     friends: gs_steam::SteamFriends,
     name: String,
@@ -171,10 +219,40 @@ fn profile() -> Option<Profile> {
     Some(Profile { name: friends.persona_name(), id: friends.steam_id(), friends, avatar: None })
 }
 
+/// The panel's lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Home,
-    Settings,
+enum List {
+    Servers,
+    Friends,
+    News,
+}
+
+const LISTS: [(List, &str); 3] = [(List::Servers, "Servers"), (List::Friends, "Friends"), (List::News, "News")];
+
+/// The settings' pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Games,
+    Graphics,
+}
+
+const TABS: [(Tab, &str); 2] = [(Tab::Games, "Games"), (Tab::Graphics, "Graphics")];
+
+/// A slide of the slide show: the server it joins (none: the slide shown before there are
+/// servers), its name, a line on it, its map.
+struct Slide {
+    join: Option<String>,
+    title: String,
+    line: String,
+    map: Option<String>,
+}
+
+/// What a corner button shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Glyph {
+    Close,
+    Minimise,
+    Gear,
 }
 
 struct Launcher {
@@ -186,7 +264,6 @@ struct Launcher {
     missing: Vec<(&'static str, u64)>,
     download: Option<download::Shared>,
     error: Option<String>,
-    page: Page,
     background: Option<egui::TextureHandle>,
     servers: servers::Shared,
     profile: Option<Profile>,
@@ -198,9 +275,20 @@ struct Launcher {
     friend_servers: (Vec<SocketAddrV4>, servers::Shared),
     /// The friends' avatars Steam has given.
     avatars: HashMap<u64, egui::TextureHandle>,
-    /// When the window opened (its intro), and when the page now shown came.
+    /// CS2's screenshots of the servers' maps.
+    maps: maps::Maps,
+    /// When the window opened (its intro).
     opened: Instant,
-    page_shown: Instant,
+    /// The slide show: the slide shown, since when, and the one it came in over.
+    slide: usize,
+    slide_at: Instant,
+    slide_from: Option<usize>,
+    /// The panel's list shown.
+    list: List,
+    /// The menu beside Start Game open; the settings open, and their page shown.
+    menu: bool,
+    settings: bool,
+    tab: Tab,
     /// The game started: when, and where it goes. The launch plays out, then the window closes.
     launching: Option<(Instant, String)>,
     /// The name the game plays under (its `config.cfg`'s when the launcher opened), as edited;
@@ -217,13 +305,13 @@ struct Launcher {
     after_shaders: Option<Option<String>>,
     /// The window's context: threads ask it to paint again.
     repaint: egui::Context,
-    /// A newer release on GitHub, once asked.
-    update: update::Shared,
+    /// GitHub's releases, once asked.
+    news: update::Shared,
 }
 
 impl Launcher {
     /// Play: in CS2 mode CS2's shaders first ([`shaders`]: those not translated yet on this PC,
-    /// behind a progress window; at once when they all are), then [`Self::launch`].
+    /// shown left of Start Game as they go; at once when they all are), then [`Self::launch`].
     fn play(&mut self, server: Option<&str>) {
         if self.launching.is_some() || self.after_shaders.is_some() {
             return;
@@ -243,9 +331,7 @@ impl Launcher {
         if self.launching.is_some() {
             return;
         }
-        if let Err(e) = std::fs::write(self.dir.join(config::FILE), self.config.text()) {
-            self.error = Some(format!("{}: {e}", config::FILE));
-        }
+        self.save();
         let steam = self.profile.is_some();
         // The game runs `name "<it>"`: no quote or command separator gets through.
         let name: String = self.player_name.trim().chars().filter(|c| !matches!(c, '"' | ';' | '\n' | '\r')).collect();
@@ -270,11 +356,26 @@ impl Launcher {
         }
     }
 
-    /// To `page`, which fades in.
-    fn go(&mut self, page: Page) {
-        if self.page != page {
-            self.page = page;
-            self.page_shown = Instant::now();
+    /// The settings written beside the game.
+    fn save(&mut self) {
+        if let Err(e) = std::fs::write(self.dir.join(config::FILE), self.config.text()) {
+            self.error = Some(format!("{}: {e}", config::FILE));
+        }
+    }
+
+    /// The settings closed: saved, and the maps' screenshots taken from the CS2 folder now set.
+    fn close_settings(&mut self) {
+        self.settings = false;
+        self.save();
+        self.refresh_maps();
+    }
+
+    /// The maps' screenshots from the CS2 folder set, when it has changed.
+    fn refresh_maps(&mut self) {
+        let package = config::cs2_package(&self.config.cs2);
+        if package != self.maps.package() {
+            let repaint = self.repaint.clone();
+            self.maps = maps::Maps::new(package, move || repaint.request_repaint());
         }
     }
 
@@ -293,146 +394,560 @@ impl Launcher {
         p.todo.filter(|_| p.working()).map(|todo| (p.done, todo))
     }
 
-    /// The window CS2's shaders are translated behind: how many of how many.
-    fn shaders_panel(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let Some((done, todo)) = self.translating() else { return };
-        ui.painter().rect_filled(full, 0, Color32::from_black_alpha(150));
-        let card = Rect::from_center_size(full.center(), vec2(460.0, 168.0));
-        ui.painter().rect(card, 18, Color32::from_rgba_premultiplied(12, 13, 16, 240), Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(26.0)), |ui| {
-            ui.label(RichText::new("Preparing CS2 shaders").font(font("semibold", 24.0)).color(TEXT));
-            ui.label(RichText::new("Translated once on this PC from your Counter-Strike 2.").color(MUTED));
-            ui.add_space(16.0);
-            ui.add(egui::ProgressBar::new(done as f32 / todo.max(1) as f32).text(format!("{done} / {todo}")).fill(ACCENT.linear_multiply(0.85)));
+    /// What the upscaler's download is fetching and how far it is, while it runs.
+    fn downloading(&self) -> Option<(&'static str, f32)> {
+        let p = download::lock(self.download.as_ref()?);
+        p.finished.is_none().then(|| (p.what, p.done as f32 / p.total.max(1) as f32))
+    }
+
+    /// The upscaler's download, once it has ended: the files checked again, what went wrong.
+    fn poll_download(&mut self) {
+        let finished = self.download.as_ref().and_then(|p| download::lock(p).finished.clone());
+        if let Some(result) = finished {
+            self.download = None;
+            self.missing = download::missing(&self.dir);
+            self.error = result.err();
+        }
+    }
+
+    fn start_download(&mut self) {
+        let repaint = self.repaint.clone();
+        self.error = None;
+        self.download = Some(download::start(self.dir.clone(), move || repaint.request_repaint()));
+    }
+
+    /// The look the game starts in, in two lines.
+    fn looks(&self) -> (&'static str, &'static str) {
+        let cs2 = self.config.cs2_look && config::cs2_found(&self.config.cs2);
+        let look = if cs2 { "Counter-Strike 2 look" } else { "Classic look" };
+        let textures = match (self.config.upscale, cs2 && self.config.relief) {
+            (true, true) => "AI textures and relief",
+            (true, false) => "AI textures",
+            (false, _) => "Original textures",
+        };
+        (look, textures)
+    }
+
+    /// The Steam user's avatar once Steam has it.
+    fn profile_avatar(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let p = self.profile.as_mut()?;
+        if p.avatar.is_none() {
+            match p.friends.avatar(p.id) {
+                Some(a) => p.avatar = Some(ctx.load_texture("avatar", egui::ColorImage::from_rgba_unmultiplied([a.width as usize, a.height as usize], &a.rgba), egui::TextureOptions::LINEAR)),
+                None => ctx.request_repaint_after(Duration::from_millis(300)),
+            }
+        }
+        p.avatar.clone()
+    }
+
+    /// Where the window is dragged, and the top-right corner: the settings, minimise, close.
+    fn window_bar(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let drag = Rect::from_min_max(pos2(full.left() + SIDEBAR, full.top()), pos2(full.right() - 140.0, full.top() + 60.0));
+        if ui.interact(drag, Id::new("drag"), Sense::click_and_drag()).drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let spot = |k: f32| Rect::from_center_size(pos2(full.right() - 36.0 - 40.0 * k, full.top() + 30.0), vec2(32.0, 32.0));
+        if corner_button(ui, "close", spot(0.0), Glyph::Close).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if corner_button(ui, "minimise", spot(1.0), Glyph::Minimise).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if corner_button(ui, "settings", spot(2.0), Glyph::Gear).on_hover_text("Settings").clicked() {
+            self.menu = false;
+            self.settings = true;
+        }
+    }
+
+    /// The dark bar down the left edge: the Steam user at the top; the game (picked) and a button
+    /// to its folder at the bottom.
+    fn sidebar(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let ctx = ui.ctx().clone();
+        let bar = Rect::from_min_size(full.min, vec2(SIDEBAR, full.height()));
+        let painter = ui.painter().clone();
+        painter.rect_filled(bar, 0, BAR);
+        painter.vline(bar.right(), bar.y_range(), Stroke::new(1.0, GLASS_LINE));
+        let avatar = Rect::from_center_size(pos2(bar.center().x, full.top() + 36.0), vec2(36.0, 36.0));
+        let id = Id::new("profile");
+        let response = ui.interact(avatar, id, Sense::hover());
+        let h = motion::hover(&ctx, id, response.hovered());
+        match self.profile_avatar(&ctx) {
+            Some(tex) => egui::Image::from_texture((tex.id(), tex.size_vec2())).corner_radius(10).paint_at(ui, avatar),
+            None => {
+                // No one logged on: a figure.
+                painter.rect_filled(avatar, 10, Color32::from_gray(52));
+                let c = avatar.center();
+                painter.circle_filled(c + vec2(0.0, -5.0), 5.5, MUTED);
+                painter.rect_filled(Rect::from_center_size(c + vec2(0.0, 8.5), vec2(20.0, 9.0)), CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, MUTED);
+            }
+        }
+        if h > 0.0 {
+            painter.rect_stroke(avatar.expand(3.0), 13, Stroke::new(1.5, TEXT.gamma_multiply(h)), StrokeKind::Inside);
+        }
+        response.on_hover_text(self.profile.as_ref().map_or("Steam is not running", |p| p.name.as_str()));
+        let tile = Rect::from_center_size(pos2(bar.center().x, full.bottom() - 136.0), vec2(42.0, 42.0));
+        if let Some(art) = &self.background {
+            egui::Image::from_texture((art.id(), art.size_vec2())).uv(TILE_ART).corner_radius(9).paint_at(ui, tile);
+        }
+        painter.rect_stroke(tile.expand(4.0), 12, Stroke::new(2.0, TEXT), StrokeKind::Inside);
+        ui.interact(tile, Id::new("game tile"), Sense::hover()).on_hover_text("Counter-Strike 1.6");
+        painter.hline((bar.center().x - 12.0)..=(bar.center().x + 12.0), full.bottom() - 100.0, Stroke::new(1.0, Color32::from_white_alpha(36)));
+        let folder = Rect::from_center_size(pos2(bar.center().x, full.bottom() - 66.0), vec2(36.0, 36.0));
+        if folder_button(ui, folder).on_hover_text("Open the game's folder").clicked() {
+            open(&self.dir);
+        }
+    }
+
+    /// The game: a mark and its name as a logo, its version, its name and the look it starts in,
+    /// and a button to the releases (a newer one, when there is).
+    fn hero(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let x = full.left() + LEFT;
+        let painter = ui.painter().clone();
+        let mark_at = pos2(x + 15.0, full.top() + 84.0);
+        mark(&painter, mark_at, TEXT);
+        let name = spaced(&painter, "COUNTER-STRIKE", font("black", 24.0), TEXT, 1.0);
+        painter.galley(pos2(x + 38.0, mark_at.y - name.size().y / 2.0), name, TEXT);
+        let version = spaced(&painter, &format!("VERSION {}", env!("CARGO_PKG_VERSION")), font("semibold", 13.5), GOLD, 2.0);
+        painter.galley(pos2(x, full.top() + 146.0), version, GOLD);
+        painter.text(pos2(x - 2.0, full.top() + 162.0), Align2::LEFT_TOP, "Counter-Strike 1.6", font("semibold", 40.0), TEXT);
+        let (look, textures) = self.looks();
+        painter.text(pos2(x, full.top() + 222.0), Align2::LEFT_TOP, look, font("semibold", 19.0), GOLD);
+        painter.text(pos2(x, full.top() + 248.0), Align2::LEFT_TOP, textures, font("semibold", 19.0), GOLD);
+        let newer = update::newer(&update::lock(&self.news), env!("CARGO_PKG_VERSION")).map(|r| (format!("New version {}", r.tag), r.page.clone()));
+        let (word, page, accent) = match newer {
+            Some((word, page)) => (word, page, true),
+            None => ("Release notes".to_owned(), update::RELEASES.to_owned(), false),
+        };
+        if outline_button(ui, pos2(x, full.top() + 292.0), &word, accent).clicked() {
+            open(&page);
+        }
+    }
+
+    /// The panel: the slide show, the tabs of its lists and the list shown.
+    fn panel(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let panel = Rect::from_min_size(pos2(full.left() + LEFT, full.top() + PANEL_TOP), PANEL);
+        let painter = ui.painter().clone();
+        painter.rect(panel, 10, GLASS, Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
+        self.slide_show(ui, Rect::from_min_size(panel.min, vec2(PANEL.x, BANNER)));
+        // The tabs; a short accent line slides under the one shown.
+        let ty = panel.top() + BANNER + 22.0;
+        let mut tx = panel.left() + 18.0;
+        let mut under = tx;
+        for (list, word) in LISTS {
+            let galley = painter.layout_no_wrap(word.to_owned(), font("semibold", 15.5), Color32::PLACEHOLDER);
+            let at = Rect::from_min_size(pos2(tx, ty - galley.size().y / 2.0), galley.size());
+            let id = Id::new(("list", word));
+            let response = ui.interact(at.expand(4.0), id, Sense::click());
+            let shown = self.list == list;
+            let h = motion::hover(ui.ctx(), id, response.hovered() && !shown);
+            painter.galley(at.min, galley, if shown { TEXT } else { motion::mix(MUTED, TEXT, 0.7 * h) });
+            if shown {
+                under = at.center().x;
+            }
+            if response.clicked() {
+                self.list = list;
+            }
+            tx = at.right() + 26.0;
+        }
+        let under = ui.ctx().animate_value_with_time(Id::new("list underline"), under, 0.2);
+        painter.rect_filled(Rect::from_center_size(pos2(under, ty + 15.0), vec2(16.0, 3.0)), 1.5, ACCENT);
+        let rows = Rect::from_min_size(pos2(panel.left() + 8.0, ty + 26.0), vec2(PANEL.x - 16.0, ROW * ROWS as f32));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
+            egui::ScrollArea::vertical().id_salt(("rows", self.list as u8)).max_height(rows.height()).auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.rows(ui);
+            });
         });
     }
 
-    /// Where the window is dragged, and its minimise and close buttons.
-    fn window_bar(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let drag = Rect::from_min_max(full.min, pos2(full.right() - 330.0, full.top() + 64.0));
-        if ui.interact(drag, egui::Id::new("drag"), Sense::click_and_drag()).drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    /// The list shown: the recent servers or the friends in Counter-Strike (a click joins one's
+    /// server), or the releases (a click opens one's page).
+    fn rows(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut join = None;
+        match self.list {
+            List::Servers => {
+                let list = servers::lock(&self.servers).clone();
+                if list.is_empty() {
+                    row(ui, None, "The servers you play on show up here.", MUTED, "", MUTED, false);
+                }
+                for s in &list {
+                    let response = match &s.state {
+                        servers::State::Up { name, map, players, max_players } => row(ui, None, name, TEXT, &format!("{map}   {players}/{max_players}"), if *players > 0 { TEXT } else { MUTED }, true),
+                        servers::State::Asking => row(ui, None, &s.address.to_string(), MUTED, "…", MUTED, true),
+                        servers::State::Silent => row(ui, None, &s.address.to_string(), MUTED, "offline", MUTED, true),
+                    };
+                    if response.on_hover_text(format!("Join {}", s.address)).clicked() {
+                        join = Some(s.address.to_string());
+                    }
+                }
+            }
+            List::Friends => {
+                if self.steam_friends.is_none() {
+                    row(ui, None, "Steam is not running", MUTED, "", MUTED, false);
+                }
+                let servers = servers::lock(&self.friend_servers.1).clone();
+                let playing: Vec<friends::Friend> = self.online.iter().filter(|f| matches!(f.playing, friends::Playing::CounterStrike(_))).cloned().collect();
+                if self.steam_friends.is_some() && playing.is_empty() {
+                    row(ui, None, "No friends in Counter-Strike right now", MUTED, "", MUTED, false);
+                }
+                for f in &playing {
+                    let server = match f.playing {
+                        friends::Playing::CounterStrike(Some((game, query))) => Some((game, servers.iter().find(|s| s.address == query).map(|s| &s.state))),
+                        _ => None,
+                    };
+                    let where_ = match server {
+                        Some((_, Some(servers::State::Up { map, players, max_players, .. }))) => format!("{map}   {players}/{max_players}"),
+                        Some((game, _)) => game.to_string(),
+                        None => "In the menus".to_owned(),
+                    };
+                    let avatar = self.avatar(&ctx, f.id);
+                    let response = row(ui, Some(avatar.as_ref()), &f.name, TEXT, &where_, if server.is_some() { GOOD } else { MUTED }, server.is_some());
+                    if response.clicked()
+                        && let Some((game, _)) = server
+                    {
+                        join = Some(game.to_string());
+                    }
+                }
+            }
+            List::News => {
+                let news = update::lock(&self.news).clone();
+                match news {
+                    update::News::Asking => {
+                        row(ui, None, "Asking GitHub…", MUTED, "", MUTED, false);
+                    }
+                    update::News::Failed => {
+                        row(ui, None, "GitHub could not be reached", MUTED, "", MUTED, false);
+                    }
+                    update::News::Got(list) => {
+                        if list.is_empty() {
+                            row(ui, None, "No releases yet", MUTED, "", MUTED, false);
+                        }
+                        for r in &list {
+                            let response = row(ui, None, &format!("{}   {}", r.tag, r.news), TEXT, &r.date, MUTED, true);
+                            if response.on_hover_text(r.news.as_str()).clicked() {
+                                open(&r.page);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let close = Rect::from_min_size(pos2(full.right() - 16.0 - 40.0, full.top() + 14.0), vec2(40.0, 32.0));
-        let minimise = close.translate(vec2(-44.0, 0.0));
-        if window_button(ui, close, true).clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if window_button(ui, minimise, false).clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        if let Some(address) = join
+            && self.can_play()
+        {
+            self.play(Some(&address));
         }
     }
 
-    /// The Steam user, left of the window's buttons: their avatar, their name before it.
-    fn profile_pill(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let avatar = Rect::from_min_size(pos2(full.right() - 16.0 - 84.0 - 14.0 - 28.0, full.top() + 16.0), vec2(28.0, 28.0));
-        let Some(p) = &mut self.profile else {
-            ui.painter().text(pos2(avatar.right(), avatar.center().y), Align2::RIGHT_CENTER, "Steam is not running", FontId::proportional(13.0), MUTED);
-            return;
-        };
-        if p.avatar.is_none() {
-            match p.friends.avatar(p.id) {
-                Some(a) => p.avatar = Some(ui.ctx().load_texture("avatar", egui::ColorImage::from_rgba_unmultiplied([a.width as usize, a.height as usize], &a.rgba), egui::TextureOptions::LINEAR)),
-                None => ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)),
+    /// The slides: the servers the friends are on, then those last played on that answered, as
+    /// many as [`SLIDES`]; one on the game before there are any.
+    fn slides(&self) -> Vec<Slide> {
+        let mut slides: Vec<Slide> = Vec::new();
+        {
+            let friend_servers = servers::lock(&self.friend_servers.1);
+            for f in &self.online {
+                let friends::Playing::CounterStrike(Some((game, query))) = f.playing else { continue };
+                let Some(servers::State::Up { name, map, players, max_players }) = friend_servers.iter().find(|s| s.address == query).map(|s| &s.state) else { continue };
+                let join = game.to_string();
+                if slides.iter().all(|x| x.join.as_deref() != Some(join.as_str())) {
+                    slides.push(Slide { join: Some(join), title: name.clone(), line: format!("{} is playing · {map} · {players}/{max_players}", f.name), map: Some(map.to_ascii_lowercase()) });
+                }
             }
         }
-        match &p.avatar {
-            Some(tex) => egui::Image::from_texture((tex.id(), tex.size_vec2())).corner_radius(6).paint_at(ui, avatar),
-            None => {
-                ui.painter().rect_filled(avatar, 6, Color32::from_gray(60));
+        for s in servers::lock(&self.servers).iter() {
+            let servers::State::Up { name, map, players, max_players } = &s.state else { continue };
+            let join = s.address.to_string();
+            if slides.iter().all(|x| x.join.as_deref() != Some(join.as_str())) {
+                slides.push(Slide { join: Some(join), title: name.clone(), line: format!("{map} · {players}/{max_players} players"), map: Some(map.to_ascii_lowercase()) });
             }
         }
-        let painter = ui.painter();
-        let name = elided(painter, &p.name, font("semibold", 14.0), TEXT, 220.0);
-        painter.galley(pos2(avatar.left() - 10.0 - name.size().x, avatar.center().y - name.size().y / 2.0), name, TEXT);
+        slides.truncate(SLIDES);
+        if slides.is_empty() {
+            slides.push(Slide { join: None, title: "Counter-Strike 1.6".to_owned(), line: "The servers you play on show up here".to_owned(), map: None });
+        }
+        slides
     }
 
-    /// The left rail: the home page and the settings. The white disc slides to the page shown;
-    /// a hover lights one up.
-    fn rail(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let rect = Rect::from_min_size(pos2(full.left() + 24.0, full.top() + 120.0), vec2(52.0, 108.0));
-        ui.painter().rect(rect, 26, GLASS, Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
-        let items = [(Page::Home, "▶"), (Page::Settings, "⚙")];
-        let spot = |i: usize| pos2(rect.center().x, rect.top() + 30.0 + i as f32 * 48.0);
-        let shown = items.iter().position(|(page, _)| *page == self.page).unwrap_or(0);
-        let disc_y = ui.ctx().animate_value_with_time(egui::Id::new("rail disc"), spot(shown).y, 0.22);
-        for (i, (page, _)) in items.into_iter().enumerate() {
-            let r = Rect::from_center_size(spot(i), vec2(40.0, 40.0));
-            let id = egui::Id::new(("rail", i));
-            let response = ui.interact(r, id, Sense::click());
-            let h = motion::hover(ui.ctx(), id, response.hovered() && self.page != page);
-            if h > 0.0 {
-                ui.painter().circle_filled(r.center(), 13.0 + 6.0 * h, Color32::from_rgba_unmultiplied(80, 80, 86, (120.0 * h) as u8));
-            }
-            if response.clicked() {
-                self.go(page);
-            }
-        }
-        ui.painter().circle_filled(pos2(rect.center().x, disc_y), 19.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
-        for (i, (_, icon)) in items.into_iter().enumerate() {
-            // Dark where the disc is under it, as it slides.
-            let under = 1.0 - ((spot(i).y - disc_y).abs() / 24.0).min(1.0);
-            ui.painter().text(spot(i), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), motion::mix(TEXT, Color32::from_rgb(16, 16, 18), under));
-        }
+    /// The next slide `by` on of `n`, coming in over the one shown.
+    fn turn_slide(&mut self, n: usize, by: usize) {
+        let shown = self.slide % n;
+        self.slide_from = Some(shown);
+        self.slide = (shown + by) % n;
+        self.slide_at = Instant::now();
     }
 
-    /// The game: its name, the player's name, Play and the settings, the Steam switch, the AI
-    /// files.
-    fn hero(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let x = full.left() + 120.0;
-        let mut y = full.top() + 180.0;
+    /// The slide show at the panel's top: a slide every few seconds (held under the pointer,
+    /// which brings arrows to turn them), each a server over its map; a click joins it.
+    fn slide_show(&mut self, ui: &mut egui::Ui, banner: Rect) {
+        let ctx = ui.ctx().clone();
+        let slides = self.slides();
+        let n = slides.len();
+        let hovered = ui.rect_contains_pointer(banner);
+        if n > 1 && !hovered && self.slide_at.elapsed().as_secs_f32() >= SLIDE_EVERY {
+            self.turn_slide(n, 1);
+        }
+        let since = self.slide_at.elapsed().as_secs_f32();
+        let shown = self.slide % n;
+        let fade = easing::cubic_out(motion::span(since, 0.0, SLIDE_FADE));
+        if fade < 1.0 {
+            ctx.request_repaint();
+        } else if n > 1 {
+            ctx.request_repaint_after_secs((SLIDE_EVERY - since).max(0.05));
+        }
+        let zoom = 1.0 + 0.04 * motion::hover(&ctx, Id::new("banner"), hovered);
+        if fade < 1.0
+            && let Some(from) = self.slide_from
+        {
+            self.paint_slide(ui, banner, &slides[from % n], from % n, 1.0, zoom);
+        }
+        let slide = &slides[shown];
+        self.paint_slide(ui, banner, slide, shown, fade, zoom);
         let painter = ui.painter().clone();
-        let title = painter.text(pos2(x - 2.0, y), Align2::LEFT_TOP, "Counter-Strike", font("semibold", 58.0), TEXT);
-        painter.text(pos2(title.right() + 12.0, title.bottom() - 13.0), Align2::LEFT_BOTTOM, "1.6", font("semibold", 26.0), MUTED);
-        // A newer release: a link to its page.
-        let release = update::lock(&self.update).clone();
-        if let Some(release) = release {
-            let text = painter.layout_no_wrap(format!("New version {} available ↗", release.tag), font("semibold", 15.0), ACCENT);
-            let at = Rect::from_min_size(pos2(x, title.bottom() + 2.0), text.size());
-            let link = ui.interact(at, egui::Id::new("update"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            painter.galley(at.min, text, ACCENT);
-            if link.hovered() {
-                painter.hline(at.x_range(), at.bottom(), Stroke::new(1.0, ACCENT));
-            }
-            if link.clicked() {
-                open_in_browser(&release.page);
+        gradient(&painter, Rect::from_min_max(pos2(banner.left(), banner.bottom() - 86.0), banner.max), Color32::TRANSPARENT, Color32::from_black_alpha(200), false);
+        painter.rect_stroke(banner, BANNER_CORNERS, Stroke::new(1.0, Color32::from_white_alpha(36)), StrokeKind::Inside);
+        let width = banner.width() - 32.0;
+        painter.galley(pos2(banner.left() + 16.0, banner.bottom() - 52.0), elided(&painter, &slide.title, font("semibold", 17.0), TEXT.gamma_multiply(fade), width), TEXT);
+        painter.galley(pos2(banner.left() + 16.0, banner.bottom() - 28.0), elided(&painter, &slide.line, FontId::proportional(13.0), GOLD.gamma_multiply(fade), width), GOLD);
+        // Which slide of how many: small diamonds along the top.
+        if n > 1 {
+            let left = banner.center().x - (n as f32 - 1.0) * 7.0;
+            for k in 0..n {
+                let c = pos2(left + k as f32 * 14.0, banner.top() + 12.0);
+                let (s, color) = if k == shown { (4.0, TEXT) } else { (3.0, Color32::from_white_alpha(110)) };
+                painter.add(Shape::convex_polygon(vec![c + vec2(0.0, -s), c + vec2(s, 0.0), c + vec2(0.0, s), c + vec2(-s, 0.0)], color, Stroke::NONE));
             }
         }
-        y += 100.0;
-        // The name the game plays under: its config's, changed here for the next start.
-        let name = Rect::from_min_size(pos2(x, y), vec2(328.0, 36.0));
-        ui.put(name, egui::TextEdit::singleline(&mut self.player_name).hint_text("Player name").char_limit(31).margin(vec2(12.0, 8.0)).font(FontId::proportional(15.0)));
-        y += 46.0;
-        // How the game proves who it is to servers: Steam's ticket, or its own non-Steam one.
+        let mut response = ui.interact(banner, Id::new("banner"), if slide.join.is_some() { Sense::click() } else { Sense::hover() });
+        if slide.join.is_some() {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let mut turn = 0;
+        let arrows = motion::hover(&ctx, Id::new("banner arrows"), hovered && n > 1);
+        if arrows > 0.0 {
+            for (dir, x) in [(-1.0_f32, banner.left() + 24.0), (1.0, banner.right() - 24.0)] {
+                let c = pos2(x, banner.center().y - 12.0);
+                let id = Id::new(("banner arrow", dir < 0.0));
+                let arrow = ui.interact(Rect::from_center_size(c, vec2(30.0, 30.0)), id, Sense::click());
+                let h = motion::hover(&ctx, id, arrow.hovered());
+                painter.circle_filled(c, 15.0, Color32::from_black_alpha(((110.0 + 80.0 * h) * arrows) as u8));
+                let ink = Stroke::new(2.0, TEXT.gamma_multiply(arrows));
+                painter.line_segment([c + vec2(-3.0 * dir, -6.0), c + vec2(3.0 * dir, 0.0)], ink);
+                painter.line_segment([c + vec2(3.0 * dir, 0.0), c + vec2(-3.0 * dir, 6.0)], ink);
+                if arrow.clicked() {
+                    turn = if dir < 0.0 { n - 1 } else { 1 };
+                }
+            }
+        }
+        if turn > 0 {
+            self.turn_slide(n, turn);
+        } else if response.clicked()
+            && let Some(join) = &slide.join
+            && self.can_play()
+        {
+            self.play(Some(join));
+        }
+    }
+
+    /// Slide `k` over the slide show by `alpha`, `zoom`ed in: its map's screenshot, else a part
+    /// of the picture behind it all.
+    fn paint_slide(&mut self, ui: &egui::Ui, banner: Rect, slide: &Slide, k: usize, alpha: f32, zoom: f32) {
+        let ctx = ui.ctx().clone();
+        let screenshot = slide.map.as_deref().and_then(|m| self.maps.get(&ctx, m));
+        let (texture, uv) = match (&screenshot, &self.background) {
+            (Some(t), _) => (t, cover_uv(t.size_vec2(), banner.size())),
+            (None, Some(art)) => (art, SLIDE_ART[k % SLIDE_ART.len()]),
+            (None, None) => {
+                ui.painter().rect_filled(banner, BANNER_CORNERS, Color32::from_gray(30).gamma_multiply(alpha));
+                return;
+            }
+        };
+        let uv = Rect::from_center_size(uv.center(), uv.size() / zoom);
+        egui::Image::from_texture((texture.id(), texture.size_vec2())).uv(uv).corner_radius(BANNER_CORNERS).tint(Color32::WHITE.gamma_multiply(alpha)).paint_at(ui, banner);
+    }
+
+    /// The bottom-right corner: Start Game, the menu button beside it, and left of it what is
+    /// under way or wrong.
+    fn corner(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let start = Rect::from_center_size(full.right_bottom() - START_FROM, START);
+        if start_button(ui, start, self.can_play(), self.preparing()).clicked() {
+            self.play(None);
+        }
+        if menu_button(ui, full.right_bottom() - MENU_FROM, self.menu).clicked() {
+            self.menu = !self.menu;
+        }
+        self.status(ui, pos2(start.left() - 28.0, start.center().y));
+    }
+
+    /// Left of Start Game, ending at `at`: CS2's shaders translated or the upscaler's files
+    /// downloaded (how far, a bar), else what went wrong, why the game cannot start, and the
+    /// upscaler's files missing (a link that fetches them).
+    fn status(&mut self, ui: &mut egui::Ui, at: Pos2) {
+        let painter = ui.painter().clone();
+        let under_way = self.translating().map(|(done, todo)| (format!("Preparing CS2 shaders · {done} / {todo}"), done as f32 / todo.max(1) as f32));
+        let under_way = under_way.or_else(|| self.downloading().map(|(what, part)| (format!("Downloading {what} · {:.0}%", part * 100.0), part)));
+        if let Some((words, part)) = under_way {
+            painter.text(pos2(at.x, at.y - 5.0), Align2::RIGHT_BOTTOM, words, FontId::proportional(13.5), TEXT);
+            let bar = Rect::from_min_max(pos2(at.x - 300.0, at.y + 2.0), pos2(at.x, at.y + 8.0));
+            painter.rect_filled(bar, 3, Color32::from_white_alpha(40));
+            painter.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * part.clamp(0.0, 1.0), bar.bottom())), 3, ACCENT);
+            return;
+        }
+        let mut lines: Vec<(&str, Color32)> = Vec::new();
+        if let Some(e) = &self.error {
+            lines.push((e.as_str(), BAD));
+        }
+        if !self.can_play() && !self.preparing() {
+            lines.push(("Set the Half-Life folder in the settings to play.", BAD));
+        }
+        let files = self.config.upscale && !self.missing.is_empty();
+        let count = lines.len() + usize::from(files);
+        let mut y = at.y - 10.0 * (count as f32 - 1.0);
+        for (text, color) in lines {
+            let galley = elided(&painter, text, FontId::proportional(13.5), color, 440.0);
+            painter.galley(pos2(at.x - galley.size().x, y - galley.size().y / 2.0), galley, color);
+            y += 20.0;
+        }
+        if files {
+            let mb: u64 = self.missing.iter().map(|(_, mb)| mb).sum();
+            let link = painter.layout_no_wrap(format!("Download {mb} MB"), font("semibold", 13.5), ACCENT);
+            let link_at = Rect::from_min_size(pos2(at.x - link.size().x, y - link.size().y / 2.0), link.size());
+            let names = self.missing.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n");
+            let response = ui.interact(link_at, Id::new("files link"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(names);
+            if response.hovered() {
+                painter.hline(link_at.x_range(), link_at.bottom(), Stroke::new(1.0, ACCENT));
+            }
+            painter.galley(link_at.min, link, ACCENT);
+            painter.text(pos2(link_at.left() - 10.0, y), Align2::RIGHT_CENTER, "AI textures need their files", FontId::proportional(13.5), MUTED);
+            if response.clicked() {
+                self.start_download();
+            }
+        }
+    }
+
+    /// The menu over the menu button: the player's name, the Steam login, the game's folder, the
+    /// settings. While it is open the page under it does not answer; a click on it closes the
+    /// menu.
+    fn menu_popup(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let ctx = ui.ctx().clone();
+        let t = ctx.animate_bool_with_time(Id::new("menu shown"), self.menu, 0.14);
+        if t <= 0.0 {
+            return;
+        }
+        if self.menu && ui.interact(full, Id::new("menu outside"), Sense::click()).clicked() {
+            self.menu = false;
+        }
+        let corner = full.right_bottom() - MENU_FROM + vec2(MENU_RADIUS, -MENU_RADIUS - 14.0 + 8.0 * (1.0 - t));
         let steam = self.profile.is_some();
-        let label = if steam { "Log in with Steam" } else { "Log in with Steam (Steam is not running)" };
-        let auth = Rect::from_min_size(pos2(x + 2.0, y), vec2(460.0, 26.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(auth), |ui| {
-            ui.add_enabled_ui(steam, |ui| {
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut self.config.steam_auth);
-                    ui.label(label);
+        let (mut folder, mut settings) = (false, false);
+        egui::Area::new(Id::new("menu")).order(egui::Order::Foreground).fixed_pos(corner).pivot(Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
+            ui.multiply_opacity(t);
+            if !self.menu {
+                ui.disable();
+            }
+            egui::Frame::new().fill(WINDOW).stroke(Stroke::new(1.0, GLASS_LINE)).corner_radius(12).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                ui.set_width(264.0);
+                ui.label(RichText::new("PLAYER NAME").font(font("semibold", 11.5)).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.player_name).hint_text("Player name").char_limit(31).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)).font(FontId::proportional(15.0)));
+                ui.add_space(4.0);
+                // How the game proves who it is to servers: Steam's ticket, or its own non-Steam one.
+                ui.add_enabled_ui(steam, |ui| {
+                    ui.horizontal(|ui| {
+                        toggle(ui, &mut self.config.steam_auth);
+                        ui.label("Log in with Steam");
+                    });
+                });
+                if !steam {
+                    ui.label(RichText::new("Steam is not running").small().color(MUTED));
+                }
+                ui.separator();
+                folder = menu_item(ui, "Open the game's folder").clicked();
+                settings = menu_item(ui, "Settings").clicked();
+            });
+        });
+        if folder {
+            open(&self.dir);
+            self.menu = false;
+        }
+        if settings {
+            self.menu = false;
+            self.settings = true;
+        }
+    }
+
+    /// The settings, a window over the page shown `t` of the way in: their pages down its left
+    /// (the games' folders and more launch options, the graphics), the page picked on its right.
+    /// Nothing under it answers; closed, they are saved.
+    fn settings_window(&mut self, ui: &mut egui::Ui, full: Rect, window: &eframe::Frame, t: f32) {
+        ui.interact(full, Id::new("settings backdrop"), Sense::click());
+        ui.painter().rect_filled(full, 0, Color32::from_black_alpha((150.0 * t) as u8));
+        let modal = Rect::from_center_size(full.center() + vec2(0.0, 14.0 * (1.0 - t)), SETTINGS);
+        let (mut close, mut pick) = (false, None);
+        ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            if !self.settings {
+                ui.disable();
+            }
+            let painter = ui.painter().clone();
+            painter.rect(modal, 14, WINDOW, Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
+            let nav = Rect::from_min_size(modal.min, vec2(200.0, modal.height()));
+            painter.rect_filled(nav, CornerRadius { nw: 14, sw: 14, ne: 0, se: 0 }, Color32::from_black_alpha(70));
+            painter.text(nav.min + vec2(24.0, 28.0), Align2::LEFT_TOP, "Settings", font("semibold", 21.0), TEXT);
+            for (i, (tab, word)) in TABS.into_iter().enumerate() {
+                let item = Rect::from_min_size(pos2(nav.left() + 12.0, nav.top() + 82.0 + i as f32 * 44.0), vec2(nav.width() - 24.0, 38.0));
+                let id = Id::new(("settings tab", i));
+                let response = ui.interact(item, id, Sense::click());
+                let shown = self.tab == tab;
+                let h = motion::hover(ui.ctx(), id, response.hovered() && !shown);
+                if shown {
+                    painter.rect_filled(item, 8, Color32::from_white_alpha(18));
+                    painter.rect_filled(Rect::from_min_size(pos2(item.left(), item.center().y - 8.0), vec2(3.0, 16.0)), 1.5, ACCENT);
+                } else if h > 0.0 {
+                    painter.rect_filled(item, 8, Color32::from_white_alpha((10.0 * h) as u8));
+                }
+                painter.text(pos2(item.left() + 16.0, item.center().y), Align2::LEFT_CENTER, word, font("semibold", 15.0), if shown { TEXT } else { motion::mix(MUTED, TEXT, h) });
+                if response.clicked() {
+                    self.tab = tab;
+                }
+            }
+            close = corner_button(ui, "settings close", Rect::from_center_size(pos2(modal.right() - 30.0, modal.top() + 30.0), vec2(32.0, 32.0)), Glyph::Close).clicked();
+            let content = Rect::from_min_max(pos2(nav.right() + 28.0, modal.top() + 24.0), pos2(modal.right() - 28.0, modal.bottom() - 24.0));
+            let title = TABS.iter().find(|(tab, _)| *tab == self.tab).map_or("", |(_, word)| *word);
+            painter.text(content.min, Align2::LEFT_TOP, title, font("semibold", 20.0), TEXT);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(content.min + vec2(0.0, 48.0), content.max)), |ui| {
+                egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| match self.tab {
+                    Tab::Games => {
+                        card(ui, "Folders", |ui| {
+                            if folder(ui, "Half-Life", &mut self.config.half_life, config::half_life_found) {
+                                pick = Some(true);
+                            }
+                            ui.add_space(4.0);
+                            if folder(ui, "Counter-Strike 2", &mut self.config.cs2, config::cs2_found) {
+                                pick = Some(false);
+                            }
+                        });
+                        card(ui, "Launch options", |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.config.extra).hint_text("-windowed -w 1920 -h 1080").desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+                        });
+                    }
+                    Tab::Graphics => {
+                        let cs2 = config::cs2_found(&self.config.cs2);
+                        card(ui, "Look", |ui| {
+                            switch(ui, &mut self.config.cs2_look, cs2, "CS2 look", "Models, HUD, menus and world from Counter-Strike 2");
+                            switch(ui, &mut self.config.upscale, true, "AI textures", "The map's textures redrawn four times sharper by a neural network");
+                            switch(ui, &mut self.config.relief, self.config.upscale, "AI relief", "Depth on the walls, seen by another network (CS2 look)");
+                            ui.separator();
+                            self.upscaler_files(ui);
+                        });
+                    }
                 });
             });
         });
-        y += 42.0;
-
-        let play = Rect::from_min_size(pos2(x, y), vec2(160.0, 50.0));
-        if play_button(ui, play, self.can_play()).clicked() {
-            self.play(None);
+        if let Some(half_life) = pick {
+            self.pick_folder(ui.ctx(), window, half_life);
         }
-        let settings = Rect::from_min_size(pos2(play.right() + 18.0, y), vec2(150.0, 50.0));
-        if text_button(ui, settings, "⚙", "SETTINGS").clicked() {
-            self.go(Page::Settings);
-        }
-        y += 70.0;
-        let files = Rect::from_min_size(pos2(x, y), vec2(460.0, 60.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(files), |ui| self.upscaler_files(ui));
-        if let Some(e) = &self.error {
-            painter.text(pos2(x, files.bottom() + 4.0), Align2::LEFT_TOP, e, FontId::proportional(13.0), BAD);
-        }
-        if !self.can_play() && !self.preparing() {
-            painter.text(pos2(x, files.bottom() + 24.0), Align2::LEFT_TOP, "Set the Half-Life folder in the settings to play.", FontId::proportional(13.0), BAD);
+        if close {
+            self.close_settings();
         }
     }
 
@@ -477,7 +992,7 @@ impl Launcher {
     }
 
     /// The friends online down the right edge, those in Counter-Strike first: their avatars,
-    /// edged in green while in Counter-Strike, dimmed while in no game; a hover tells what each
+    /// ringed in green while in Counter-Strike, dimmed while in no game; a hover tells what each
     /// plays, a click joins one's server.
     fn friends_rail(&mut self, ui: &mut egui::Ui, full: Rect) {
         if self.steam_friends.is_none() {
@@ -492,31 +1007,25 @@ impl Launcher {
             friends::Playing::Nothing => 3,
         });
         shown.truncate(RAIL);
-        let rect = Rect::from_min_size(pos2(full.right() - 24.0 - 52.0, full.top() + 104.0), vec2(52.0, 44.0 * shown.len().max(1) as f32 + 8.0));
-        ui.painter().rect(rect, 14, GLASS, Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
-        if shown.is_empty() {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "–", FontId::proportional(14.0), MUTED);
-            return;
-        }
         let mut join = None;
         for (i, f) in shown.iter().enumerate() {
-            let spot = Rect::from_center_size(pos2(rect.center().x, rect.top() + 26.0 + i as f32 * 44.0), vec2(34.0, 34.0));
-            let id = egui::Id::new(("friend", f.id));
+            let spot = Rect::from_center_size(pos2(full.right() - 34.0, full.top() + 92.0 + i as f32 * 42.0), vec2(30.0, 30.0));
+            let id = Id::new(("friend", f.id));
             let response = ui.interact(spot, id, Sense::click());
             let h = motion::hover(&ctx, id, response.hovered());
-            let in_cs = matches!(f.playing, friends::Playing::CounterStrike(_));
+            ui.painter().circle_filled(spot.center() + vec2(0.0, 1.0), 17.0, Color32::from_black_alpha(90));
             let tint = if f.playing == friends::Playing::Nothing { Color32::from_gray(140) } else { Color32::WHITE };
             match self.avatar(&ctx, f.id) {
-                Some(t) => egui::Image::from_texture((t.id(), t.size_vec2())).corner_radius(8).tint(tint).paint_at(ui, spot),
+                Some(t) => egui::Image::from_texture((t.id(), t.size_vec2())).corner_radius(15).tint(tint).paint_at(ui, spot),
                 None => {
-                    ui.painter().rect_filled(spot, 8, Color32::from_gray(70));
-                    ui.painter().text(spot.center(), Align2::CENTER_CENTER, f.name.chars().next().unwrap_or('?').to_uppercase().to_string(), font("semibold", 15.0), TEXT);
+                    ui.painter().circle_filled(spot.center(), 15.0, Color32::from_gray(70));
+                    ui.painter().text(spot.center(), Align2::CENTER_CENTER, f.name.chars().next().unwrap_or('?').to_uppercase().to_string(), font("semibold", 14.0), TEXT);
                 }
             }
-            let edge = if in_cs { GOOD } else { Color32::TRANSPARENT };
-            let edge = motion::mix(edge, ACCENT, h);
-            if edge.a() > 0 {
-                ui.painter().rect_stroke(spot.expand(2.0), 10, Stroke::new(1.5, edge), StrokeKind::Outside);
+            let in_cs = matches!(f.playing, friends::Playing::CounterStrike(_));
+            let ring = motion::mix(if in_cs { GOOD } else { Color32::TRANSPARENT }, ACCENT, h);
+            if ring.a() > 0 {
+                ui.painter().circle_stroke(spot.center(), 17.0, Stroke::new(1.8, ring));
             }
             let about = match f.playing {
                 friends::Playing::CounterStrike(Some(_)) => "In Counter-Strike: click to join",
@@ -538,133 +1047,13 @@ impl Launcher {
         }
     }
 
-    /// The right column: the friends in Counter-Strike (each a row that joins its server), then
-    /// the servers last played on, as many as there is room for: each a list in a panel, as a
-    /// server browser shows them.
-    fn right_column(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let ctx = ui.ctx().clone();
-        let rail = if self.steam_friends.is_some() { 52.0 + 14.0 } else { 0.0 };
-        let x = full.right() - 24.0 - rail - CARD.x;
-        let mut y = full.top() + 104.0;
-        let mut join = None;
-        let playing: Vec<friends::Friend> = self.online.iter().filter(|f| matches!(f.playing, friends::Playing::CounterStrike(_))).cloned().collect();
-        if !playing.is_empty() {
-            let shown = playing.len().min(3);
-            let (_, mut row_y) = list_panel(ui.painter(), pos2(x, y), "Friends in Counter-Strike", shown);
-            let servers = servers::lock(&self.friend_servers.1).clone();
-            for (k, f) in playing.iter().take(shown).enumerate() {
-                let row = Rect::from_min_size(pos2(x, row_y), vec2(CARD.x, ROW));
-                row_y += ROW;
-                let server = match f.playing {
-                    friends::Playing::CounterStrike(Some((game, query))) => Some((game, servers.iter().find(|s| s.address == query).map(|s| s.state.clone()))),
-                    _ => None,
-                };
-                let response = list_row(ui, egui::Id::new(("friend row", f.id)), row, server.is_some(), k == 0);
-                let spot = Rect::from_min_size(pos2(row.left() + 14.0, row.center().y - 14.0), vec2(28.0, 28.0));
-                match self.avatar(&ctx, f.id) {
-                    Some(t) => egui::Image::from_texture((t.id(), t.size_vec2())).corner_radius(6).paint_at(ui, spot),
-                    None => {
-                        ui.painter().rect_filled(spot, 6, Color32::from_gray(70));
-                    }
-                }
-                let painter = ui.painter();
-                let text_x = spot.right() + 10.0;
-                let width = row.right() - text_x - 14.0;
-                painter.galley(pos2(text_x, row.top() + 6.0), elided(painter, &f.name, font("semibold", 14.0), TEXT, width), TEXT);
-                let (line, color) = match &server {
-                    Some((_, Some(servers::State::Up { name, map, players, max_players }))) => (format!("{map} · {players}/{max_players} · {name}"), GOOD),
-                    Some((game, _)) => (game.to_string(), GOOD),
-                    None => ("In the menus".to_owned(), MUTED),
-                };
-                painter.galley(pos2(text_x, row.top() + 25.0), elided(painter, &line, FontId::proportional(12.0), color, width), color);
-                if response.clicked()
-                    && let Some((game, _)) = server
-                {
-                    join = Some(game.to_string());
-                }
-            }
-            y = row_y + 18.0;
-        }
-        let list = servers::lock(&self.servers).clone();
-        // As many rows as there is room for under the title.
-        let room = ((full.bottom() - 24.0 - y - LIST_TITLE) / ROW).floor().max(1.0) as usize;
-        let shown = list.len().min(room);
-        let (_, mut row_y) = list_panel(ui.painter(), pos2(x, y), "Recent servers", shown.max(1));
-        if list.is_empty() {
-            ui.painter().text(pos2(x + 14.0, row_y + ROW / 2.0), Align2::LEFT_CENTER, "The servers you play on show up here.", FontId::proportional(13.0), MUTED);
-        }
-        for (i, s) in list.iter().take(shown).enumerate() {
-            let row = Rect::from_min_size(pos2(x, row_y), vec2(CARD.x, ROW));
-            row_y += ROW;
-            let response = list_row(ui, egui::Id::new(("server", i)), row, true, i == 0);
-            let painter = ui.painter();
-            let (left, right) = (row.left() + 14.0, row.right() - 14.0);
-            match &s.state {
-                servers::State::Up { name, map, players, max_players } => {
-                    let count = painter.text(pos2(right, row.top() + 7.0), Align2::RIGHT_TOP, format!("{players}/{max_players}"), font("semibold", 13.5), if *players > 0 { TEXT } else { MUTED });
-                    painter.galley(pos2(left, row.top() + 6.0), elided(painter, name, font("semibold", 14.0), TEXT, count.left() - left - 10.0), TEXT);
-                    painter.galley(pos2(left, row.top() + 25.0), elided(painter, &format!("{map} · {}", s.address), FontId::proportional(12.0), MUTED, right - left), MUTED);
-                }
-                servers::State::Asking | servers::State::Silent => {
-                    let state = if s.state == servers::State::Asking { "…" } else { "offline" };
-                    painter.text(pos2(right, row.center().y), Align2::RIGHT_CENTER, state, FontId::proportional(12.5), MUTED);
-                    painter.text(pos2(left, row.center().y), Align2::LEFT_CENTER, s.address.to_string(), FontId::proportional(13.5), MUTED);
-                }
-            }
-            if response.clicked() {
-                join = Some(s.address.to_string());
-            }
-            response.on_hover_text("Join");
-        }
-        if let Some(address) = join
-            && self.can_play()
-        {
-            self.play(Some(&address));
-        }
-    }
-
-    /// The settings: the folders, the switches, the AI files, more launch options.
-    fn settings(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let rect = Rect::from_min_max(pos2(full.left() + 110.0, full.top() + 90.0), pos2(full.left() + 110.0 + 640.0, full.bottom() - 30.0));
-        ui.painter().rect(rect, 18, Color32::from_rgba_premultiplied(8, 9, 12, 200), Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(20.0)), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("SETTINGS").font(font("black", 26.0)).color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(ui, "Done").clicked() {
-                        self.go(Page::Home);
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                card(ui, "Folders", |ui| {
-                    folder(ui, "Half-Life", &mut self.config.half_life, config::half_life_found);
-                    ui.add_space(4.0);
-                    folder(ui, "Counter-Strike 2", &mut self.config.cs2, config::cs2_found);
-                });
-                let cs2 = config::cs2_found(&self.config.cs2);
-                card(ui, "Graphics", |ui| {
-                    switch(ui, &mut self.config.cs2_look, cs2, "CS2 look", "Models, HUD, menus and world from Counter-Strike 2");
-                    switch(ui, &mut self.config.upscale, true, "AI textures", "The map's textures redrawn four times sharper by a neural network");
-                    switch(ui, &mut self.config.relief, self.config.upscale, "AI relief", "Depth on the walls, seen by another network (CS2 look)");
-                    ui.separator();
-                    self.upscaler_files(ui);
-                });
-                card(ui, "Launch options", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.config.extra).hint_text("-windowed -w 1920 -h 1080").desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
-                });
-            });
-        });
-    }
-
     /// The question at the first start (or while Half-Life is not found): where Half-Life is
     /// (needed to play) and where Counter-Strike 2 is (for the CS2 look), each picked in the
     /// system's folder dialog, a folder in or under the game's taken as the game's.
     fn setup_panel(&mut self, ui: &mut egui::Ui, full: Rect, window: &eframe::Frame) {
         ui.painter().rect_filled(full, 0, Color32::from_black_alpha(150));
         let card = Rect::from_center_size(full.center(), vec2(560.0, 336.0));
-        ui.painter().rect(card, 18, Color32::from_rgba_premultiplied(12, 13, 16, 240), Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
+        ui.painter().rect(card, 14, WINDOW, Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
         let (hl, cs2) = (config::half_life_found(&self.config.half_life), config::cs2_found(&self.config.cs2));
         let mut pick = None;
         let mut done = false;
@@ -692,9 +1081,8 @@ impl Launcher {
         }
         if done {
             self.setup = false;
-            if let Err(e) = std::fs::write(self.dir.join(config::FILE), self.config.text()) {
-                self.error = Some(format!("{}: {e}", config::FILE));
-            }
+            self.save();
+            self.refresh_maps();
         }
     }
 
@@ -730,23 +1118,15 @@ impl Launcher {
 
     /// The upscaler's files: there, being fetched, or a button to fetch them.
     fn upscaler_files(&mut self, ui: &mut egui::Ui) {
-        let finished = self.download.as_ref().map(|progress| {
-            let p = download::lock(progress);
-            if p.finished.is_none() {
-                ui.label(RichText::new(format!("Downloading {}…", p.what)).color(MUTED));
-                ui.add(egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32).show_percentage().fill(ACCENT.linear_multiply(0.85)));
-            }
-            p.finished.clone()
-        });
-        match finished {
-            Some(None) => return,
-            Some(Some(result)) => {
-                self.download = None;
-                self.missing = download::missing(&self.dir);
-                self.error = result.err();
-            }
-            None => {}
+        if let Some((what, part)) = self.downloading() {
+            ui.label(RichText::new(format!("Downloading {what}…")).color(MUTED));
+            ui.add(egui::ProgressBar::new(part).show_percentage().fill(ACCENT.linear_multiply(0.6)));
+            return;
         }
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(BAD));
+        }
+        let mut fetch = false;
         ui.horizontal(|ui| {
             if self.missing.is_empty() {
                 ui.label(RichText::new("AI files ready").color(GOOD));
@@ -754,85 +1134,204 @@ impl Launcher {
             }
             let mb: u64 = self.missing.iter().map(|(_, mb)| mb).sum();
             ui.label(RichText::new("AI files are missing").color(MUTED));
-            if pill_button(ui, &format!("Download {mb} MB")).on_hover_text(self.missing.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n")).clicked() {
-                let ctx = ui.ctx().clone();
-                self.error = None;
-                self.download = Some(download::start(self.dir.clone(), move || ctx.request_repaint()));
-            }
+            fetch = pill_button(ui, &format!("Download {mb} MB")).on_hover_text(self.missing.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n")).clicked();
         });
+        if fetch {
+            self.start_download();
+        }
     }
 }
 
-/// `url` in the default browser.
-fn open_in_browser(url: &str) {
+/// `what` (a page, a folder) opened by the system: a page in the default browser.
+fn open(what: impl AsRef<OsStr>) {
     #[cfg(windows)]
     let opener = "explorer";
     #[cfg(target_os = "macos")]
     let opener = "open";
     #[cfg(not(any(windows, target_os = "macos")))]
     let opener = "xdg-open";
-    let _ = Command::new(opener).arg(url).spawn();
+    let _ = Command::new(opener).arg(what).spawn();
 }
 
-/// A window button in the corner, as the system's: a cross for `danger` (the close button, red
-/// under a hover), else a dash; a hover fills it in.
-fn window_button(ui: &mut egui::Ui, rect: Rect, danger: bool) -> egui::Response {
-    let id = egui::Id::new(("window button", danger));
+/// `rect` shaded from `from` to `to`: left to right when `across`, else top to bottom.
+fn gradient(painter: &egui::Painter, rect: Rect, from: Color32, to: Color32, across: bool) {
+    let mut mesh = egui::Mesh::default();
+    let (top_right, bottom_left) = if across { (to, from) } else { (from, to) };
+    mesh.colored_vertex(rect.left_top(), from);
+    mesh.colored_vertex(rect.right_top(), top_right);
+    mesh.colored_vertex(rect.left_bottom(), bottom_left);
+    mesh.colored_vertex(rect.right_bottom(), to);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// The picture darkened where words stand on it: its left, its bottom, a little along its top.
+fn shade(painter: &egui::Painter, full: Rect) {
+    gradient(painter, Rect::from_min_max(full.min, pos2(full.left() + full.width() * 0.6, full.bottom())), Color32::from_black_alpha(140), Color32::TRANSPARENT, true);
+    gradient(painter, Rect::from_min_max(pos2(full.left(), full.bottom() - 240.0), full.max), Color32::TRANSPARENT, Color32::from_black_alpha(130), false);
+    gradient(painter, Rect::from_min_max(full.min, pos2(full.right(), full.top() + 90.0)), Color32::from_black_alpha(80), Color32::TRANSPARENT, false);
+}
+
+/// The logo's mark: a crosshair's ring and its four lines.
+fn mark(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let ink = Stroke::new(2.2, color);
+    painter.circle_stroke(c, 10.0, ink);
+    for k in 0..4 {
+        let a = k as f32 * FRAC_PI_2;
+        let d = vec2(a.cos(), a.sin());
+        painter.line_segment([c + d * 5.0, c + d * 15.0], ink);
+    }
+    painter.circle_filled(c, 1.6, color);
+}
+
+/// `text` laid out with `spacing` more between its letters.
+fn spaced(painter: &egui::Painter, text: &str, font: FontId, color: Color32, spacing: f32) -> Arc<egui::Galley> {
+    let format = egui::TextFormat { font_id: font, color, extra_letter_spacing: spacing, ..Default::default() };
+    painter.layout_job(egui::text::LayoutJob::single_section(text.to_owned(), format))
+}
+
+/// A round button in a corner, its glyph white: a hover lights a disc under it (and turns the
+/// gear).
+fn corner_button(ui: &mut egui::Ui, name: &str, rect: Rect, glyph: Glyph) -> egui::Response {
+    let id = Id::new(("corner button", name));
     let response = ui.interact(rect, id, Sense::click());
     let h = motion::hover(ui.ctx(), id, response.hovered());
-    let hot = if danger { Color32::from_rgb(196, 43, 28) } else { Color32::from_rgba_premultiplied(56, 58, 64, 220) };
+    let p = motion::press(ui.ctx(), id, response.is_pointer_button_down_on());
     let painter = ui.painter();
-    painter.rect_filled(rect, 6, motion::mix(Color32::TRANSPARENT, hot, h));
-    let (c, s, ink) = (rect.center(), 5.0, Stroke::new(1.3, TEXT));
-    if danger {
-        painter.line_segment([c + vec2(-s, -s), c + vec2(s, s)], ink);
-        painter.line_segment([c + vec2(-s, s), c + vec2(s, -s)], ink);
-    } else {
-        painter.line_segment([c + vec2(-s, 0.0), c + vec2(s, 0.0)], ink);
+    if h > 0.0 || p > 0.0 {
+        painter.circle_filled(rect.center(), rect.width() / 2.0, Color32::from_white_alpha((26.0 * h + 16.0 * p) as u8));
+    }
+    let (c, ink) = (rect.center(), Stroke::new(1.5, TEXT));
+    match glyph {
+        Glyph::Close => {
+            let s = 6.0;
+            painter.line_segment([c + vec2(-s, -s), c + vec2(s, s)], ink);
+            painter.line_segment([c + vec2(-s, s), c + vec2(s, -s)], ink);
+        }
+        Glyph::Minimise => {
+            painter.line_segment([c + vec2(-6.0, 0.0), c + vec2(6.0, 0.0)], ink);
+        }
+        Glyph::Gear => {
+            let turn = h * TAU / 16.0;
+            for k in 0..8 {
+                let a = turn + k as f32 * TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                painter.line_segment([c + d * 6.0, c + d * 9.0], Stroke::new(2.6, TEXT));
+            }
+            painter.circle_stroke(c, 6.2, Stroke::new(1.6, TEXT));
+            painter.circle_stroke(c, 2.4, Stroke::new(1.5, TEXT));
+        }
     }
     response
 }
 
-/// Play: white, a shade greyer under a hover and more pressed; grey while the game cannot
-/// start.
-fn play_button(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> egui::Response {
-    let id = egui::Id::new("play");
+/// The game's folder on the left bar: a folder on a rounded square that lightens under a hover.
+fn folder_button(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
+    let id = Id::new("folder button");
+    let response = ui.interact(rect, id, Sense::click());
+    let h = motion::hover(ui.ctx(), id, response.hovered());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10, motion::mix(Color32::from_rgba_premultiplied(46, 46, 52, 210), Color32::from_rgba_premultiplied(76, 76, 84, 230), h));
+    let body = Rect::from_center_size(rect.center() + vec2(0.0, 1.5), vec2(18.0, 12.0));
+    let ink = Stroke::new(1.5, TEXT);
+    painter.rect_stroke(body, 2, ink, StrokeKind::Middle);
+    painter.add(Shape::line(vec![body.left_top(), body.left_top() + vec2(0.0, -3.0), body.left_top() + vec2(6.0, -3.0), body.left_top() + vec2(8.0, 0.0)], ink));
+    response
+}
+
+/// Start Game: the accent, lighter under a hover and darker pressed, a dark disc with the play
+/// mark at its left; grey while the game cannot start ("Preparing…" while CS2's shaders are).
+fn start_button(ui: &mut egui::Ui, rect: Rect, enabled: bool, preparing: bool) -> egui::Response {
+    let id = Id::new("start");
     let mut response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     let h = motion::hover(ui.ctx(), id, enabled && response.hovered());
     let p = motion::press(ui.ctx(), id, enabled && response.is_pointer_button_down_on());
     let painter = ui.painter();
-    let fill = if enabled { motion::mix(motion::mix(Color32::WHITE, Color32::from_gray(226), h), Color32::from_gray(200), p) } else { Color32::from_gray(130) };
-    painter.rect_filled(rect, rect.height() / 2.0, fill);
-    let ink = Color32::from_rgb(14, 14, 16);
-    let word = painter.layout_no_wrap("PLAY".to_owned(), font("semibold", 17.0), ink);
-    let start = rect.center().x - (word.size().x + 26.0) / 2.0;
-    let arrow = pos2(start, rect.center().y);
-    painter.add(Shape::convex_polygon(vec![arrow + vec2(0.0, -7.0), arrow + vec2(11.0, 0.0), arrow + vec2(0.0, 7.0)], ink, Stroke::NONE));
-    painter.galley(pos2(start + 26.0, rect.center().y - word.size().y / 2.0), word, ink);
-    if !enabled {
+    let r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
+    let fill = if enabled { motion::mix(motion::mix(ACCENT, ACCENT_HOT, h), ACCENT_DOWN, p) } else { Color32::from_gray(120) };
+    painter.rect_filled(r, r.height() / 2.0, fill);
+    let disc = pos2(r.left() + 32.0, r.center().y);
+    painter.circle_filled(disc, 14.0, INK);
+    let tip = disc + vec2(1.5, 0.0);
+    painter.add(Shape::convex_polygon(vec![tip + vec2(-4.0, -6.0), tip + vec2(6.0, 0.0), tip + vec2(-4.0, 6.0)], fill, Stroke::NONE));
+    let word = if preparing { "Preparing…" } else { "Start Game" };
+    painter.text(pos2((disc.x + 14.0 + r.right()) / 2.0, r.center().y), Align2::CENTER_CENTER, word, font("semibold", 18.0), INK);
+    if !enabled && !preparing {
         response = response.on_hover_text("Set the Half-Life folder in the settings");
     }
     response
 }
 
-/// A frameless button, a glyph and a word: a hover brightens it and turns the glyph; a press
-/// sinks it.
-fn text_button(ui: &mut egui::Ui, rect: Rect, glyph: &str, word: &str) -> egui::Response {
-    let id = egui::Id::new(("text button", word));
-    let response = ui.interact(rect, id, Sense::click());
+/// The round button beside Start Game that opens its menu: three lines, lighter under a hover
+/// or while the menu is open.
+fn menu_button(ui: &mut egui::Ui, centre: Pos2, open: bool) -> egui::Response {
+    let id = Id::new("menu button");
+    let response = ui.interact(Rect::from_center_size(centre, Vec2::splat(2.0 * MENU_RADIUS)), id, Sense::click());
+    let h = motion::hover(ui.ctx(), id, response.hovered() || open);
+    let painter = ui.painter();
+    let fill = motion::mix(Color32::from_rgba_premultiplied(28, 28, 32, 190), Color32::from_rgba_premultiplied(62, 62, 68, 220), h);
+    painter.circle(centre, MENU_RADIUS, fill, Stroke::new(1.0, Color32::from_white_alpha(30)));
+    for k in [-1.0, 0.0, 1.0] {
+        painter.line_segment([centre + vec2(-8.0, 6.0 * k), centre + vec2(8.0, 6.0 * k)], Stroke::new(1.8, TEXT));
+    }
+    response
+}
+
+/// A row of the menu: its word, a hover lighting it.
+fn menu_item(ui: &mut egui::Ui, word: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let h = motion::hover(ui.ctx(), response.id, response.hovered());
+    let painter = ui.painter();
+    if h > 0.0 {
+        painter.rect_filled(rect, 8, Color32::from_white_alpha((16.0 * h) as u8));
+    }
+    painter.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, word, FontId::proportional(14.5), TEXT);
+    response
+}
+
+/// A button framed in a thin line at `at` (the accent's when `accent`): a hover lights it.
+fn outline_button(ui: &mut egui::Ui, at: Pos2, word: &str, accent: bool) -> egui::Response {
+    let painter = ui.painter().clone();
+    let color = if accent { ACCENT } else { TEXT };
+    let galley = painter.layout_no_wrap(word.to_owned(), font("semibold", 13.5), color);
+    let rect = Rect::from_min_size(at, vec2(galley.size().x + 30.0, 40.0));
+    let id = Id::new("releases button");
+    let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = motion::hover(ui.ctx(), id, response.hovered());
     let p = motion::press(ui.ctx(), id, response.is_pointer_button_down_on());
-    let painter = ui.painter();
-    let color = motion::mix(Color32::from_gray(205), Color32::WHITE, h);
-    let icon = painter.layout_no_wrap(glyph.to_owned(), FontId::proportional(17.0), color);
-    let label = painter.layout_no_wrap(word.to_owned(), font("semibold", 14.0), color);
-    let gap = 9.0;
-    let left = rect.center().x - (icon.size().x + gap + label.size().x) / 2.0;
-    let mid = rect.center().y + 1.5 * p;
-    let icon_at = pos2(left, mid - icon.size().y / 2.0);
-    painter.add(egui::epaint::TextShape::new(icon_at, icon.clone(), color).with_angle_and_anchor(h * std::f32::consts::FRAC_PI_2, Align2::CENTER_CENTER));
-    painter.galley(pos2(left + icon.size().x + gap, mid - label.size().y / 2.0), label, color);
+    let fill = motion::mix(motion::mix(Color32::from_black_alpha(50), Color32::from_white_alpha(26), h), Color32::from_white_alpha(40), p);
+    painter.rect(rect, 7, fill, Stroke::new(1.2, color.gamma_multiply(0.7 + 0.3 * h)), StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, color);
     response
+}
+
+/// A row of the panel's lists: an avatar when given (`Some(None)`: not yet), `left` cut to fit
+/// before `right`; answering a click when `live`, lit under a hover.
+fn row(ui: &mut egui::Ui, avatar: Option<Option<&egui::TextureHandle>>, left: &str, left_color: Color32, right: &str, right_color: Color32, live: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), if live { Sense::click() } else { Sense::hover() });
+    let h = motion::hover(ui.ctx(), response.id, live && response.hovered());
+    let painter = ui.painter();
+    if h > 0.0 {
+        painter.rect_filled(rect, 6, Color32::from_white_alpha((16.0 * h) as u8));
+    }
+    let mut x = rect.left() + 10.0;
+    if let Some(texture) = avatar {
+        let spot = Rect::from_min_size(pos2(x, rect.center().y - 8.0), vec2(16.0, 16.0));
+        match texture {
+            Some(t) => egui::Image::from_texture((t.id(), t.size_vec2())).corner_radius(4).paint_at(ui, spot),
+            None => {
+                painter.rect_filled(spot, 4, Color32::from_gray(70));
+            }
+        }
+        x = spot.right() + 8.0;
+    }
+    let right = painter.layout_no_wrap(right.to_owned(), FontId::proportional(13.0), right_color);
+    let right_x = rect.right() - 10.0 - right.size().x;
+    painter.galley(pos2(right_x, rect.center().y - right.size().y / 2.0), right, right_color);
+    let left = elided(painter, left, FontId::proportional(13.5), left_color, (right_x - 12.0 - x).max(10.0));
+    painter.galley(pos2(x, rect.center().y - left.size().y / 2.0), left, left_color);
+    if live { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
 /// A pill with a word, laid out where it stands: a hover warms it to the accent, a press
@@ -844,31 +1343,7 @@ fn pill_button(ui: &mut egui::Ui, word: &str) -> egui::Response {
     let p = motion::press(ui.ctx(), response.id, response.is_pointer_button_down_on());
     let r = Rect::from_center_size(rect.center(), rect.size() * (1.0 + 0.03 * h - 0.05 * p));
     ui.painter().rect_filled(r, r.height() / 2.0, motion::mix(Color32::from_rgba_premultiplied(48, 50, 58, 210), ACCENT, h));
-    ui.painter().galley(r.center() - galley.size() / 2.0, galley, motion::mix(TEXT, Color32::from_rgb(14, 14, 16), h));
-    response
-}
-
-/// A list on glass: its title, then `rows` rows under it; the panel and where the first row
-/// starts.
-fn list_panel(painter: &egui::Painter, at: Pos2, title: &str, rows: usize) -> (Rect, f32) {
-    let panel = Rect::from_min_size(at, vec2(CARD.x, LIST_TITLE + ROW * rows as f32 + 6.0));
-    painter.rect(panel, 14, GLASS, Stroke::new(1.0, GLASS_LINE), StrokeKind::Inside);
-    painter.text(at + vec2(14.0, 11.0), Align2::LEFT_TOP, title, font("semibold", 12.5), MUTED);
-    (panel, at.y + LIST_TITLE)
-}
-
-/// A row of a list, answering the pointer when `live`: a hover lights it; a thin line over it
-/// unless `first`.
-fn list_row(ui: &mut egui::Ui, id: egui::Id, row: Rect, live: bool, first: bool) -> egui::Response {
-    let response = ui.interact(row, id, if live { Sense::click() } else { Sense::hover() });
-    let h = motion::hover(ui.ctx(), id, live && response.hovered());
-    let painter = ui.painter();
-    if h > 0.0 {
-        painter.rect_filled(row.shrink2(vec2(6.0, 1.0)), 8, Color32::from_white_alpha((14.0 * h) as u8));
-    }
-    if !first {
-        painter.line_segment([pos2(row.left() + 14.0, row.top()), pos2(row.right() - 14.0, row.top())], Stroke::new(1.0, Color32::from_white_alpha(14)));
-    }
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, motion::mix(TEXT, INK, h));
     response
 }
 
@@ -912,11 +1387,14 @@ fn game_row(ui: &mut egui::Ui, name: &str, path: &str, found: bool, missing: &st
     browse
 }
 
-/// A folder: its name and whether it is the folder looked for, then the path to edit.
-fn folder(ui: &mut egui::Ui, name: &str, path: &mut String, found: fn(&str) -> bool) {
+/// A folder: its name, a button to pick it and whether it is the folder looked for, then the path
+/// to edit; whether the button was pressed.
+fn folder(ui: &mut egui::Ui, name: &str, path: &mut String, found: fn(&str) -> bool) -> bool {
+    let mut browse = false;
     ui.horizontal(|ui| {
         ui.label(name);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            browse = pill_button(ui, "Browse…").clicked();
             if found(path) {
                 ui.label(RichText::new("found").color(GOOD));
             } else {
@@ -925,6 +1403,7 @@ fn folder(ui: &mut egui::Ui, name: &str, path: &mut String, found: fn(&str) -> b
         });
     });
     ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+    browse
 }
 
 /// A switch with its name and a line on what it does; greyed out when it cannot be used.
@@ -990,54 +1469,65 @@ impl eframe::App for Launcher {
                 ui.painter().rect_filled(full, 0, Color32::from_rgb(18, 20, 24));
             }
         }
+        shade(ui.painter(), full);
         self.poll_friends(&ctx);
+        self.poll_download();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.settings {
+                self.close_settings();
+            }
+            self.menu = false;
+        }
         let intro = self.opened.elapsed().as_secs_f32();
-        let page = easing::cubic_out(motion::span(self.page_shown.elapsed().as_secs_f32(), 0.0, motion::PAGE));
-        if intro < motion::INTRO || page < 1.0 {
+        if intro < motion::INTRO {
             ctx.request_repaint();
         }
+        let settings = ctx.animate_bool_with_time(Id::new("settings shown"), self.settings, motion::PAGE);
+        let blocked = self.setup || self.settings;
         ui.scope(|ui| {
             // Everything fades away as the game starts, and no longer answers.
             if let Some(t) = launch {
                 ui.disable();
                 ui.multiply_opacity(1.0 - motion::span(t, 0.0, 0.35));
             }
-            // The window's own parts come first; the page's slide in after (the game from the
-            // left, the servers from the right, the settings up), and again on a page change.
+            // The window's own parts come first; the page's after: the game from the left, the
+            // panel up, Start Game from the right.
             ui.scope(|ui| {
                 ui.multiply_opacity(easing::cubic_out(motion::span(intro, 0.0, 0.5)));
+                self.sidebar(ui, full);
                 self.window_bar(ui, full);
-                self.profile_pill(ui, full);
-                self.rail(ui, full);
                 self.friends_rail(ui, full);
             });
-            // While the games' folders are asked for, or CS2's shaders translated, the page
-            // under the question is still.
-            if self.setup || self.translating().is_some() {
+            // While the games' folders are asked for, or the settings are open, the page under
+            // them is still.
+            if blocked {
                 ui.disable();
             }
-            match self.page {
-                Page::Home => {
-                    let hero = easing::cubic_out(motion::span(intro, 0.1, 0.7)).min(page);
-                    ui.scope(|ui| {
-                        ui.multiply_opacity(hero);
-                        self.hero(ui, full.translate(vec2(-32.0 * (1.0 - hero), 0.0)));
-                    });
-                    let column = easing::cubic_out(motion::span(intro, 0.25, motion::INTRO)).min(page);
-                    ui.scope(|ui| {
-                        ui.multiply_opacity(column);
-                        self.right_column(ui, full.translate(vec2(32.0 * (1.0 - column), 0.0)));
-                    });
-                }
-                Page::Settings => {
-                    ui.scope(|ui| {
-                        ui.multiply_opacity(page);
-                        self.settings(ui, full.translate(vec2(0.0, 18.0 * (1.0 - page))));
-                    });
-                }
-            }
+            let hero = easing::cubic_out(motion::span(intro, 0.1, 0.7));
+            ui.scope(|ui| {
+                ui.multiply_opacity(hero);
+                self.hero(ui, full.translate(vec2(-32.0 * (1.0 - hero), 0.0)));
+            });
+            let panel = easing::cubic_out(motion::span(intro, 0.2, 0.8));
+            ui.scope(|ui| {
+                ui.multiply_opacity(panel);
+                self.panel(ui, full.translate(vec2(0.0, 24.0 * (1.0 - panel))));
+            });
+            let corner = easing::cubic_out(motion::span(intro, 0.3, motion::INTRO));
+            ui.scope(|ui| {
+                ui.multiply_opacity(corner);
+                self.corner(ui, full.translate(vec2(32.0 * (1.0 - corner), 0.0)));
+            });
         });
-        if self.setup && self.launching.is_none() {
+        if launch.is_none() && !blocked {
+            self.menu_popup(ui, full);
+        } else {
+            self.menu = false;
+        }
+        if settings > 0.0 && !self.setup && launch.is_none() {
+            self.settings_window(ui, full, frame, settings);
+        }
+        if self.setup && launch.is_none() {
             self.setup_panel(ui, full, frame);
         }
         // The game after CS2's shaders, once they are ready.
@@ -1045,7 +1535,6 @@ impl eframe::App for Launcher {
         if ready && let Some(server) = self.after_shaders.take() {
             self.launch(server.as_deref());
         }
-        self.shaders_panel(ui, full);
         // Out of black as the window opens.
         let dark = 1.0 - motion::span(intro, 0.0, 0.45);
         if dark > 0.0 {

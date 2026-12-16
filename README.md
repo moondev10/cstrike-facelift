@@ -38,10 +38,11 @@ changes, and only on your screen.
   SHA-256). Upscaled textures are cached beside the game. `upscale 0` turns it off.
 - **CS:GO's net graph** (`addons/netgraph`): the engine's `net_graph` drawn as CS:GO draws it. On
   unless `CSGO_NETGRAPH=0`.
-- **The launcher** (`addons/launcher`): where Half-Life and Counter-Strike 2 are, the switches,
-  the upscaler's downloads, recent servers, Steam friends in Counter-Strike, and Play. The first
-  Play in the CS2 look takes a few seconds more while the game prepares its shaders (kept in
-  `cs2_shaders/` beside it). As it opens it asks GitHub for the latest release and, when there
+- **The launcher** (`addons/launcher`): the recent servers in a slide show over CS2's
+  screenshots of their maps, Steam friends in Counter-Strike, the releases, Start Game, and the
+  settings (where Half-Life and Counter-Strike 2 are, the switches, the upscaler's downloads).
+  The first start in the CS2 look takes a few seconds more while the game prepares its shaders
+  (kept in `cs2_shaders/` beside it). As it opens it asks GitHub for the releases and, when there
   is a newer one, shows a link to its page; nothing is downloaded or installed by itself.
 - **The executable** (`addons/client`): the game (`cstrike-game` from cstrike_rust) with these
   plugins built in.

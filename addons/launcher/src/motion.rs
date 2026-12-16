@@ -10,7 +10,7 @@ const HOVER: f32 = 0.16;
 const PRESS: f32 = 0.07;
 /// The launch's length in seconds: the window closes at its end.
 pub const LAUNCH: f32 = 2.0;
-/// How long the window takes to come in, and a page.
+/// How long the window takes to come in, and the settings.
 pub const INTRO: f32 = 0.9;
 pub const PAGE: f32 = 0.28;
 

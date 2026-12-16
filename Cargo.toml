@@ -7,7 +7,7 @@ exclude = ["addons/cs2/shaders"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.96"
-version = "0.1.10"
+version = "0.1.11"
 publish = false
 
 [workspace.dependencies]
@@ -90,6 +90,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 sha2 = "0.10"
 # The folder pickers and the crash window: the platform's own dialogs.
 rfd = { version = "0.18", default-features = false }
+# GitHub's releases, read by the launcher.
+serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

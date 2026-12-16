@@ -129,7 +129,12 @@ pub fn half_life_found(dir: &str) -> bool {
 }
 
 pub fn cs2_found(dir: &str) -> bool {
-    !dir.is_empty() && PathBuf::from(dir).join(CS2_PACKAGE).is_file()
+    !dir.is_empty() && cs2_package(dir).is_file()
+}
+
+/// The main package of the Counter-Strike 2 in `dir`.
+pub fn cs2_package(dir: &str) -> PathBuf {
+    PathBuf::from(dir).join(CS2_PACKAGE)
 }
 
 /// The Half-Life folder a folder picked is or is under (`cstrike` picked, its parent), as the
