@@ -49,7 +49,7 @@ fn run(out: &str, (width, height): (u32, u32), args: &[String]) -> Result<(), St
     let started = std::time::Instant::now();
     let mut view = MenuView::new(&pano, catalog, cs2_items::Loadout::default(), Some(cs2_items::loadout::CT));
     println!("built in {} ms", started.elapsed().as_millis());
-    view.ui.set_screen_height(height);
+    view.ui.set_screen((width, height), view.doc.min_width);
     let mut gpu = cs2_panorama::gpu::Offline::new().ok_or("no GPU")?;
     let mut now = 0.0;
     let mut render = |view: &mut MenuView, now: f64, gpu: &mut cs2_panorama::gpu::Offline| {

@@ -49,6 +49,22 @@ use crate::tree::{Rect, Tree};
 /// Panorama lays panels out for a screen this many units high.
 pub const REFERENCE_HEIGHT: f32 = 1080.0;
 
+/// How a document is laid out on a screen of `size` pixels: its width and height in units and
+/// the pixels a unit; `None` for an empty screen. The screen is [`REFERENCE_HEIGHT`] units high,
+/// or, where that leaves it narrower than `min_width` units, `min_width` wide (and taller).
+pub fn layout_size((w, h): (u32, u32), min_width: f32) -> Option<(f32, f32, f32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (w, h) = (w as f32, h as f32);
+    let scale = h / REFERENCE_HEIGHT;
+    if w / scale >= min_width {
+        return Some((w / scale, REFERENCE_HEIGHT, scale));
+    }
+    let scale = w / min_width;
+    Some((min_width, h / scale, scale))
+}
+
 /// What documents draw from: the game's archives, fonts and localized text.
 pub struct Panorama {
     vpk: Arc<Vpk>,
@@ -80,6 +96,9 @@ pub struct Document {
     /// The labels code wants the text's places of (the chat's history, to select from); theirs
     /// on the screen come with the frames.
     pub text_labels: Vec<LabelStops>,
+    /// The narrowest the document is laid out, in units ([`layout_size`]): one made for a wide
+    /// screen keeps its width on a narrower one, everything smaller. None by default.
+    pub min_width: f32,
     size: (u32, u32),
     /// Panels code changed since the last drawing ([`Document::touch`]).
     touched: Vec<usize>,
@@ -101,7 +120,7 @@ impl Document {
     /// given.
     pub fn new(tree: Tree, elements: Vec<Option<usize>>) -> Document {
         let n = elements.len();
-        Document { tree, elements, dirty: true, repaint: vec![true; n], moving: vec![false; n], buttons: Vec::new(), text_entry: None, text_labels: Vec::new(), size: (0, 0), touched: Vec::new(), was_moving: Vec::new(), shown: vec![false; n], store: Store::new(n), fresh: true, scenes: HashMap::new() }
+        Document { tree, elements, dirty: true, repaint: vec![true; n], moving: vec![false; n], buttons: Vec::new(), text_entry: None, text_labels: Vec::new(), min_width: 0.0, size: (0, 0), touched: Vec::new(), was_moving: Vec::new(), shown: vec![false; n], store: Store::new(n), fresh: true, scenes: HashMap::new() }
     }
 
     /// Panel `i` changed (its text, its image, its state): it is drawn again where it is.
@@ -451,35 +470,34 @@ impl Panorama {
         let forced: Vec<bool> = (0..screen.elements.len()).map(|k| resized || reset || screen.repaint[k]).collect();
         screen.moving = now_moving;
         screen.repaint.iter_mut().for_each(|r| *r = false);
-        let scale = screen_h as f32 / REFERENCE_HEIGHT;
-        if scale <= 0.0 {
+        let Some((layout_w, layout_h, scale)) = layout_size((screen_w, screen_h), screen.min_width) else {
             let canvases = (0..screen.elements.len()).map(|k| (k, None)).collect();
             for k in 0..screen.elements.len() {
                 screen.store.finish_element(k, false);
             }
             screen.shown.iter_mut().for_each(|s| *s = false);
             return Some(Drawn { reset: std::mem::replace(&mut screen.fresh, false), canvases, textures: screen.store.finish(), buttons: Vec::new(), text_entry: None, text_labels: Vec::new(), sounds: std::mem::take(&mut screen.tree.sounds), order: paint_order(screen) });
-        }
+        };
         let before: Vec<Rect> = screen.tree.panels.iter().map(|p| p.rect).collect();
         let Panorama { vpk, fonts, images, tokens, .. } = self;
         let localize = |token: &str| localized(tokens, token);
-        flow::layout(&mut screen.tree, &mut Meter { fonts, images, vpk, localize: &localize }, screen_w as f32 / scale, REFERENCE_HEIGHT);
+        flow::layout(&mut screen.tree, &mut Meter { fonts, images, vpk, localize: &localize }, layout_w, layout_h);
         // An open drop-down menu goes where it fits by its height, a context menu onto the
         // screen, laid out again when one moved.
-        let fit_menus = ui::fit_context_menus(&mut screen.tree, screen_w as f32 / scale, REFERENCE_HEIGHT);
-        if ui::fit_drop_down_menus(&mut screen.tree) || fit_menus {
+        let fit_menus = ui::fit_context_menus(&mut screen.tree, layout_w, layout_h);
+        if ui::fit_drop_down_menus(&mut screen.tree, layout_h) || fit_menus {
             styled.extend(screen.tree.restyle(now));
             screen.tree.animate(now);
-            flow::layout(&mut screen.tree, &mut Meter { fonts, images, vpk, localize: &localize }, screen_w as f32 / scale, REFERENCE_HEIGHT);
+            flow::layout(&mut screen.tree, &mut Meter { fonts, images, vpk, localize: &localize }, layout_w, layout_h);
         }
         // A tooltip goes by its panel, a side tried a pass (each laid out with its own classes).
         for _ in 0..12 {
-            if !ui::fit_tooltips(&mut screen.tree, screen_w as f32 / scale, REFERENCE_HEIGHT) {
+            if !ui::fit_tooltips(&mut screen.tree, layout_w, layout_h) {
                 break;
             }
             styled.extend(screen.tree.restyle(now));
             screen.tree.animate(now);
-            flow::layout(&mut screen.tree, &mut Meter { fonts, images, vpk, localize: &localize }, screen_w as f32 / scale, REFERENCE_HEIGHT);
+            flow::layout(&mut screen.tree, &mut Meter { fonts, images, vpk, localize: &localize }, layout_w, layout_h);
         }
         // Panels a flow moved slide there: their elements keep moving.
         let sliding = screen.tree.slide(now);
@@ -786,5 +804,14 @@ mod tests {
     fn style_includes_name_compiled_resources() {
         assert_eq!(resource_path("s2r://panorama/styles/hud/hud.vcss_c"), "panorama/styles/hud/hud.vcss");
         assert_eq!(resource_path("file://{resources}/styles/csgostyles.css"), "panorama/styles/csgostyles.vcss");
+    }
+
+    #[test]
+    fn a_narrow_screen_keeps_a_documents_least_width() {
+        assert_eq!(layout_size((1920, 1080), 1600.0), Some((1920.0, 1080.0, 1.0)), "16:9 by its height");
+        assert_eq!(layout_size((2560, 1080), 1600.0), Some((2560.0, 1080.0, 1.0)), "wider too");
+        assert_eq!(layout_size((1440, 1080), 1600.0), Some((1600.0, 1200.0, 0.9)), "4:3 as wide as asked, taller");
+        assert_eq!(layout_size((1440, 1080), 0.0), Some((1440.0, 1080.0, 1.0)), "no least width: by its height");
+        assert_eq!(layout_size((0, 1080), 1600.0), None);
     }
 }

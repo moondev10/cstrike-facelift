@@ -298,7 +298,7 @@ fn run(language: &str, rx: &Receiver<ToMenu>, tx: &Sender<FromMenu>) {
                         v.set_vanity(vanity);
                     }
                     if let Some(v) = view.as_mut() {
-                        v.ui.set_screen_height(size.1);
+                        v.ui.set_screen(size, v.doc.min_width);
                         for k in 0..ELEMENTS.len() {
                             v.doc.changed(k);
                         }
@@ -308,7 +308,7 @@ fn run(language: &str, rx: &Receiver<ToMenu>, tx: &Sender<FromMenu>) {
                     if let Some(v) = view.as_mut() {
                         v.set_state(loadout);
                         v.set_vanity(vanity);
-                        v.ui.set_screen_height(s.1);
+                        v.ui.set_screen(s, v.doc.min_width);
                     }
                     size = s;
                 }

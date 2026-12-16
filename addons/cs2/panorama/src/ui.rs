@@ -82,8 +82,9 @@ struct Open {
 
 #[derive(Debug, Default)]
 pub struct Ui {
-    /// Layout units per pixel.
+    /// Layout units per pixel, and the layout's height in units.
     units: f32,
+    height: f32,
     pointer: (f32, f32),
     /// The panels hovered, the deepest first.
     hovered: Vec<usize>,
@@ -111,12 +112,13 @@ struct Tip {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { units: 1.0, ..Ui::default() }
+        Ui { units: 1.0, height: REFERENCE_HEIGHT, ..Ui::default() }
     }
 
-    /// The screen is `height` pixels tall (the layout's units scale to it).
-    pub fn set_screen_height(&mut self, height: u32) {
-        self.units = if height > 0 { REFERENCE_HEIGHT / height as f32 } else { 1.0 };
+    /// The screen is `size` pixels, the document laid out at least `min_width` units wide
+    /// ([`crate::layout_size`]).
+    pub fn set_screen(&mut self, size: (u32, u32), min_width: f32) {
+        (self.units, self.height) = crate::layout_size(size, min_width).map_or((1.0, REFERENCE_HEIGHT), |(_, height, scale)| (1.0 / scale, height));
     }
 
     /// Drop-down menus open under panel `p` (drawn over the others): those of the drop-downs it
@@ -406,7 +408,7 @@ impl Ui {
     /// where it fits ([`fit_drop_down_menus`]).
     fn open_menu(&mut self, doc: &mut Document, d: usize) {
         let options = options(&doc.tree, d);
-        let place = menu_style(doc.tree.panels[d].rect, None);
+        let place = menu_style(doc.tree.panels[d].rect, None, self.height);
         let (menu, labels) = match self.menus.get(&d).cloned() {
             // Its options as they are now (code may have changed them since).
             Some((menu, mut labels)) => {
@@ -751,11 +753,11 @@ const MENU_OF: &str = "dropdownmenu-of";
 const MENU_MIN_HEIGHT: f32 = 120.0;
 const MENU_MARGIN: f32 = 16.0;
 
-/// The place of the menu of a drop-down at `r`, as tall as `height` laid out: under it when it
-/// fits there or there is no more room above, else above it, held to the room; with no height
-/// yet, under it with room for the most it can take.
-fn menu_style(r: Rect, height: Option<f32>) -> String {
-    let below = REFERENCE_HEIGHT - (r.y + r.h) - MENU_MARGIN;
+/// The place of the menu of a drop-down at `r`, as tall as `height` laid out, on a layout
+/// `screen_h` units high: under it when it fits there or there is no more room above, else
+/// above it, held to the room; with no height yet, under it with room for the most it can take.
+fn menu_style(r: Rect, height: Option<f32>, screen_h: f32) -> String {
+    let below = screen_h - (r.y + r.h) - MENU_MARGIN;
     let above = r.y - MENU_MARGIN;
     let (y, room) = match height {
         None => (r.y + r.h, below.max(above)),
@@ -765,16 +767,17 @@ fn menu_style(r: Rect, height: Option<f32>) -> String {
     format!("x: {}px; y: {}px; min-width: {}px; max-height: {}px; flow-children: down; overflow: squish scroll;", r.x, y, r.w, room.max(MENU_MIN_HEIGHT))
 }
 
-/// Every open drop-down menu put where it fits by its laid-out height ([`menu_style`]); whether
-/// one moved (the tree then wants styling and laying out again).
-pub(crate) fn fit_drop_down_menus(tree: &mut Tree) -> bool {
+/// Every open drop-down menu put where it fits by its laid-out height on a layout `screen_h`
+/// units high ([`menu_style`]); whether one moved (the tree then wants styling and laying out
+/// again).
+pub(crate) fn fit_drop_down_menus(tree: &mut Tree, screen_h: f32) -> bool {
     let mut moved = false;
     for m in 0..tree.panels.len() {
         if tree.panels[m].kind != "DropDownMenu" || tree.panels[m].hidden {
             continue;
         }
         let Some(d) = tree.attr(m, MENU_OF).and_then(|v| v.parse::<usize>().ok()).filter(|&d| d < tree.panels.len()) else { continue };
-        let style = menu_style(tree.panels[d].rect, Some(tree.panels[m].rect.h));
+        let style = menu_style(tree.panels[d].rect, Some(tree.panels[m].rect.h), screen_h);
         moved |= tree.set_style(m, &style);
     }
     moved
@@ -997,7 +1000,7 @@ mod tests {
         let mut d = Document::new(tree, vec![Some(0)]);
         relayout(&mut d);
         let mut ui = Ui::new();
-        ui.set_screen_height(1080);
+        ui.set_screen((1920, 1080), 0.0);
         (d, ui)
     }
 
@@ -1048,7 +1051,7 @@ mod tests {
             let mut d = Document::new(Tree::new(&root, &[sheet], Default::default()), vec![Some(0)]);
             relayout(&mut d);
             let mut ui = Ui::new();
-            ui.set_screen_height(1080);
+            ui.set_screen((1920, 1080), 0.0);
             ui.set_tooltips(find(&d, "Tips"));
             ui.pointer_move(&mut d, 600.0, y + 20.0);
             relayout(&mut d);
@@ -1260,10 +1263,10 @@ mod tests {
             ui.pointer_button(d, true);
             ui.pointer_button(d, false);
             relayout(d);
-            if fit_drop_down_menus(&mut d.tree) {
+            if fit_drop_down_menus(&mut d.tree, REFERENCE_HEIGHT) {
                 relayout(d);
             }
-            assert!(!fit_drop_down_menus(&mut d.tree), "placed once");
+            assert!(!fit_drop_down_menus(&mut d.tree, REFERENCE_HEIGHT), "placed once");
             ui.open.as_ref().map(|o| d.tree.panels[o.menu].rect).unwrap()
         };
         // Four 40-unit options (160) do not fit in the 44 under y 1020: above, ending at 1000.

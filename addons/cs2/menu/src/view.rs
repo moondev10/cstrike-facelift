@@ -84,6 +84,11 @@ const INSPECT_LEFT_OUT: &[&str] = &[
 /// The panels drawn apart (each a frame of its own), bottom first.
 pub const ELEMENTS: [&str; 5] = ["Backdrop", "Navbar", "Loadout", "Inventory", "Popups"];
 
+/// The narrowest the menu is laid out, in units: CS2's grid with both teams' agents, knives and
+/// gloves beside it takes about 1540 (made for 16:9's 1920); a narrower screen (4:3, 5:4) gets
+/// it this wide, everything smaller, the layout taller (the inventory longer).
+const MIN_WIDTH: f32 = 1600.0;
+
 /// Tiles shown at most: a search narrows a longer list.
 const MAX_TILES: usize = 150;
 
@@ -96,7 +101,8 @@ const CSS: &str = "
 #Navbar { width: 100%; }
 #NavbarHint { horizontal-align: right; vertical-align: center; margin-right: 72px; color: #ffffff66; font-size: 14px; }
 #Close { horizontal-align: right; vertical-align: center; margin-right: 16px; }
-#Loadout { y: 48px; width: 100%; height: 1032px; flow-children: down; margin-right: 0px; }
+#Page { width: 100%; height: 100%; flow-children: down; }
+#Loadout { width: 100%; height: fill-parent-flow( 1 ); flow-children: down; margin-right: 0px; }
 #Inventory { height: fill-parent-flow( 1 ); }
 #Popups { width: 100%; height: 100%; }
 #TooltipManager { width: 100%; height: 100%; }
@@ -469,7 +475,11 @@ impl MenuView {
         let (inspect_nodes, inspect_styles) = inspect_popup(pano).map_or((Vec::new(), Vec::new()), |(n, s)| (n, s));
         let root = kids(
             node("Panel", "", "cs2menu"),
-            vec![node("Panel", "Backdrop", "mainmenu-content__container"), navbar, loadout_panel, kids(attr(node("Panel", "Popups", ""), "hittest", "false"), inspect_nodes)],
+            vec![
+                node("Panel", "Backdrop", "mainmenu-content__container"),
+                kids(attr(node("Panel", "Page", ""), "hittest", "false"), vec![navbar, loadout_panel]),
+                kids(attr(node("Panel", "Popups", ""), "hittest", "false"), inspect_nodes),
+            ],
         );
         // The text tooltips (the inspect popup's buttons') over the popups.
         let mut root = root;
@@ -483,6 +493,7 @@ impl MenuView {
             }
         }
         let mut doc = pano.build(&root, &styles, CSS, &ELEMENTS);
+        doc.min_width = MIN_WIDTH;
         let tree = &doc.tree;
         let find = |id: &str| tree.find(0, id).unwrap_or(0);
         let slot_panels = |id: &str| {

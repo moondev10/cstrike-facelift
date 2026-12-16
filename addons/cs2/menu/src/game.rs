@@ -374,7 +374,7 @@ impl GameView {
 
     /// The main menu, or the pause menu in a level.
     pub fn set_state(&mut self, state: State) {
-        self.ui.set_screen_height(state.size.1);
+        self.ui.set_screen(state.size, self.doc.min_width);
         self.never_warn = state.never_warn;
         if self.in_game == Some((state.in_game, state.scene)) {
             return;
