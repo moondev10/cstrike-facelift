@@ -1,8 +1,12 @@
-# cstrike-facelift
+# cstrike-facelift: Counter-Strike 1.6 with CS2 graphics
 
 **Counter-Strike 1.6 with Counter-Strike 2's looks.** Play on any CS 1.6 server, with the same
-movement, recoil and hitboxes, while you see CS2's weapons with the skins you pick, CS2's agents,
-HUD, menus, lighting, effects and sounds, and the maps' textures redrawn sharper by AI.
+movement, recoil and hitboxes, while you see CS2's weapons with the skins, knives and gloves you
+pick, CS2's agents, HUD, menus, lighting, effects and sounds, and the maps' textures redrawn
+sharper by AI.
+
+**[Download the latest release](https://github.com/moondev10/cstrike-facelift/releases/latest)**
+(Windows 10/11 x64; CS 1.6 and CS2 installed through Steam).
 
 ![Inspecting a Butterfly Knife | Doppler on de_dust2's mid](docs/media/butterfly_doppler.jpg)
 
@@ -36,8 +40,9 @@ changes, and only on your screen.
   neural network, and a relief map the CS2 world lights per texel. It runs ONNX Runtime with
   DirectML on the GPU; the launcher downloads the runtime and the models (pinned addresses and
   SHA-256). Upscaled textures are cached beside the game. `upscale 0` turns it off.
-- **CS:GO's net graph** (`addons/netgraph`): the engine's `net_graph` drawn as CS:GO draws it. On
-  unless `CSGO_NETGRAPH=0`.
+- **CS:GO's net graph** (`addons/netgraph`): the engine's `net_graph` drawn as CS:GO draws it, or
+  in looks of its own (`net_graphstyle` 1 a line, 2 a panel, 3 bars; `net_graphpos` 0 to 5 the
+  bottom's or the top's left, right or middle). On unless `CSGO_NETGRAPH=0`.
 - **The launcher** (`addons/launcher`): the recent servers in a slide show over CS2's
   screenshots of their maps, Steam friends in Counter-Strike, the releases, Start Game, and the
   settings (where Half-Life and Counter-Strike 2 are, the switches, the upscaler's downloads).
