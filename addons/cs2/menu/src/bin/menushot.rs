@@ -138,7 +138,7 @@ const SWITCHES: &[cs2_menu::settings::Switches] = &[
         id: "SettingsCs2View",
         title: "#CS2Port_View",
         note: "#CS2Port_View_Note",
-        rows: &[("cs2_punch_smooth", "#CS2Port_PunchSmooth"), ("cs2_viewmodel_motion", "#CS2Port_ViewModelMotion"), ("cs2_scope", "#CS2Port_Scope"), ("cs2_grenades", "#CS2Port_Grenades"), ("cs2_world", "#CS2Port_World")],
+        rows: &[("cs2_punch_smooth", "#CS2Port_PunchSmooth"), ("cs2_viewmodel_motion", "#CS2Port_ViewModelMotion"), ("cs2_viewmodel_sync", "#CS2Port_ViewModelSync"), ("cs2_scope", "#CS2Port_Scope"), ("cs2_grenades", "#CS2Port_Grenades"), ("cs2_world", "#CS2Port_World")],
         choices: &[
             cs2_menu::settings::Choice { cvar: "cs2_sky", label: "#CS2Port_Sky", options: &[("#CS2Port_Sky_Map", "auto"), ("#CS2Port_Sky_Original", "original"), ("Dust II", "dust2")] },
             cs2_menu::settings::Choice { cvar: "cs2_weather", label: "#CS2Port_Weather", options: &[("#CS2Port_Weather_Map", "map"), ("#CS2Port_Weather_None", "none"), ("#CS2Port_Weather_Rain", "rain"), ("#CS2Port_Weather_Snow", "snow")] },

@@ -12,7 +12,7 @@ use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
 use crate::Cs2;
-use crate::switches::{VIEWMODEL_MOTION, VIEWMODEL_SHADOWS, WORLD};
+use crate::switches::{VIEWMODEL_MOTION, VIEWMODEL_SHADOWS, VIEWMODEL_SYNC, WORLD};
 
 /// The least ambient light the CS2 view model gets: what the engine gives its own view model
 /// when that is an alias model (`R_DrawViewModel`'s "always give some light on gun", docs/re
@@ -169,6 +169,7 @@ impl Cs2 {
             team: f.team,
             ammo: f.ammo,
             busy_for: f.busy_for,
+            in_time: host.cvar(VIEWMODEL_SYNC.0) != 0.0,
             weather: self.effects.as_ref().map_or_else(Weather::default, |e| e.gun_weather(layer)),
             shadows: host.cvar(VIEWMODEL_SHADOWS.0) != 0.0,
         };

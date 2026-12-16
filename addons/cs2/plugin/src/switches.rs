@@ -32,6 +32,10 @@ pub(crate) const GLOW_TEAMMATES: (&str, &str) = ("cs2_glow_teammates", "#CS2Port
 /// The switch of CS2's own view model motion off the eye in place of 1.6's gun bob
 /// (`cs2_models::MotionInput`; an archived, hidden cvar; on by default).
 pub(crate) const VIEWMODEL_MOTION: (&str, &str) = ("cs2_viewmodel_motion", "#CS2Port_ViewModelMotion");
+/// The switch of the view model's actions kept in time with the game, each ending when the
+/// game lets the player act (`cs2_models::ViewModelFrame::in_time`; an archived, hidden cvar;
+/// not CS2's; on by default).
+pub(crate) const VIEWMODEL_SYNC: (&str, &str) = ("cs2_viewmodel_sync", "#CS2Port_ViewModelSync");
 /// The switch of CS2's sniper scope in place of 1.6's (`cs2_render::scope`; an archived, hidden
 /// cvar; on by default), and CS2's own cvars it goes by: `cl_crosshair_sniper_width` (the
 /// cross lines' width) and `cl_sniper_show_inaccuracy` (the spread's reach shown at the
@@ -154,7 +158,7 @@ pub(crate) const SWITCHES: &[Switches] = &[
         id: "SettingsCs2View",
         title: "#CS2Port_View",
         note: "#CS2Port_View_Note",
-        rows: &[punch::SWITCH, VIEWMODEL_MOTION, SCOPE, GRENADES, WORLD],
+        rows: &[punch::SWITCH, VIEWMODEL_MOTION, VIEWMODEL_SYNC, SCOPE, GRENADES, WORLD],
         choices: &[
             Choice { cvar: COLOURS.0, label: COLOURS.1, options: COLOURS_OPTIONS },
             Choice { cvar: SKY.0, label: SKY.1, options: SKY_OPTIONS },
@@ -190,6 +194,7 @@ pub(crate) fn register(console: &mut Console) {
     console.register_cvar(GLOW_TEAMMATES.0, "0", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(punch::SWITCH.0, "1", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(VIEWMODEL_MOTION.0, "1", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
+    console.register_cvar(VIEWMODEL_SYNC.0, "1", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(SCOPE.0, "1", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(GRENADES.0, "1", flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);
     console.register_cvar(SCOPE_LINE_WIDTH.0, SCOPE_LINE_WIDTH.1, flags::ARCHIVE | flags::PRIVILEGED | flags::HIDDEN);

@@ -160,6 +160,7 @@ impl Vanity {
                 team: if inspect.team == cs2_items::loadout::T { 1 } else { 2 },
                 ammo: None,
                 busy_for: None,
+                in_time: false,
                 weather: cs2_render::models::Weather::default(),
                 shadows: true,
             };

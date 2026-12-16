@@ -141,8 +141,10 @@ pub(crate) struct Driver {
     /// The random draw behind the variation parameters.
     seed: u32,
     /// `weapon_action_speedscale`: the action playing at the pace that ends it with the
-    /// engine's (1 for the others).
+    /// engine's (1 for the others), and whether that pace holds to the action's end (else the
+    /// action's own takes over at its ready moment).
     speed: f32,
+    speed_through: bool,
     /// An action the engine times (a draw, a magazine's reload, a silencer change) has just
     /// started: its pace is to be matched ([`Driver::take_timed`]).
     timed: bool,
@@ -232,6 +234,7 @@ impl Driver {
             silenced_after: None,
             seed: now.to_bits() as u32 | 1,
             speed: 1.0,
+            speed_through: false,
             timed: true,
             max_clip: clip,
             look_held: false,
@@ -269,6 +272,7 @@ impl Driver {
         self.attack = attack;
         self.outro = false;
         self.speed = 1.0;
+        self.speed_through = false;
         self.timed = false;
         self.inspect_outro = false;
         self.ammo_added = false;
@@ -284,6 +288,7 @@ impl Driver {
         self.attack = None;
         self.outro = false;
         self.speed = 1.0;
+        self.speed_through = false;
         self.inspect_outro = false;
     }
 
@@ -330,6 +335,9 @@ impl Driver {
                 }
                 self.shell_reload = true;
                 self.outro = true;
+                // The outro at its own pace: the game lets the player fire through it.
+                self.speed = 1.0;
+                self.speed_through = false;
             }
             Start::Nothing => {}
         }
@@ -403,18 +411,20 @@ impl Driver {
     }
 
     /// Plays the action playing `speed` times its own pace, until its ready moment
-    /// ([`Driver::ready_event`]).
-    pub(crate) fn set_speed(&mut self, speed: f32) {
+    /// ([`Driver::ready_event`]), or to its end when `through`.
+    pub(crate) fn set_speed(&mut self, speed: f32, through: bool) {
         self.speed = speed;
+        self.speed_through = through;
     }
 
-    /// The graph event at which the action playing leaves the gun ready, as CS2 times it: a
+    /// The graph event at which the action playing leaves the gun ready: as CS2 times it, a
     /// silencer change's turn of the silencer (the hand's return after it is cut by any shot),
-    /// else the action's end (a draw's, a reload's: CS2's own draw and reload times).
-    pub(crate) fn ready_event(&self) -> &'static str {
+    /// else the action's end (a draw's, a reload's: CS2's own draw and reload times); played
+    /// `whole`, the action's end.
+    pub(crate) fn ready_event(&self, whole: bool) -> &'static str {
         match self.action {
-            Action::SilencerAttach => "WPN_SILENCER_ATTACH",
-            Action::SilencerDetach => "WPN_SILENCER_DETACH",
+            Action::SilencerAttach if !whole => "WPN_SILENCER_ATTACH",
+            Action::SilencerDetach if !whole => "WPN_SILENCER_DETACH",
             _ => "WPN_ACTION_COMPLETE",
         }
     }
@@ -493,8 +503,8 @@ impl Driver {
         {
             self.silenced = s;
         }
-        // Past its ready moment an action plays on at its own pace.
-        if turned {
+        // Past its ready moment an action plays on at its own pace, unless paced to its end.
+        if turned && !self.speed_through {
             self.speed = 1.0;
         }
         // CS2's grenade (`C_BaseCSGrenade`): once its pin is out it is held ready to throw
@@ -747,7 +757,7 @@ mod tests {
         };
         let mut d = Driver::new("weapon_m4a1_silencer", "weapon_category_rifle", 30, false, 0.0);
         assert!(d.take_timed() && !d.take_timed(), "a gun just taken draws, once");
-        d.set_speed(1.25);
+        d.set_speed(1.25, false);
         assert_eq!(pace(&mut d), 1.25);
         d.events([("WPN_ACTION_COMPLETE", 1.0)].into_iter());
         assert_eq!(pace(&mut d), 1.0, "back at the own pace once done");
@@ -756,18 +766,23 @@ mod tests {
             assert_eq!(d.take_timed(), timed, "{started:?}");
         }
         d.weapon_action(W::Reload, true, 20.0);
-        d.set_speed(0.8);
+        d.set_speed(0.8, false);
         d.weapon_action(W::Fire, true, 21.0);
         assert_eq!(pace(&mut d), 1.0, "an action cut short leaves its pace");
         let (first, then) = d.upcoming_params(None);
         assert!(matches!((first.get("action_reset"), then.get("action_reset")), (Some(Val::Bool(false)), Some(Val::Bool(false)))));
         assert!(matches!(first.get("weapon_action_speedscale"), Some(Val::Float(s)) if *s == 1.0), "measured at the own pace");
-        assert_eq!(d.ready_event(), "WPN_ACTION_COMPLETE", "a draw or reload is ready at its end");
+        assert_eq!(d.ready_event(false), "WPN_ACTION_COMPLETE", "a draw or reload is ready at its end");
         d.weapon_action(W::SilencerOn, true, 22.0);
-        assert_eq!(d.ready_event(), "WPN_SILENCER_ATTACH", "a silencer change at the silencer's turn");
-        d.set_speed(1.1);
+        assert_eq!(d.ready_event(false), "WPN_SILENCER_ATTACH", "a silencer change at the silencer's turn");
+        d.set_speed(1.1, false);
         d.events([("WPN_SILENCER_ATTACH", 1.0)].into_iter());
         assert_eq!((d.action(), pace(&mut d)), (Action::SilencerAttach, 1.0), "the hand's return after it at the own pace");
+        d.weapon_action(W::SilencerOff, true, 23.0);
+        assert_eq!(d.ready_event(true), "WPN_ACTION_COMPLETE", "played whole: ready at its end");
+        d.set_speed(1.7, true);
+        d.events([("WPN_SILENCER_DETACH", 1.0)].into_iter());
+        assert_eq!((d.action(), pace(&mut d)), (Action::SilencerDetach, 1.7), "paced whole, the pace holds past the turn");
     }
 }
 

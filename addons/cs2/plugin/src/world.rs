@@ -39,11 +39,13 @@ impl Cs2 {
         if let Some(post) = &self.post {
             // (The menu's scene has a depth of field: a level's view none.)
             post.post.set_dof(None);
-            // CS2's scope over the post-processed frame while the HUD would show its own: the
-            // rifle's spread as CS2's inaccuracy, the second zoom as its second level.
+            // CS2's scope over the post-processed frame while the HUD would show its own, the
+            // second zoom as its second level. Not CS2's: the scope shows the rifle as it is
+            // standing still, never blurred nor its lines spread by the spread moving, jumping
+            // or shooting adds (an injury still blurs it).
             let scope = frame.scope.filter(|_| self.scope).map(|s| {
                 let scoped = cs2_render::scope::Scoped {
-                    spread: s.spread,
+                    spread: s.steady,
                     steady: s.steady,
                     second_zoom: s.fov < FIRST_ZOOM,
                     fov: s.fov,

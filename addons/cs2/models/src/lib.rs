@@ -103,12 +103,32 @@ const MAX_STEP: f32 = 0.25;
 const MAX_UNSEEN: f64 = 4.0;
 /// An action the engine times is measured in steps of this many seconds, up to the limit.
 const PROBE: (f32, f32) = (1.0 / 120.0, 8.0);
-/// The paces an action may be played at to be ready with the engine: within ±15 % of its own a
-/// change of pace goes unseen; past it, the rest of the difference is left (a shot cuts what is
-/// left of an action anyway). And the shortest engine time matched: a hair left of an action is
-/// not stretched for.
+/// The paces an action may be played at to be ready with the engine in CS2's look: within
+/// ±15 % of its own a change of pace goes unseen; past it, the rest of the difference is left (a
+/// shot cuts what is left of an action anyway). In time with the game
+/// ([`ViewModelFrame::in_time`]) whatever pace that takes. And the shortest engine time matched:
+/// a hair left of an action is not stretched for.
 const PACE: (f32, f32) = (0.87, 1.15);
 const SHORTEST_TIMED: f32 = 0.05;
+/// The guns whose shot works a bolt or a pump, which the game waits for before the next shot
+/// (`CAWP`, `CSCOUT`, `CM3`'s `m_flNextPrimaryAttack`): in time with the game their shot is
+/// timed too.
+const CYCLED: [&str; 3] = ["v_awp.mdl", "v_scout.mdl", "v_m3.mdl"];
+/// The shotguns' shell reload as the game times it (`CM3::Reload`, `CXM1014::Reload`): its
+/// start, then a shell every so many seconds, each credited as its time is up.
+const SHELL_START: f32 = 0.55;
+const SHELLS: [(&str, f32); 2] = [("v_m3.mdl", 0.45), ("v_xm1014.mdl", 0.30)];
+
+/// The seconds the game takes from `action` of shotgun `key` to crediting the shell it starts
+/// ([`SHELLS`]): the reload's start and its first shell, or one shell.
+fn shell_time(key: &str, action: Option<WeaponAction>) -> Option<f32> {
+    let (_, shell) = SHELLS.iter().find(|(k, _)| *k == key)?;
+    match action? {
+        WeaponAction::ReloadStart => Some(SHELL_START + shell),
+        WeaponAction::ReloadInsert => Some(*shell),
+        _ => None,
+    }
+}
 
 /// The engine's view model this frame.
 pub struct ViewModelFrame<'a> {
@@ -151,10 +171,15 @@ pub struct ViewModelFrame<'a> {
     pub team: i32,
     /// The current weapon's clip and its ammo in reserve, as the HUD shows them.
     pub ammo: Option<(i32, i32)>,
-    /// The seconds before the player may attack again: how long the engine's draw, reload or
-    /// silencer change playing still holds them; its CS2 animation is played to end with it.
-    /// `None` when unknown (watching someone).
+    /// The seconds before the player may attack again: how long the engine's draw, reload,
+    /// silencer change or shot playing still holds them; its CS2 animation is played to be
+    /// ready with it. `None` when unknown (watching someone).
     pub busy_for: Option<f32>,
+    /// Every action the game times ends with it, whatever pace that takes: a draw, a reload, a
+    /// silencer change and a bolt's or pump's shot played whole by then, a shotgun's shells
+    /// going in as the game's do (`cs2_viewmodel_sync`). Else CS2's look: near CS2's own pace,
+    /// ready at CS2's ready moment (a silencer's turn), the shots and shells at CS2's pace.
+    pub in_time: bool,
     /// CS2's weather on the gun and the arms.
     pub weather: Weather,
     /// The gun and the arms cast their shadows on themselves (CS2's `csm_viewmodel_shadows`).
@@ -742,7 +767,9 @@ impl Layer {
             }
         };
         // What was started while it was not drawn started that long ago: the graph steps up to
-        // then first.
+        // then first, and from then on with the action. One started this very frame (a shot
+        // zoomed in, in the frame the zoom goes off and the gun shows) starts after all the time
+        // unseen, not that much into itself.
         let age = if action.is_some() { f.action_age.clamp(0.0, elapsed) } else { 0.0 };
         if vm.playing.is_none() {
             let graph = self.graphs.graph(&self.vpk, VIEWMODEL_GRAPH)?;
@@ -750,27 +777,37 @@ impl Layer {
         }
         let (player, driver) = vm.playing.as_mut()?;
         let before = driver.action();
-        if age > 0.0 && elapsed > age {
+        if action.is_some() && elapsed > age {
             advance(player, driver, elapsed - age, f.ammo, &mut self.graphs, &self.vpk, &vm.rig, None);
         }
-        let step = if age > 0.0 { age } else { elapsed };
+        let step = if action.is_some() { age } else { elapsed };
         if let Some(action) = action {
             driver.weapon_action(action, f.silenced, f.time - f64::from(age));
         }
         driver.keys(keys, f.busy_for.is_some_and(|b| b > 0.0), f.time, f.ammo);
-        // An action the engine times (a draw, a reload, a silencer change) plays, near its own
-        // pace, at the one that leaves the gun ready when the engine lets the player act again:
-        // the time to its ready moment, measured on a copy of the graph, over the time left.
-        if driver.take_timed()
-            && let Some(left) = f.busy_for.filter(|&b| b > SHORTEST_TIMED)
-        {
+        // An action the engine times plays at the pace that leaves the gun ready when the engine
+        // lets the player act again: the time to its ready moment, measured on a copy of the
+        // graph, over the time the game takes. In CS2's look a draw, a reload or a silencer
+        // change, near its own pace, ready at CS2's ready moment; in time with the game a bolt's
+        // or pump's shot too, each played whole by then, and a shotgun's next shell put in when
+        // the game credits it.
+        let shot = f.in_time && action == Some(WeaponAction::Fire) && CYCLED.contains(&key.as_str());
+        let paced = if driver.take_timed() || shot {
+            f.busy_for.map(|left| (driver.ready_event(f.in_time), left))
+        } else if f.in_time {
+            shell_time(&key, action).map(|shell| ("WPN_RELOAD_ADD_AMMO", shell - age))
+        } else {
+            None
+        };
+        if let Some((event, left)) = paced.filter(|&(_, left)| left > SHORTEST_TIMED) {
             let (first, then) = driver.upcoming_params(f.ammo);
             let measuring = std::time::Instant::now();
-            if let Some(own) = player.time_to(driver.ready_event(), (&first, &then), PROBE, &mut self.graphs, &self.vpk, &vm.rig) {
-                let pace = (own / (left + age)).clamp(PACE.0, PACE.1);
-                driver.set_speed(pace);
+            if let Some(own) = player.time_to(event, (&first, &then), PROBE, &mut self.graphs, &self.vpk, &vm.rig) {
+                let pace = own / (left + age);
+                let pace = if f.in_time { pace } else { pace.clamp(PACE.0, PACE.1) };
+                driver.set_speed(pace, f.in_time);
                 log::debug!(
-                    "CS2 view model {key}: {:?} {own:.3} s in CS2, {left:.3} s left in the game at {:.3}: pace {pace:.3} (measured in {} ms)",
+                    "CS2 view model {key}: {:?} {own:.3} s in CS2, {left:.3} s left in the game at {:.3}: pace {pace:.3} (to {event}, measured in {} ms)",
                     driver.action(),
                     f.time,
                     measuring.elapsed().as_millis()
