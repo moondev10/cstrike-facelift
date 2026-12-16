@@ -59,8 +59,6 @@ const FILES: &[&str] = &[
 /// (`VEC_VIEW`) 17 above the origin. CS2's offsets are from the feet.
 const HALF_HEIGHT: f32 = 36.0;
 const EYE_HEIGHT: f32 = HALF_HEIGHT + 17.0;
-/// A model's sound this near the view is the view model's.
-const VIEW_MODEL_REACH: f32 = 100.0;
 /// A step at least this loud is a jump or a landing (`PM_Jump`'s 1.0, `PM_CheckFalling`'s
 /// 0.85 and 1.0; walking's are 0.7 at most).
 const LOUD_STEP: f32 = 0.85;
@@ -478,8 +476,9 @@ impl PluginSounds for Sounds {
         if matches!(class, Some(Cue::Shot { .. })) && cue.entity == view.entity {
             self.own_shot = view.time;
         }
-        // The view model's own sounds: its CS2 clips play theirs.
-        if cue.from == SoundFrom::Model && opts.weapon() && drawn && length(sub(cue.origin, view.origin)) < VIEW_MODEL_REACH {
+        // The view model's own sounds (its studio events, wherever its attachment lies): its CS2
+        // clips play theirs.
+        if cue.from == SoundFrom::ViewModel && opts.weapon() && drawn {
             log::debug!("CS2 sounds: {} left to the view model's clips", cue.sample);
             return true;
         }

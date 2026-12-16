@@ -798,7 +798,7 @@ dependencies = [
 [[package]]
 name = "cs-client"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-assets",
  "gs-client",
@@ -817,7 +817,7 @@ dependencies = [
 [[package]]
 name = "cs-plugin"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "cs-client",
  "gs-assets",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-anim"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-assets",
  "glam",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-assets"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "aes",
  "glam",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-audio"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-assets",
  "libloading 0.8.9",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-effects"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-frontend"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-gamehud"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "arboard",
  "cs-client",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-goldsrc"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-render",
  "gs-render",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-hud"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-assets",
  "cs2-panorama",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-items"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-assets",
  "log",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-level"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-menu"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-models"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-client",
  "cs2-anim",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-panorama"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-particles"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-plugin"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-client",
  "cs-plugin",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-render"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "cs2-assets",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-screen"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-panorama",
  "gs-draw",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-sound"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-plugin",
  "cs2-assets",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-vgui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-assets",
  "cs2-panorama",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "cs2-viewer"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "csgo-netgraph"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-plugin",
  "gs-console",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "cstrike-facelift"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -1195,7 +1195,7 @@ dependencies = [
 [[package]]
 name = "cstrike-game"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "cstrike-launcher"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs2-assets",
  "eframe",
@@ -1909,7 +1909,7 @@ dependencies = [
 [[package]]
 name = "gs-assets"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-formats",
  "gs-fs",
@@ -1922,7 +1922,7 @@ dependencies = [
 [[package]]
 name = "gs-client"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-assets",
  "gs-common",
@@ -1945,7 +1945,7 @@ dependencies = [
 [[package]]
 name = "gs-common"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1953,7 +1953,7 @@ dependencies = [
 [[package]]
 name = "gs-console"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "log",
@@ -1962,7 +1962,7 @@ dependencies = [
 [[package]]
 name = "gs-draw"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "fontdue",
  "gs-common",
@@ -1975,7 +1975,7 @@ dependencies = [
 [[package]]
 name = "gs-effects"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "gs-pmove",
@@ -1986,7 +1986,7 @@ dependencies = [
 [[package]]
 name = "gs-formats"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "thiserror 2.0.21",
@@ -1995,7 +1995,7 @@ dependencies = [
 [[package]]
 name = "gs-fs"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2003,7 +2003,7 @@ dependencies = [
 [[package]]
 name = "gs-gameui"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "chrono",
  "gs-common",
@@ -2018,7 +2018,7 @@ dependencies = [
 [[package]]
 name = "gs-hltv"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "gs-net",
@@ -2028,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "gs-net"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "bzip2",
  "gs-common",
@@ -2040,7 +2040,7 @@ dependencies = [
 [[package]]
 name = "gs-pmove"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "gs-protocol",
@@ -2052,7 +2052,7 @@ dependencies = [
 [[package]]
 name = "gs-protocol"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "gs-net",
@@ -2063,7 +2063,7 @@ dependencies = [
 [[package]]
 name = "gs-render"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2080,7 +2080,7 @@ dependencies = [
 [[package]]
 name = "gs-serverquery"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-gameui",
  "gs-vgui",
@@ -2090,7 +2090,7 @@ dependencies = [
 [[package]]
 name = "gs-sound"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "cpal",
  "gs-common",
@@ -2102,7 +2102,7 @@ dependencies = [
 [[package]]
 name = "gs-steam"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-client",
  "gs-gameui",
@@ -2114,7 +2114,7 @@ dependencies = [
 [[package]]
 name = "gs-studio"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "glam",
  "thiserror 2.0.21",
@@ -2123,7 +2123,7 @@ dependencies = [
 [[package]]
 name = "gs-vgui"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-common",
  "gs-draw",
@@ -2134,7 +2134,7 @@ dependencies = [
 [[package]]
 name = "gs-voicecodec"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "cc",
  "cpal",
@@ -2146,7 +2146,7 @@ dependencies = [
 [[package]]
 name = "gs-world"
 version = "0.1.0"
-source = "git+https://github.com/moondev10/cstrike_rust?rev=d973215ab8d21dde76f9b5bf400a2ea7a3079139#d973215ab8d21dde76f9b5bf400a2ea7a3079139"
+source = "git+https://github.com/moondev10/cstrike_rust?rev=97a82a1d4124a13937a664ce23c4b7a3aa134910#97a82a1d4124a13937a664ce23c4b7a3aa134910"
 dependencies = [
  "gs-formats",
  "log",
@@ -4406,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "texture-upscale"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cs-client",
  "cs-plugin",
