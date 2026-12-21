@@ -567,6 +567,10 @@ impl GameView {
                 Event::Activated(p) | Event::Toggled(p, true) => p,
                 _ => continue,
             };
+            // None stays picked: one that did would not answer its next press.
+            if self.tabs.contains(&p) {
+                cs2_panorama::ui::set_selected(&mut self.doc, p, false);
+            }
             if self.top_bar.as_ref().is_some_and(|b| b.tabs.iter().any(|(t, _)| *t == p)) {
                 self.update_top_bar(Some(p));
             }
@@ -604,9 +608,6 @@ impl GameView {
                     _ => {}
                 }
                 out.push(action);
-            }
-            if self.tabs.contains(&p) {
-                cs2_panorama::ui::set_selected(&mut self.doc, p, false);
             }
         }
         if let Some(now) = self.settings.as_ref().map(Settings::dynamic_preview).filter(|now| Some(*now) != dynamic) {
