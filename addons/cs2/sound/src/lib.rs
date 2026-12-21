@@ -372,7 +372,7 @@ impl Sounds {
 
     /// Heights and fall speeds of the players this frame.
     fn track_falls(&mut self, frame: &SoundFrame) {
-        let time = frame.time;
+        let time = frame.realtime;
         let others = PLAYERS.filter(|&e| e != frame.view_entity).filter_map(|e| Some((e, frame.entity_origins.get(usize::try_from(e).ok()?).copied().flatten()?[2])));
         for (e, z) in others.chain([(frame.view_entity, frame.origin[2])]) {
             let fall = self.falls.entry(e).or_insert(Fall { z, time, speed: 0.0 });
@@ -534,7 +534,7 @@ impl PluginSounds for Sounds {
             }
         }
         self.options = Options::read(frame.cvar);
-        let view = View { origin: frame.origin, forward: frame.forward, right: frame.right, up: frame.up, feet: sub(frame.origin, [0.0, 0.0, EYE_HEIGHT]), entity: frame.view_entity, time: frame.time };
+        let view = View { origin: frame.origin, forward: frame.forward, right: frame.right, up: frame.up, feet: sub(frame.origin, [0.0, 0.0, EYE_HEIGHT]), entity: frame.view_entity, time: frame.realtime };
         let mix = Mix { master: (frame.cvar)("volume").clamp(0.0, 1.0), paused: frame.paused, hrtf: self.options.hrtf(), reverb: self.options.reverb(), layers: self.options.layers() };
         let is_player = |e: usize| i32::try_from(e).is_ok_and(|e| PLAYERS.contains(&e));
         self.player.listen(view, mix, frame.entity_origins.iter().enumerate().map(|(e, o)| if is_player(e) { o.map(|o| sub(o, [0.0, 0.0, HALF_HEIGHT])) } else { *o }));
@@ -569,8 +569,8 @@ impl PluginSounds for Sounds {
             return;
         }
         self.player.set_room(Self::room(frame));
-        self.update_death_fade(frame.time);
-        self.update_deafening(frame.time);
+        self.update_death_fade(frame.realtime);
+        self.update_deafening(frame.realtime);
         self.player.update(frame.trace);
     }
 }

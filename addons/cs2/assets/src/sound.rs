@@ -33,6 +33,8 @@ impl Pcm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Pcm16,
+    /// Unsigned, 128 the middle.
+    Pcm8,
     Mp3,
 }
 
@@ -48,7 +50,7 @@ struct Header {
     size: usize,
 }
 
-/// A compiled `.vsnd_c` decoded (a `CTRL` `CVoiceContainerDefault` or the older 48-byte `DATA`); MP3 is decoded to 16 bits.
+/// A compiled `.vsnd_c` decoded (a `CTRL` `CVoiceContainerDefault` or the older 48-byte `DATA`) to 16 bits.
 pub fn decode_vsnd(res: &Resource) -> Result<Pcm> {
     let header = match (res.data(b"CTRL"), res.data(b"DATA")) {
         (Some(ctrl), _) => ctrl_header(&kv3::parse(ctrl)?)?,
@@ -69,6 +71,7 @@ fn ctrl_header(ctrl: &Value) -> Result<Header> {
     let s = ctrl.get("m_vSound").ok_or_else(|| malformed("vsnd", "no m_vSound"))?;
     let format = match s.str("m_nFormat") {
         Some("PCM16") => Format::Pcm16,
+        Some("PCM8") => Format::Pcm8,
         Some("MP3") => Format::Mp3,
         other => return Err(Error::Unsupported(format!("vsnd format {other:?}"))),
     };
@@ -99,6 +102,7 @@ fn data_header(data: &[u8]) -> Result<Header> {
     let kind = rate_type >> 16;
     let format = match kind & 0xFF {
         0 => Format::Pcm16,
+        1 => Format::Pcm8,
         2 => Format::Mp3,
         _ => return Err(Error::Unsupported(format!("vsnd type {kind:#x}"))),
     };
@@ -123,6 +127,10 @@ fn decode_audio(header: &Header, audio: &[u8]) -> Result<Pcm> {
             let n = header.frames.checked_mul(channels * 2).ok_or_else(|| malformed("vsnd", "frame count"))?;
             let bytes = slice(audio, 0, n, "vsnd PCM16")?;
             bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+        }
+        Format::Pcm8 => {
+            let n = header.frames.checked_mul(channels).ok_or_else(|| malformed("vsnd", "frame count"))?;
+            slice(audio, 0, n, "vsnd PCM8")?.iter().map(|&b| (i16::from(b) - 128) << 8).collect()
         }
         Format::Mp3 => {
             let mut samples = decode_mp3(audio, channels)?;
@@ -494,8 +502,16 @@ mod tests {
         // More frames than bytes, and an unknown type.
         let res = Resource::parse(old_vsnd(0x0200_5622, u32::MAX, 4, &le(&stereo))).unwrap();
         assert!(decode_vsnd(&res).is_err());
-        let res = Resource::parse(old_vsnd(0x0101_5622, u32::MAX, 3, &le(&stereo))).unwrap();
+        let res = Resource::parse(old_vsnd(0x0103_5622, u32::MAX, 3, &le(&stereo))).unwrap();
         assert!(decode_vsnd(&res).is_err());
+    }
+
+    #[test]
+    fn old_pcm8() {
+        let res = Resource::parse(old_vsnd(0x0101_5622, u32::MAX, 4, &[128, 0, 255, 129])).unwrap();
+        assert_eq!(decode_vsnd(&res).unwrap(), Pcm { rate: 22050, channels: 1, samples: vec![0, -32768, 32512, 256], loop_start: None });
+        let res = Resource::parse(old_vsnd(0x0101_5622, u32::MAX, 5, &[128; 4])).unwrap();
+        assert!(decode_vsnd(&res).is_err(), "more frames than bytes");
     }
 
     fn obj(members: &[(&str, Value)]) -> Value {

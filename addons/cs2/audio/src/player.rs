@@ -120,7 +120,8 @@ pub fn load(vpk: &cs2_assets::Vpk, rate: u32, files: &[&str]) -> Result<Loaded, 
 }
 
 /// The listener: its eye and axes, its feet (CS2's player sounds are placed from the feet),
-/// the entity it is and the time.
+/// the entity it is and the time (one that only goes on: the events' blocking, fades and mix
+/// layers run by it).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct View {
     pub origin: [f32; 3],
