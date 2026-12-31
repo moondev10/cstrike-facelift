@@ -1,35 +1,39 @@
-//! The CS2 layer as a plugin of the game ([`cs_plugin::Plugin`]), asked for with `CS2_MODELS`
-//! (or `CS2_KNIFE`): everything of CS2 the game shows, read from the installed CS2. The plugin
-//! itself is the wiring: it holds the layer's parts, each a crate of its own, hands them what
+//! The CS2 layer as a plugin of the game ([`cs_plugin::Plugin`]): everything of CS2 the game
+//! shows, read from the installed CS2. The plugin itself is the wiring: it holds the layer's parts, each a crate of its own, hands them what
 //! the game tells its plugins, and puts what they draw in the frame.
 //!
 //! - CS2's weapon and knife models in place of the view model (`cs2-models`, drawn by
 //!   `cs2-render`; [`view`]), inspected with `+lookatweapon` or the flashlight key, moved by
 //!   CS2's own view model motion; each recoil kick eased into the view ([`punch`]);
-//! - the teams' CS2 agents in place of the player models, posed by the 1.6 animation, and
-//!   CS2's weapons in the world ([`bodies`]);
+//! - the teams' CS2 agents in place of the player models and CS2's hostage in place of the
+//!   hostages', posed by the 1.6 animation, and CS2's weapons in the world ([`bodies`]);
 //! - the map's world lit as CS2 lights its maps, CS2's decals where the bullets hit it, CS2's
 //!   post-processing with its scope and its flashbang blinding (`cs2-goldsrc`; [`world`]);
-//! - CS2's effects (`cs2-effects`): muzzle flashes, shell casings, grenade explosions, smoke
-//!   grenades, the weather and what it does to the gun;
+//! - CS2's effects (`cs2-effects`): muzzle flashes, shell casings, what the bullets throw up,
+//!   grenade explosions, smoke grenades, the weather and what it does to the gun;
+//! - CS2's chickens, running after the player ([`chickens`], `cs2-chickens`);
 //! - CS2's HUD (`cs2-gamehud`, drawn by `cs2-hud`) and its crosshair (drawn by CS2's own
 //!   program, `cs2-render`) in place of the original's;
 //! - CS2's main menu with its scene and intro movie, its pause menu and the loadout menu
-//!   (`cs2-frontend`, drawn by `cs2-menu`; F6 or `cs2_menu`), the loadout kept in the game's
+//!   (`cs2-frontend`, drawn by `cs2-menu`; its tab or `cs2_menu`), the loadout kept in the game's
 //!   config folder;
 //! - CS2's sounds (`cs2-sound`, played by `cs2-audio`) in place of the original's;
 //! - CS2's look for the game UI's dialogs (`cs2-vgui`: options, server browser, console).
 //!
-//! Besides CS2's own: the sounds a server plays a joining player are left out ([`quiet`]).
+//! Besides CS2's own: the sounds a server plays a joining player are left out ([`quiet`]), and
+//! the loadout's StatTrak™ counters count the kills made here ([`stattrak`]).
 //!
 //! What the layer loads ahead of the frames, and when, is in [`precache`]; what the settings
 //! switch, in [`switches`].
 
 mod bodies;
+mod chickens;
 mod precache;
 mod punch;
 mod quiet;
 mod retexture;
+mod shot;
+mod stattrak;
 mod switches;
 mod view;
 mod world;
@@ -39,6 +43,7 @@ use std::sync::Arc;
 
 use cs_client::hud::{ChatPrint, Hud, HudElement, HudEngine, HudLayer, MenuAction, MenuInput};
 use cs_plugin::{GameMenu, Host, HudInputs, InputContext, Plugin, PluginAudio, RenderFrame, Stage, Takeover, VideoNeeds};
+use cs2_chickens::Flock;
 use cs2_effects::Effects;
 use cs2_frontend::Frontend;
 use cs2_gamehud::Cs2Hud;
@@ -47,17 +52,22 @@ use cs2_models::Layer;
 use gs_assets::MapAssets;
 use gs_console::{Args, Console};
 use gs_draw::Screen;
-use gs_fs::FileSystem;
+use gs_fs::{FileSystem, PathId};
 use gs_render::Renderer;
 use winit::event::{MouseScrollDelta, WindowEvent};
 use winit::keyboard::ModifiersState;
 
-use switches::{GRENADES, LEGS, SCOPE, WORLD};
+use switches::{GRENADES, IMPACTS, LEGS, OVERHEAD_ICONS, OverheadIcons, SCOPE, SPARKS, STEPS, TRACERS, WORLD};
 
-/// The plugin when it is asked for: `CS2_MODELS` set (not `0`) or `CS2_KNIFE` naming a knife.
-pub fn load() -> Option<Box<dyn Plugin>> {
-    let asked = std::env::var("CS2_MODELS").is_ok_and(|v| !v.is_empty() && v != "0") || std::env::var("CS2_KNIFE").is_ok_and(|n| !n.is_empty());
-    asked.then(|| Box::new(Cs2::default()) as Box<dyn Plugin>)
+/// How long what a step throws up is seen.
+const STEP_LIFE: f64 = 1.0;
+
+cstrike_engine::plugin!(load = load, "CS2 graphics", "Counter-Strike 2's models, world, effects, HUD, menus and sounds");
+
+/// The plugin, where there is a CS2 for it to read.
+fn load() -> Result<Box<dyn Plugin>, String> {
+    cs2_assets::package().map_err(|e| e.to_string())?;
+    Ok(Box::new(Cs2::default()))
 }
 
 #[derive(Default)]
@@ -65,6 +75,8 @@ struct Cs2 {
     /// The CS2 models, drawn in place of the view model; `None` when the CS2 install did not
     /// load (the layer's other parts then stay off too).
     layer: Option<Layer>,
+    /// The kills its StatTrak™ counters count.
+    kills: stattrak::Kills,
     /// CS2's post-processing of the CS2 layers' high-range light into the frame.
     post: Option<Arc<cs2_goldsrc::Post>>,
     /// CS2's menus: the main and pause menu, the loadout menu, the intro movie, the main
@@ -74,6 +86,11 @@ struct Cs2 {
     hud: Option<Cs2Hud>,
     /// CS2's effects in the world: muzzle flashes, shells, grenades, smokes, the weather.
     effects: Option<Effects>,
+    /// The player's chickens, and whom they run after: the local player as the last frame's
+    /// prediction left them, unless a demo is played.
+    flock: Flock,
+    player: Option<cs_plugin::PlayerMove>,
+    demo: bool,
     /// The level's map drawn as a CS2 scene; `None` without the CS2 layer or a world.
     world: Option<Scene>,
     /// Whether the last frame drew the CS2 scene (the bullets' impacts take CS2's decals then).
@@ -82,10 +99,15 @@ struct Cs2 {
     retexturing: retexture::Retexturing,
     /// The inspect's and the reload's keys.
     keys: view::Keys,
+    /// The gun is to change hands at the next frame: to the right one or the left, or to the
+    /// other (`Some(None)`).
+    hands: Option<Option<bool>>,
     /// The modifier keys held (the chat entry's Ctrl and Shift).
     modifiers: ModifiersState,
     /// What the sounds hear of the view model and the teams.
     sounds: cs2_sound::Shared,
+    /// The music kit's main menu music played at the last frame.
+    menu_music: bool,
     /// The agents whose voices the sounds were last told (Terrorists', CTs').
     voiced: [String; 2],
     /// The local player's team at the last HUD update (`TeamInfo`: 1 T, 2 CT), whose players
@@ -104,6 +126,12 @@ struct Cs2 {
     /// then.
     grenades: bool,
     flash_age: Option<f32>,
+    /// [`IMPACTS`], [`TRACERS`] and [`SPARKS`] were on at the last frame drawn, and what
+    /// [`OVERHEAD_ICONS`] was.
+    impacts: bool,
+    tracers: bool,
+    sparks: bool,
+    icons: OverheadIcons,
     /// [`LEGS`] or [`switches::OWN_SHADOW`] asked, at the last frame drawn, for the body of the
     /// player the view looks out of.
     unseen_body: bool,
@@ -142,12 +170,29 @@ fn layer(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &Renderer, fs: &F
         }
     }
     let language = fs.language().unwrap_or("english");
-    Layer::new(device, queue, (cs2_render::post::FORMAT, renderer.depth_format()), cs2_render::post::samples(), loadout, language).map_err(|e| log::warn!("CS2 layer: {e}")).ok()
+    let mut layer = Layer::new(device, queue, (cs2_render::post::FORMAT, renderer.depth_format()), cs2_render::post::samples(), loadout, language).map_err(|e| log::warn!("CS2 layer: {e}")).ok()?;
+    match fs.write_path(&cs2_frontend::counts_file(), PathId::GameConfig) {
+        Ok(path) => layer.keep_counts(path),
+        Err(e) => log::warn!("CS2 StatTrak: {e}; the kills of this session are not kept"),
+    }
+    Some(layer)
 }
 
+/// `cstrike-game cs2-shaders`: what the launcher runs behind its progress window.
+const SHADERS: &str = "cs2-shaders";
+
 impl Plugin for Cs2 {
-    fn name(&self) -> &'static str {
-        "cs2"
+    /// `cs2-shot …` ([`shot`]), and CS2's shaders translated on this PC ahead of the game: `todo
+    /// N` (the modules not translated yet), then `done K` after each.
+    fn command_line(&mut self, program: &dyn cs_plugin::Program, args: &[String]) -> Option<anyhow::Result<()>> {
+        match args.first()?.as_str() {
+            shot::COMMAND => Some(shot::run(program, args)),
+            SHADERS => {
+                cs2_render::vfx::cache::prepare(|n| println!("todo {n}"), |k| println!("done {k}"));
+                Some(Ok(()))
+            }
+            _ => None,
+        }
     }
 
     /// Vulkan, over a choice of another. The models need 32 sampled textures a shader stage,
@@ -181,17 +226,15 @@ impl Plugin for Cs2 {
         Some(Box::new(cs2_vgui::Cs2Skin::default()))
     }
 
-    /// The layer and what draws with it, at the antialiasing and the shadow maps' size the last
-    /// session saved ([`switches::MSAA`], [`switches::SHADOWS`]).
+    /// The layer and what draws with it, at the player's antialiasing and shadow maps' size
+    /// ([`switches::MSAA`], [`switches::SHADOWS`]).
     fn start(&mut self, host: &Host, renderer: &Renderer) {
-        let config = host.fs.read("config.cfg").unwrap_or_default();
-        let saved = |(name, _): (&str, &str)| switches::saved(&config, name).unwrap_or_default();
-        cs2_render::post::set_samples(switches::msaa_samples(&saved(switches::MSAA)));
-        cs2_render::shadows::set_size(switches::shadow_size(&saved(switches::SHADOWS)));
+        cs2_render::post::set_samples(switches::msaa_samples(host.cvars.string(switches::MSAA.0)));
+        cs2_render::shadows::set_size(switches::shadow_size(host.cvars.string(switches::SHADOWS.0)));
         log::info!("CS2 layer: {}x samples, {}-texel sun shadow maps", cs2_render::post::samples(), cs2_render::shadows::size());
         self.layer = layer(host.device, host.queue, renderer, host.fs);
         if let Some(layer) = self.layer.as_mut() {
-            precache::Precache::start(layer);
+            precache::Precache::start(layer, host.cvar(switches::PLAYER_MODELS.0) != 0.0);
         }
         self.post = self.layer.as_ref().map(|l| Arc::new(cs2_goldsrc::Post { post: cs2_render::post::Post::new(host.device, host.queue, l.shadows()), format: renderer.color_format() }));
         let language = host.fs.language().unwrap_or("english");
@@ -203,29 +246,62 @@ impl Plugin for Cs2 {
 
     /// The level's world for [`WORLD`], with the CS2 layer, and what a level loads ahead.
     fn level(&mut self, host: &Host, map: &MapAssets, renderer: &Renderer) {
+        // (What the last level and the main menu held goes before the new scene is made.)
+        self.world = None;
+        self.flock.clear();
+        if let Some(effects) = self.effects.as_mut() {
+            effects.clear();
+        }
+        if let (Some(frontend), Some(layer)) = (self.frontend.as_mut(), self.layer.as_mut()) {
+            frontend.level(host, layer);
+        }
         self.world = self.layer.as_ref().and_then(|l| Scene::new(host.device, host.queue, renderer, map, l.shadows()));
-        self.retexturing.level();
+        // (Made whether [`WORLD`] is on or not: a key may turn it over at any moment.)
+        if let Some(world) = self.world.as_mut() {
+            world.bake_off_frame();
+            precache::Precache::light(map, world);
+        }
         if let (Some(layer), Some(effects)) = (self.layer.as_mut(), self.effects.as_mut()) {
             self.precache.level(host, layer, effects, self.world.as_ref());
+            precache::Precache::weather(host, layer, effects, map);
+        }
+        if let Some(layer) = self.layer.as_mut() {
+            precache::Precache::hostages(host, layer, map, self.world.as_ref());
         }
     }
 
-    /// The scene's materials made anew of the textures drawn instead, put in a couple a frame.
-    fn frame(&mut self, host: &Host, _client: &cs_plugin::ClientFrame) {
-        if let Some(world) = &self.world {
-            self.retexturing.put(world, host.queue);
+    /// The gun into the hand asked for: the game's own setting, `cl_righthand`, which the
+    /// server is not told of, the view model drawing the gun again there. And where the player is,
+    /// for the chickens.
+    fn frame(&mut self, host: &Host, client: &cs_plugin::ClientFrame) {
+        self.player = client.player;
+        if let Some(asked) = self.hands.take() {
+            let right = host.cvar("cl_righthand") != 0.0;
+            let to_right = asked.unwrap_or(!right);
+            if to_right != right {
+                host.command(&format!("cl_righthand {}", u8::from(to_right)));
+                if let Some(layer) = self.layer.as_mut() {
+                    layer.switch_hands(!to_right);
+                }
+            }
         }
     }
 
-    fn world_images_shown(&mut self, _host: &Host, images: &[cs_plugin::WorldImage]) {
+    fn draws_world(&self) -> bool {
+        self.world.is_some()
+    }
+
+    fn world_images_shown(&mut self, host: &Host, images: &[cs_plugin::WorldImage]) {
         if let Some(world) = &self.world {
-            self.retexturing.take(world, images);
+            self.retexturing.take(host.queue, world, images);
         }
     }
 
     /// The flashlight key inspects the gun as in CS2 (`impulse 100` stays local);
-    /// `+lookatweapon` does it on any key. None of these reaches the server. `+reload` also
-    /// ends an inspect, and goes on to the engine.
+    /// `+lookatweapon` does it on any key. CS2's `switchhands`, `switchhandsleft` and
+    /// `switchhandsright` change the hand the gun is in. None of these reaches the server. The
+    /// flashlight is on `impulse 100 flashlight`, which goes on to the engine as the original's
+    /// `impulse 100`. `+reload` also ends an inspect, and goes on to the engine.
     fn command(&mut self, args: &Args) -> bool {
         if self.layer.is_none() {
             return false;
@@ -240,6 +316,9 @@ impl Plugin for Cs2 {
                 }
             }
             "cs2_where" => self.where_asked = true,
+            "switchhands" => self.hands = Some(None),
+            "switchhandsleft" => self.hands = Some(Some(false)),
+            "switchhandsright" => self.hands = Some(Some(true)),
             _ => return false,
         }
         true
@@ -272,8 +351,15 @@ impl Plugin for Cs2 {
 
     fn user_message(&mut self, hud: &Hud, eng: &dyn HudEngine, name: &str, data: &[u8]) {
         cs2_sound::message(&self.sounds, name, data);
+        let local = hud.local_index(eng);
+        if !eng.demo_playing_back()
+            && let (Some(layer), Some(local)) = (self.layer.as_mut(), local)
+            && let Some((team, item)) = self.kills.message(name, data, local, |n| hud.players.get(n).map_or((0, 0), |p| (p.teamnumber, p.frags)), layer.loadout())
+        {
+            layer.count_kill(team, &item);
+        }
         if let Some(cs2) = self.hud.as_mut() {
-            cs2.message(name, data, hud.local_index(eng));
+            cs2.message(name, data, local);
         }
     }
 
@@ -304,8 +390,12 @@ impl Plugin for Cs2 {
         let local = hud.local_index(eng).and_then(|i| hud.players.get(i));
         let mut link = self.sounds.borrow_mut();
         link.teams = teams;
+        (link.held, link.carried, link.fov) = (inputs.weapon, inputs.weapons, hud.fov);
         link.local_dead = local.is_some_and(|p| matches!(p.teamnumber, 1 | 2) && p.dead);
+        link.c4_timer = self.hud.as_ref().and_then(|h| h.server_rule("mp_c4timer"));
+        link.seen = Some(self.round_seen(hud, local));
         self.local_team = local.map(|p| p.teamnumber);
+        self.demo = eng.demo_playing_back();
         if let (Some(layer), Some(local)) = (self.layer.as_mut(), local) {
             self.precache.held(layer, local.teamnumber, inputs.weapons);
         }
@@ -331,17 +421,28 @@ impl Plugin for Cs2 {
             localizer: host.localize,
             chat: inputs.chat.clone(),
             loadout: self.layer.as_ref().map(Layer::loadout),
+            fight: inputs.fight,
             ours: inputs.ours,
             server: inputs.server,
             target_id: self.target_id,
             player_counts: eng.cvar(switches::PLAYER_COUNTS.0) != 0.0,
+            music_kit: host.cvars.string(cs2_menu::settings::MUSIC_KIT),
         };
         cs2.send(hud, eng, host.fs, host.size, &layer_inputs);
+    }
+
+    /// The players muted on CS2's scoreboard.
+    fn voice_mutes(&mut self) -> Vec<(i32, bool)> {
+        self.hud.as_mut().map(Cs2Hud::take_mutes).unwrap_or_default()
     }
 
     /// CS2's main menu, or its pause menu in a level, while GameUI shows: its buttons run the game
     /// menu's commands, the loadout tab opens the loadout menu.
     fn game_menu(&mut self, host: &Host, menu: &mut GameMenu) -> bool {
+        // The HUD does not draw under GameUI: its scoreboard keeps neither the mouse nor clicks.
+        if let Some(hud) = self.hud.as_mut() {
+            hud.leave_scoreboard();
+        }
         let (Some(frontend), Some(layer)) = (self.frontend.as_mut(), self.layer.as_mut()) else { return false };
         // The settings' preview (`CCSGO_CrosshairPreview`): the crosshair about its centre, the
         // player's gun aiming in a level, animated while its dynamic preview is on.
@@ -381,6 +482,11 @@ impl Plugin for Cs2 {
     /// bar) keeps clear of them.
     fn hud_boxes(&self) -> Vec<[i32; 4]> {
         self.hud.as_ref().map(Cs2Hud::boxes).unwrap_or_default()
+    }
+
+    /// Its death panel, whose damage rows the text would lie on.
+    fn passing_hud_boxes(&self) -> Vec<[i32; 4]> {
+        self.hud.as_ref().and_then(Cs2Hud::death_panel).into_iter().collect()
     }
 
     /// The HUD's elements at `layer`; the loadout menu over the viewport's.
@@ -444,8 +550,6 @@ impl Plugin for Cs2 {
             Takeover::ViewModelFlashes | Takeover::WorldFlashes | Takeover::ViewModelShells => self.effects.is_some(),
             // CS2's weather in place of the engine's raindrops and snowflakes.
             Takeover::Weather => self.effects.is_some() && self.world.is_some(),
-            // CS2's smokes where the smoke grenades go off, while its world is drawn.
-            Takeover::GrenadeSmokes => self.effects.as_ref().is_some_and(Effects::smokes) && self.world_drawn,
             // The legs or the shadow of the player the view looks out of, when switched on.
             Takeover::UnseenBody => self.unseen_body,
             // The grenades' bursts, when switched on ([`GRENADES`]).
@@ -454,14 +558,32 @@ impl Plugin for Cs2 {
             Takeover::ScreenFlash => self.post.is_some() && self.grenades,
             // CS2's decals on the CS2 scene where the bullets hit the world, while it is drawn.
             Takeover::ImpactDecals => self.world_drawn,
-            // CS2's blood of hits, once its systems loaded (at the first level).
+            // CS2's blood of hits, once its systems loaded (at the first level); the
+            // electric sparks and the icons over the players likewise.
             Takeover::Blood => self.effects.as_ref().is_some_and(Effects::bleeds),
+            // What the bullets throw up, when switched on, in the CS2 world alone: its dust is
+            // lit by that.
+            Takeover::ImpactEffects => self.impacts && self.world_drawn && self.effects.as_ref().is_some_and(Effects::strikes),
+            Takeover::Sparks => self.sparks && self.effects.as_ref().is_some_and(Effects::sparks),
+            // (Switched off, the engine's are left out as well.)
+            Takeover::OverheadIcons => self.effects.as_ref().is_some_and(|e| match self.icons {
+                OverheadIcons::Cs2 => e.icons(),
+                OverheadIcons::Engine => false,
+                OverheadIcons::Off => true,
+            }),
+            // CS2's tracers, when switched on.
+            Takeover::Tracers => self.tracers && self.effects.as_ref().is_some_and(Effects::tracers),
         }
     }
 
     /// CS2's explosion of an HE grenade in the air (its systems loaded).
     fn explosion(&self, d: &cs_plugin::Detonation) -> bool {
         self.effects.as_ref().is_some_and(|e| e.explodes(d))
+    }
+
+    /// As far as CS2's impacts are drawn.
+    fn impact_reach(&self) -> f32 {
+        cs2_effects::IMPACT_REACH
     }
 
     /// The scene behind this frame's main menu (`cs2-frontend`).
@@ -472,17 +594,27 @@ impl Plugin for Cs2 {
 
     /// The world lit the CS2 way when switched on, CS2's weather and smokes, CS2's view model
     /// in place of the engine's (the one the layer named a stand-in for) with its muzzle
-    /// flashes and shells, the grenades' bursts, and the teams' agents and CS2's weapons in
-    /// place of the engine's models when switched on.
+    /// flashes and shells, the grenades' bursts, and the teams' agents, CS2's hostages and
+    /// weapons in place of the engine's models when switched on.
     fn render(&mut self, host: &Host, frame: &mut RenderFrame) {
         let lit = self.world.is_some() && host.cvar(WORLD.0) != 0.0;
         self.scope = host.cvar(SCOPE.0) != 0.0;
         self.grenades = host.cvar(GRENADES.0) != 0.0;
+        self.impacts = host.cvar(IMPACTS.0) != 0.0;
+        self.tracers = host.cvar(TRACERS.0) != 0.0;
+        self.sparks = host.cvar(SPARKS.0) != 0.0;
+        self.icons = switches::overhead_icons(host.cvar(OVERHEAD_ICONS.0));
+        if self.icons != OverheadIcons::Cs2 {
+            frame.icons = &[];
+        }
         self.unseen_body = self.layer.is_some() && (host.cvar(LEGS.0) != 0.0 || self.own_shadow(host));
         self.post_process(host, frame, lit);
         self.draw_world(host, frame, lit);
         let fired = match (self.effects.as_mut(), self.layer.as_ref()) {
-            (Some(effects), Some(layer)) => Some(effects.world(host, layer, self.world.as_ref(), lit, frame)),
+            (Some(effects), Some(layer)) => {
+                effects.grow_smokes(host, self.world.as_ref().filter(|_| self.grenades), lit, frame);
+                Some(effects.world(host, layer, self.world.as_ref(), lit, frame))
+            }
             _ => None,
         };
         if let Some(draw) = self.view_model(host, frame) {
@@ -492,13 +624,37 @@ impl Plugin for Cs2 {
             // CS2's is loading: the engine's does not show in its place meanwhile.
             frame.take_view_model();
         }
-        if let (Some(effects), Some(layer), Some(fired)) = (self.effects.as_mut(), self.layer.as_mut(), fired.as_ref()) {
-            effects.bursts(host, layer, self.world.as_ref(), lit, frame, fired);
-        }
-        // CS2's weapons before the players: the legs, the last of these, are not come through
-        // by a gun on the ground drawn after them.
+        let steps = std::mem::take(&mut self.sounds.borrow_mut().steps);
+        let burst = if let (Some(effects), Some(layer), Some(fired)) = (self.effects.as_mut(), self.layer.as_mut(), fired.as_ref()) {
+            // When switched on, in the CS2 world alone, whose light their dust takes; none of
+            // long ago (heard while no frame was drawn).
+            if let Some(world) = self.world.as_ref().filter(|_| lit && host.cvar(STEPS.0) != 0.0) {
+                for step in steps.iter().filter(|s| frame.realtime - s.time < STEP_LIFE) {
+                    effects.step(layer, world, step.surface, step.origin);
+                }
+            }
+            let mut burst = effects.bursts(host, layer, self.world.as_ref(), lit, frame, fired);
+            if let Some(post) = &self.post {
+                post.post.set_glow(std::mem::take(&mut burst.glow));
+            }
+            Some(burst)
+        } else {
+            None
+        };
+        // CS2's weapons and hostages before the players: the legs, the last of these, are not
+        // come through by a gun on the ground drawn after them.
         self.world_weapons(host, frame);
-        self.player_models(host, frame);
+        self.hostages(host, frame);
+        self.flock(host, frame);
+        let glow = self.player_models(host, frame);
+        // The smokes over all of these; the glows alone go over them, as in CS2.
+        if let (Some(effects), Some(burst)) = (self.effects.as_mut(), burst) {
+            effects.smokes(self.world.as_ref().filter(|_| self.grenades), frame, burst);
+        }
+        if let Some(glow) = glow {
+            frame.draw(Stage::Translucent, glow);
+        }
+        self.sounds.borrow_mut().aim = frame.aim.map(|aim| cs_client::view::angle_vectors(aim.angles).0);
         self.crosshair_frame(host, frame);
     }
 
@@ -510,7 +666,7 @@ impl Plugin for Cs2 {
         if let WindowEvent::ModifiersChanged(modifiers) = event {
             self.modifiers = modifiers.state();
         }
-        if self.frontend.as_mut().is_some_and(|frontend| frontend.input(event, cx.key, cx.cursor)) {
+        if self.frontend.as_mut().is_some_and(|frontend| frontend.input(event, cx.key, cx.cursor, self.modifiers)) {
             return true;
         }
         if self.hud.as_mut().is_some_and(|cs2| cs2.scoreboard_input(event, cx.cursor)) {
@@ -536,14 +692,30 @@ impl Plugin for Cs2 {
         self.frontend.as_ref().is_some_and(Frontend::loadout_open) || self.hud.as_ref().is_some_and(|h| chat_open || h.scoreboard_mouse())
     }
 
-    /// The frame's end: the loadout menu's state (its frames are drawn with the HUD), and the
-    /// main menu's scene's sound while the scene shows.
+    /// The frame's end: the loadout menu's state (its frames are drawn with the HUD), the main
+    /// menu's scene's sound while the scene shows, and the music kit chosen with whether the main
+    /// menu shows (the original's own menu music ends as the kit's starts).
     fn overlay(&mut self, host: &Host, _target: &wgpu::TextureView, _size: (u32, u32)) {
+        // (Here, not with the HUD, which is not drawn under the pause menu.)
+        if let Some(hud) = self.hud.as_mut() {
+            let news = &mut self.sounds.borrow_mut().news;
+            (news.ended, news.over) = hud.round_ended();
+        }
         let (Some(frontend), Some(layer)) = (self.frontend.as_mut(), self.layer.as_mut()) else { return };
         let sound = frontend.overlay(host, layer);
-        if self.sounds.borrow().ambience != sound {
-            self.sounds.borrow_mut().ambience = sound;
+        let mut link = self.sounds.borrow_mut();
+        if link.ambience != sound {
+            link.ambience = sound;
         }
+        let kit = host.cvars.string(cs2_menu::settings::MUSIC_KIT);
+        if link.music_kit != kit {
+            kit.clone_into(&mut link.music_kit);
+        }
+        link.main_menu = frontend.main_menu();
+        if link.menu_music && !std::mem::replace(&mut self.menu_music, link.menu_music) {
+            host.command("mp3 stop\n");
+        }
+        self.menu_music = link.menu_music;
     }
 
     /// CS2's sounds, when the CS2 install loaded.
@@ -554,6 +726,22 @@ impl Plugin for Cs2 {
 }
 
 impl Cs2 {
+    /// What the HUD shows of the round, for the music: `local` is the local player.
+    fn round_seen(&self, hud: &Hud, local: Option<&cs_client::hud::PlayerExtra>) -> cs2_sound::Seen {
+        let team = |t: i32| matches!(t, 1 | 2).then_some(t);
+        let own = local.and_then(|p| team(p.teamnumber));
+        let watched = || usize::try_from(hud.state.user2).ok().and_then(|i| hud.players.get(i)).and_then(|p| team(p.teamnumber));
+        let dead = local.is_none_or(|p| p.dead);
+        cs2_sound::Seen {
+            side: own.or_else(watched).unwrap_or(0),
+            alive: own.is_some() && !dead,
+            dead: own.is_some() && dead,
+            freeze: hud.state.user3 & 2 != 0,
+            left: hud.show_timer.then(|| hud.round_time_end() - hud.time),
+            speed: hud.state.speed,
+        }
+    }
+
     /// What the crosshair is laid out by in this frame: its time, the gun's aim (its spread as
     /// CS2's inaccuracy, what its shots added as the accuracy penalty, where the shots go on the
     /// screen); and the sizes of another screen height rescaled to this one's, written back

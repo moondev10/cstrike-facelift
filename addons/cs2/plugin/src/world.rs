@@ -63,6 +63,8 @@ impl Cs2 {
             post.post.set_flash(flash.map(|f| cs2_render::flash::Params::of(&cs2_render::flash::Flashed { age: f.age, length: f.length, max_alpha: f.max_alpha, alpha: f.alpha }, began)));
             // The player's colours of the CS2 world; CS2's over the engine's.
             post.post.set_grade(if lit { crate::switches::grade(host.cvars.string(COLOURS.0)) } else { cs2_render::post::Grade::NONE });
+            // The night vision's light brightens the frame: the exposure must not take it back.
+            post.post.hold_exposure(frame.night_vision);
             // The player's share of the screen the world is drawn at.
             post.post.set_render_scale(crate::switches::render_scale(host.cvars.string(crate::switches::RENDER_SCALE.0)));
             frame.draw_in_high_range(Arc::clone(post) as Arc<dyn gs_render::HdrResolve>);
@@ -77,22 +79,27 @@ impl Cs2 {
     /// with the frame's impacts as CS2's decals.
     pub(crate) fn draw_world(&mut self, host: &Host, frame: &mut RenderFrame, lit: bool) {
         self.world_drawn = lit;
+        if let Some(world) = self.world.as_mut() {
+            world.set_solids(frame.physents);
+        }
         if let Some(world) = self.world.as_mut().filter(|_| lit) {
             world.set_sky(host.device, host.queue, host.cvars.string(SKY.0));
-            if frame.decals_removed {
+            world.set_light_styles(&frame.view.light_styles);
+            world.set_dynamic_lights(frame.dlights);
+            if frame.happened.decals_removed {
                 world.clear_decals();
             }
             // The local player's origin the decals' distance scale is measured from (the pawn's
             // GetAbsOrigin, sub_1802199A0); none without one in play.
             let player = frame.view_model().map(|v| v.motion.origin);
-            for impact in frame.impacts {
+            for impact in &frame.happened.impacts {
                 let Some(group) = impact_group(impact.texture_type) else { continue };
                 // The decal's random stream seeded by where it lands [INFERENCE: CS2's caller
                 // seeds it per impact].
                 let seed = (impact.origin[0].to_bits() ^ impact.origin[1].to_bits().rotate_left(11) ^ impact.origin[2].to_bits().rotate_left(22)) as i32;
-                world.place_decal(group, impact.origin, impact.normal, seed, frame.time, player);
+                world.place_decal(group, impact.origin, impact.normal, seed, frame.realtime, player);
             }
-            let draws = world.draws(frame.view, (frame.width, frame.height), frame.brushes);
+            let draws = world.draws(frame.view, (frame.width, frame.height), frame.realtime, frame.brushes);
             frame.take_world();
             for i in 0..frame.brushes.len() {
                 if frame.brushes.get(i).is_some_and(cs2_level::draws_brush) {

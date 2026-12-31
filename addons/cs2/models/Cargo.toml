@@ -14,6 +14,7 @@ cs2-goldsrc.workspace = true
 cs2-items.workspace = true
 cs2-render.workspace = true
 glam.workspace = true
+gs-draw.workspace = true
 gs-render.workspace = true
 gs-studio.workspace = true
 log.workspace = true

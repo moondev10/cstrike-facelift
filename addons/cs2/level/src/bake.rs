@@ -79,6 +79,8 @@ pub(crate) struct Lamps<'a> {
 /// lights' channels.
 pub(crate) struct Baked {
     pub irradiance: Vec<Vec3>,
+    /// The share of `irradiance` that is the sky's and the sun's bounced by CS2's own: no lamp's.
+    pub open: Vec<f32>,
     pub shadow: Vec<[u8; 4]>,
     /// How many of `shadow`'s texels a luxel takes each way (the sun's shadow is baked finer
     /// than the light around).
@@ -112,7 +114,7 @@ struct Luxel {
 /// faces' colours by texture `albedo` (linear), under `sun`, `sky` and `lamps`.
 pub(crate) fn bake(bsp: &Bsp, world: &World, lightmaps: &Lightmaps, albedo: &[Vec3], sun: Option<Sun>, sky: Sky, lamps: Lamps) -> Baked {
     let texels = lightmaps.width as usize * lightmaps.height as usize;
-    let Some(head) = bsp.models.first().map(|m| m.head_nodes[0]) else { return Baked { irradiance: vec![Vec3::ZERO; texels], shadow: vec![[0; 4]; texels], shadow_scale: 1, sent: vec![Vec3::ZERO; texels], radiance: 0.0, light: Vec3::ZERO, channels: lamps.lights.iter().map(|l| l.shadow_channel).collect(), lamps: Vec::new() } };
+    let Some(head) = bsp.models.first().map(|m| m.head_nodes[0]) else { return Baked { irradiance: vec![Vec3::ZERO; texels], open: vec![0.0; texels], shadow: vec![[0; 4]; texels], shadow_scale: 1, sent: vec![Vec3::ZERO; texels], radiance: 0.0, light: Vec3::ZERO, channels: lamps.lights.iter().map(|l| l.shadow_channel).collect(), lamps: Vec::new() } };
     let luxels: Vec<Luxel> = (0..bsp.faces.len()).flat_map(|f| face_luxels(bsp, world, lightmaps, f)).collect();
     // Each texel's colour (its face's texture's), what the bounces take of the light there.
     let mut colour = vec![Vec3::ZERO; texels];
@@ -229,6 +231,7 @@ pub(crate) fn bake(bsp: &Bsp, world: &World, lightmaps: &Lightmaps, albedo: &[Ve
             *here = plain.lerp(shown, saturation * saturation);
         }
     }
+    let open: Vec<f32> = (0..texels).map(|t| (luminance(from_sun[t] + from_sky[t]) / luminance(irradiance[t]).max(1e-6)).min(1.0)).collect();
     let around: Vec<Vec3> = luxels.iter().map(|l| irradiance[l.texel]).collect();
     for (l, v) in luxels.iter().zip(spread(&luxels, &around)) {
         irradiance[l.texel] = v;
@@ -262,7 +265,7 @@ pub(crate) fn bake(bsp: &Bsp, world: &World, lightmaps: &Lightmaps, albedo: &[Ve
         }
         None => (shadow, 1),
     };
-    Baked { irradiance, shadow, shadow_scale, sent, radiance, light, channels, lamps: lit_lamps }
+    Baked { irradiance, open, shadow, shadow_scale, sent, radiance, light, channels, lamps: lit_lamps }
 }
 
 fn luminance(c: Vec3) -> f32 {

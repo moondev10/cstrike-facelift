@@ -134,6 +134,20 @@ impl Settings {
     }
 }
 
+/// The console text setting an imported crosshair (`values`: its variables and their values) on
+/// a screen `height` pixels high: brought to it first, as CS2 imports one (`sub_180DBAF40`). One
+/// text, so that no frame falls between its variables and rescales half of it.
+pub fn import(values: &[(&'static str, String)], height: u32) -> String {
+    let mut settings = Settings::read(&|name| values.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.parse().ok()).unwrap_or(0.0));
+    settings.rescale(height);
+    let sizes = settings.rescaled();
+    let line = |(name, value): &(&'static str, String)| {
+        let value = sizes.iter().find(|(n, _)| n == name).map_or(value, |(_, scaled)| scaled);
+        format!("{name} \"{value}\"\n")
+    };
+    values.iter().map(line).collect()
+}
+
 /// The player's weapon and view, as the layout reads them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aim {
@@ -485,14 +499,16 @@ fn square(l: &mut Layout) {
     l.rect([x1, y0, x1 + width, y1 + width], s.color, edge);
 }
 
-/// The HUD's crosshair: laid out each frame and drawn by CS2's program into a texture of its
-/// own, which the screen shows over the HUD's pixels it covers.
+/// The HUD's crosshair: laid out each frame and, when that changed it, drawn by CS2's program
+/// into a texture of its own, which the screen shows over the HUD's pixels it covers.
 pub struct Drawer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pass: Pass,
     /// The texture (grown as needed), its view, its size, and its overlay slot.
     canvas: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32), u32)>,
+    /// What the texture holds: the shapes, and the screen (its box) they were clipped to.
+    drawn: Option<(Vec<Item>, [i32; 4])>,
     params: Params,
     state: State,
     /// [`recoil_magnitudes`].
@@ -531,7 +547,7 @@ impl Drawer {
     /// `None` (logged) when the installed CS2's program cannot be built.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Drawer> {
         let pass = Pass::new(device, queue, FORMAT)?;
-        Some(Drawer { device: device.clone(), queue: queue.clone(), pass, canvas: None, params: Params::default(), state: State::default(), recoil: recoil_magnitudes() })
+        Some(Drawer { device: device.clone(), queue: queue.clone(), pass, canvas: None, drawn: None, params: Params::default(), state: State::default(), recoil: recoil_magnitudes() })
     }
 
     /// The recoil magnitude of weapon `weapon` (`m_iId`) in its first or second mode (0
@@ -540,7 +556,7 @@ impl Drawer {
         self.recoil.iter().find(|(id, _)| *id == weapon).map_or(0.0, |(_, m)| m[usize::from(second)])
     }
 
-    /// Lays out the crosshair of `settings` for `frame` and draws it on `screen`.
+    /// Lays out the crosshair of `settings` for `frame` and shows it on `screen`.
     pub fn draw(&mut self, renderer: &mut Renderer, screen: &mut Screen, settings: &Settings, frame: &Frame) {
         build(settings, frame, &mut self.state, &mut self.params);
         let clip = [0, 0, screen.width as i32, screen.height as i32];
@@ -564,29 +580,34 @@ impl Drawer {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let slot = renderer.replace_overlay_view(self.canvas.as_ref().map_or(u32::MAX, |c| c.3), &view);
             self.canvas = Some((texture, view, size, slot));
+            self.drawn = None;
         }
         let Some((_, view, size, slot)) = &self.canvas else { return };
-        if self.pass.prepare(&self.queue, &self.params, *size, [x0, y0], clip).is_none() {
-            return;
+        if !self.drawn.as_ref().is_some_and(|(shapes, within)| shapes == self.params.items() && *within == clip) {
+            self.drawn = None;
+            if self.pass.prepare(&self.queue, &self.params, *size, [x0, y0], clip).is_none() {
+                return;
+            }
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cs2 crosshair") });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("cs2 crosshair"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.pass.draw(&mut pass);
+            }
+            self.queue.submit([encoder.finish()]);
+            self.drawn = Some((self.params.items().to_vec(), clip));
         }
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cs2 crosshair") });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cs2 crosshair"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.pass.draw(&mut pass);
-        }
-        self.queue.submit([encoder.finish()]);
         screen.draw_linear_part(Image { texture: *slot, width: size.0, height: size.1 }, [0, 0, w, h], (x0, y0));
     }
 }
@@ -628,6 +649,12 @@ mod tests {
         assert!(s.rescale(540));
         assert_eq!((s.gap, s.thickness, s.length, s.spread_limit, s.split_distance, s.screen_height), (-1.0, 1.0, 2.0, 0.0, 4.0, 540.0));
         assert!(!s.rescale(540), "once rescaled, as written back");
+    }
+
+    #[test]
+    fn an_imported_crosshair_is_set_at_the_screens_size_in_one_text() {
+        let values = [("cl_crosshair_screen_height", "768"), ("cl_crosshairstyle", "2"), ("cl_crosshair_gap", "0"), ("cl_crosshair_length", "5")].map(|(n, v)| (n, v.to_owned()));
+        assert_eq!(import(&values, 1080), "cl_crosshair_screen_height \"1080\"\ncl_crosshairstyle \"2\"\ncl_crosshair_gap \"0\"\ncl_crosshair_length \"7\"\n");
     }
 
     #[test]

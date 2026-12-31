@@ -55,8 +55,8 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
-    /// One of the keys' commands: `Some`, and whether it stays with the plugin (the reload
-    /// goes on to the engine).
+    /// One of the keys' commands: `Some`, and whether it stays with the plugin (the reload and
+    /// the flashlight, `impulse 100 flashlight`, go on to the engine).
     pub(crate) fn command(&mut self, args: &Args) -> Option<bool> {
         match args.arg(0).to_ascii_lowercase().as_str() {
             "+lookatweapon" => {
@@ -64,6 +64,7 @@ impl Keys {
                 self.inspect_held = true;
             }
             "-lookatweapon" => self.inspect_held = false,
+            "impulse" if args.arg(1).trim() == "100" && args.arg(2).trim().eq_ignore_ascii_case("flashlight") => return Some(false),
             "impulse" if args.arg(1).trim() == "100" => {
                 // The key binding runs as its key goes down, after the window's event.
                 self.inspect = true;

@@ -11,6 +11,8 @@ name = "cstrike-launcher"
 path = "src/main.rs"
 
 [dependencies]
+addon-names.workspace = true
+cs-plugin-file.workspace = true
 cs2-assets.workspace = true
 eframe.workspace = true
 gs-fs.workspace = true
@@ -23,7 +25,6 @@ rfd.workspace = true
 # GitHub's releases.
 serde_json.workspace = true
 sha2.workspace = true
-texture-upscale.workspace = true
 ureq.workspace = true
 zip.workspace = true
 

@@ -91,7 +91,7 @@ struct Running {
     renderer: Renderer,
     name: String,
     map: cs2_render::map::Map,
-    post: Arc<dyn gs_render::HdrResolve>,
+    post: Arc<cs2_goldsrc::Post>,
     effects: Option<Effects>,
     view: View,
     keys: HashSet<KeyCode>,
@@ -123,7 +123,7 @@ impl App {
         let renderer = Renderer::new(&gpu.device, &gpu.queue, config.format, 4);
         let shadows = cs2_render::shadows::Shadows::new(&gpu.device);
         let map = cs2_render::map::Map::load(&gpu.device, &gpu.queue, cs2_goldsrc::targets(&renderer), &self.args.map, shadows)?;
-        let post = Arc::new(cs2_goldsrc::Post { post: cs2_render::post::Post::new(&gpu.device, &gpu.queue, map.shadows()), format: renderer.color_format() }) as Arc<dyn gs_render::HdrResolve>;
+        let post = Arc::new(cs2_goldsrc::Post { post: cs2_render::post::Post::new(&gpu.device, &gpu.queue, map.shadows()), format: renderer.color_format() });
         let effects = effects(&gpu, &renderer, &map);
 
         let spawn = map.spawns().first().copied();
@@ -230,8 +230,8 @@ impl Running {
 
     /// The frame's layers: the map's, then its particles.
     fn scene(&mut self, size: (u32, u32)) -> gs_render::Scene {
-        let camera = cs2_goldsrc::camera(&self.view, size);
-        let draws = self.map.draw(&camera, &[]);
+        let camera = cs2_goldsrc::camera(&self.view, size, self.view.time);
+        let draws = self.map.draw(&camera, &[], Vec::new());
         // The water reads the frame drawn before it: after all else opaque, first of the
         // translucent layers.
         let mut layers: Vec<(Stage, Arc<dyn LayerDraw>)> = vec![
@@ -255,10 +255,11 @@ impl Running {
             };
             let all: Vec<&cs2_particles::world::Effect> = e.effects.iter().collect();
             e.painter.begin_frame();
-            let drawn = e.painter.draw(&self.gpu.device, &self.gpu.queue, &all, &seen, Some(&draws.particles));
+            let mut drawn = e.painter.draw(&self.gpu.device, &self.gpu.queue, &all, &seen, Some(&draws.particles), cs2_particles::world::Look::CS2);
+            self.post.post.set_glow(cs2_render::post::Glow { held: None, world: drawn.take_glow() });
             layers.push((Stage::Translucent, Arc::new(Particles(drawn))));
         }
-        gs_render::Scene { layers, skip_world: true, hdr: Some(Arc::clone(&self.post)), ..Default::default() }
+        gs_render::Scene { layers, skip_world: true, hdr: Some(Arc::clone(&self.post) as Arc<dyn gs_render::HdrResolve>), ..Default::default() }
     }
 
     fn draw(&mut self) {

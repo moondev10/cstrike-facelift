@@ -176,7 +176,6 @@ impl Pass {
             cull: None,
             depth: None,
             samples: 1,
-            encode: false,
             unfilterable: &[],
         };
         // The position (three floats), then the two masks, by their locations.
@@ -215,7 +214,7 @@ impl Pass {
         });
         let values = [shader.vs.values(&[], &[]), shader.ps.values(&[], &[])];
         let mut textures = Textures::new(device);
-        let blocks = |set: u32, binding: u32| ((set, binding) == at).then(|| buffer.clone());
+        let blocks = |set: u32, binding: u32| ((set, binding) == at).then(|| buffer.clone().into());
         let mut texture = |v: &cs2_assets::vcs::Variable, _cube: bool| {
             let (_, path) = material.textures.iter().find(|(name, _)| *name == v.name)?;
             textures.get(device, queue, &vpk, path, v.srgb_read)

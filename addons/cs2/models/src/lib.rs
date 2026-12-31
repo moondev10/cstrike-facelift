@@ -13,18 +13,24 @@
 //! at load like CS2 makes them: the paint kit's composite material run by the paint's own
 //! compiled shader ([`cs2_render::models::composite`]).
 
+mod change;
 mod charm;
+pub mod chickens;
 mod driver;
+mod hostages;
 mod inspect;
 mod loader;
+mod modules;
 mod motion;
 mod players;
 mod props;
 mod retarget;
+mod standing;
+mod unfold;
 mod vanity;
 mod world;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub use cs_client::weapons::WeaponAction;
@@ -36,15 +42,18 @@ use cs2_render::vfx::textures::Textures;
 use glam::camera::rh::{proj::directx, view};
 use glam::{Mat4, Vec3};
 use gs_render::LayerDraw;
-pub use players::{PlayerModel, PlayersFrame};
+pub use hostages::{HOSTAGE_LOOKS, HostageModel, HostagesFrame};
+pub use players::{PlayerModel, PlayersDraws, PlayersFrame};
 pub use props::{Prop, PropsFrame};
 pub use inspect::{InspectFrame, InspectItem};
 pub use vanity::{VanityFrame, vanity_weapons};
 pub use world::{Holder, WorldFrame, WorldModel};
 pub use motion::MotionInput;
 use cs2_anim::{animgraph, rig};
+use cs2_items::stattrak::{Counter, Counts};
 use cs2_items::{Catalog, Loadout, TeamLoadout, loadout, valid, weapons};
 use loader::{Jobs, Loaded, Loader, Want};
+use modules::Modules;
 use rig::{Binding, Rig};
 
 /// CS2's view model cvars: name, default, least and greatest value. `viewmodel_fov` is
@@ -188,6 +197,7 @@ pub struct ViewModelFrame<'a> {
 
 pub struct Layer {
     vpk: Arc<Vpk>,
+    queue: wgpu::Queue,
     pipeline: Arc<models::Pipeline>,
     /// The sun's shadow maps the models and the world drawn with them share.
     shadows: Arc<cs2_render::shadows::Shadows>,
@@ -197,6 +207,9 @@ pub struct Layer {
     jobs: Jobs,
     /// What was asked for ahead ([`Layer::precache`]): asked again when the loadout changes.
     ahead: Vec<Want>,
+    /// What is loaded as an earlier loadout had it ([`change`]): drawn so until what is loaded in
+    /// its place, asked for once it is drawn, is here.
+    outdated: HashSet<Want>,
     /// The game's language (`russian`), the item names'.
     language: String,
     loadout: Loadout,
@@ -220,6 +233,9 @@ pub struct Layer {
     drawn: Option<DrawnGun>,
     /// The look-at and reload keys: down, and pressed since the last frame.
     keys: driver::Keys,
+    /// The player asked for the gun in the left hand or the right one: it is drawn again there
+    /// once it is.
+    hand_asked: Option<bool>,
     /// The loadout team of the last frame drawn.
     team: Option<usize>,
     /// The sound events the view model's clips started since [`Layer::take_sounds`] last ran.
@@ -235,22 +251,45 @@ pub struct Layer {
     /// for each drawn in a frame.
     world: HashMap<(usize, &'static str), Option<world::WorldWeapon>>,
     world_instances: Vec<Arc<models::Instance>>,
+    /// Where each CS2 weapon (by its model) goes on the engine models of it met so far, whoever
+    /// has it.
+    places: HashMap<String, Vec<world::Laid>>,
     /// The grenades on their own drawn last frame, and the clock then ([`world::GrenadeTrack`]).
     grenades: Vec<world::GrenadeTrack>,
     grenades_at: f64,
     /// Each team's agent for the players, asked for when the layer is made; `Some(None)` after
     /// a failed load (not retried).
     agents: [Option<Option<players::Agent>>; 2],
+    /// CS2's hostage in each of its looks, asked for on a map with hostages (`Some(None)` after a
+    /// failed load, not retried), a uniform for each drawn in a frame, and the level's hostages
+    /// (their entities) in the order first seen, which gives each its look.
+    hostages: [Option<Option<hostages::Hostage>>; HOSTAGE_LOOKS],
+    hostage_instances: Vec<Arc<models::Instance>>,
+    hostage_entities: Vec<usize>,
+    /// The chickens' models in the plumages the last ones drawn have, asked for at their first
+    /// draw (`None` after a failed load, not retried), and a uniform for each and its hat.
+    chickens: HashMap<chickens::Plumage, Option<Box<chickens::Bird>>>,
+    chicken_instances: Vec<Arc<models::Instance>>,
     /// CS2's view model motion between frames.
     motion: motion::Motion,
-    /// The main menu's agent ([`vanity`]) for the team and weapon it was last drawn with
-    /// (`None` after a failed load).
-    vanity: Option<(vanity::AgentKey, Option<vanity::Vanity>)>,
-    /// The item inspected ([`inspect`]) for the team and item it was last drawn with (`None`
-    /// after a failed load).
-    inspected: Option<((usize, InspectItem), Option<inspect::Inspected>)>,
+    /// The main menu's agent ([`vanity`]) for the team and weapon it was last drawn with.
+    vanity: Option<Shown<vanity::AgentKey, vanity::Vanity>>,
+    /// The item inspected ([`inspect`]) for the team and item it was last drawn with.
+    inspected: Option<Shown<(usize, InspectItem), inspect::Inspected>>,
+    /// The kills the StatTrak™ counters show.
+    counter: Counter,
     /// When the layer was made.
     started: std::time::Instant,
+}
+
+/// What a menu shows, loaded where it is drawn.
+struct Shown<K, T> {
+    key: K,
+    /// `None` after a failed load.
+    it: Option<T>,
+    /// The loadout has it otherwise since: loaded again as it is next drawn, this one held till
+    /// then for what of it stays the same ([`loader::Gun`]).
+    outdated: bool,
 }
 
 /// The gun as drawn last frame ([`Layer::drawn`]).
@@ -322,6 +361,8 @@ struct ViewModel {
     shells: Arc<[(String, String)]>,
     /// The charm hanging from the gun.
     charm: Option<charm::Charm>,
+    /// Its StatTrak™ counter and its name tag.
+    modules: Modules,
     /// The animation graph's weapon (`weapon_ak47`), category, the clip size and whether the
     /// legacy mesh is drawn.
     weapon_type: String,
@@ -443,14 +484,19 @@ impl Layer {
             compositor: Compositor::new(),
             language: language.to_owned(),
             skeleton: None,
-            graphs: animgraph::Library::default(),
+            guns: Vec::new(),
+            shapes: HashMap::new(),
+            counters: [None, None],
+            chickens: None,
         }));
         let layer = Self {
+            queue: queue.clone(),
             pipeline,
             shadows,
             vpk,
             jobs: Jobs::start(&loader),
             ahead: Vec::new(),
+            outdated: HashSet::new(),
             loader,
             language: language.to_owned(),
             loadout: valid(loadout),
@@ -462,6 +508,7 @@ impl Layer {
             held: None,
             drawn: None,
             keys: driver::Keys::default(),
+            hand_asked: None,
             team: None,
             sounds: Vec::new(),
             shot_effects: HashMap::new(),
@@ -469,12 +516,19 @@ impl Layer {
             prop_instances: Vec::new(),
             world: HashMap::new(),
             world_instances: Vec::new(),
+            places: HashMap::new(),
             grenades: Vec::new(),
             grenades_at: 0.0,
             agents: [None, None],
+            hostages: [const { None }; HOSTAGE_LOOKS],
+            hostage_instances: Vec::new(),
+            hostage_entities: Vec::new(),
+            chickens: HashMap::new(),
+            chicken_instances: Vec::new(),
             motion: motion::Motion::default(),
             vanity: None,
             inspected: None,
+            counter: Counter::default(),
             started: std::time::Instant::now(),
         };
         Ok(layer)
@@ -487,6 +541,7 @@ impl Layer {
         for model in models {
             let want = match *model {
                 Ahead::Agent(team) => Some(Want::Agent(team)),
+                Ahead::Hostage(look) => (look < HOSTAGE_LOOKS).then_some(Want::Hostage(look)),
                 Ahead::Arms { team, own } => Some(Want::Arms(wearer(team, own))),
                 Ahead::ViewModel { team, model } => stock_key(model).map(|key| Want::ViewModel(wearer(team, true), key.to_owned())),
                 Ahead::World { team, own, model } => stock_key(model).map(|key| Want::World(wearer(team, own), key)),
@@ -500,15 +555,31 @@ impl Layer {
         }
     }
 
-    /// Whether `want` is here (loaded, or known not to load).
+    /// Has the loading thread do `work` that a frame would else do where it first needs it.
+    pub fn do_ahead(&mut self, work: impl FnOnce() + Send + 'static) {
+        self.jobs.work(Box::new(work));
+    }
+
+    /// Whether `want` is here (loaded, or known not to load) as the loadout has it.
     fn has(&self, want: &Want) -> bool {
-        match want {
+        let here = match want {
             Want::Arms(w) => self.arms[*w].is_some(),
             Want::ViewModel(w, key) => self.view_models.keys().any(|(worn_by, k)| worn_by == w && k == key),
             Want::World(w, key) => self.world.contains_key(&(*w, *key)),
             Want::Agent(t) => self.agents[*t].is_some(),
+            Want::Hostage(look) => self.hostages[*look].is_some(),
             Want::Prop(path) => self.props.contains_key(path),
-        }
+            Want::Chicken(plumage) => self.chickens.contains_key(plumage),
+        };
+        here && !self.outdated.contains(want)
+    }
+
+    /// What is here that a loadout wears.
+    fn worn_things(&self) -> impl Iterator<Item = Want> {
+        let agents = (0..).zip(&self.agents).filter(|(_, agent)| agent.is_some()).map(|(t, _)| Want::Agent(t));
+        let arms = (0..).zip(&self.arms).filter(|(_, arms)| arms.is_some()).map(|(w, _)| Want::Arms(w));
+        let view_models = self.view_models.keys().map(|(w, key)| Want::ViewModel(*w, key.clone()));
+        agents.chain(arms).chain(view_models).chain(self.world.keys().map(|&(w, key)| Want::World(w, key)))
     }
 
     /// Asks the loading thread for `want`, which a frame is drawing without, unless it is
@@ -526,8 +597,8 @@ impl Layer {
         let team = match want {
             Want::Arms(w) | Want::ViewModel(w, _) | Want::World(w, _) => self.worn(w),
             Want::Agent(t) => self.loadout.teams[t].clone(),
-            // (A prop is as it comes.)
-            Want::Prop(_) => self.loadout.teams[loadout::T].clone(),
+            // (A hostage, a prop and a chicken are as they come.)
+            Want::Hostage(_) | Want::Prop(_) | Want::Chicken(_) => self.loadout.teams[loadout::T].clone(),
         };
         if let Some(loaded) = self.jobs.ask(want, team, now, &self.loader) {
             self.keep(loaded);
@@ -558,18 +629,40 @@ impl Layer {
     }
 
     fn keep(&mut self, loaded: Loaded) {
+        if !self.outdated.is_empty() {
+            self.outdated.remove(&loaded.want());
+        }
         match loaded {
             Loaded::Arms(w, arms) => self.arms[w] = Some(arms),
             Loaded::ViewModel(w, key, vm, graphs) => {
                 self.graphs.absorb(graphs);
-                self.view_models.insert((w, key), vm.map(|vm| *vm));
+                // (Its stickers may have moved while it was loading.)
+                if let Some(vm) = vm.as_ref().filter(|_| w < 2) {
+                    move_stickers(&self.queue, &vm.model, &self.loadout.teams[w], &vm.weapon_type);
+                }
+                let (key, mut vm) = ((w, key), vm.map(|vm| *vm));
+                // In place of the same gun with something else on it, it plays on where that was.
+                if let (Some(vm), Some(Some(old))) = (&mut vm, self.view_models.get_mut(&key))
+                    && (&old.weapon_type, old.legacy) == (&vm.weapon_type, vm.legacy)
+                {
+                    vm.playing = old.playing.take();
+                }
+                self.view_models.insert(key, vm);
             }
             Loaded::World(w, key, weapon) => {
-                self.world.insert((w, key), weapon);
+                if let Some(weapon) = weapon.as_ref().filter(|_| w < 2) {
+                    move_stickers(&self.queue, &weapon.model, &self.loadout.teams[w], weapon.modules.item());
+                }
+                self.world.insert((w, key), weapon.map(|w| *w));
             }
             Loaded::Agent(t, agent) => self.agents[t] = Some(agent),
+            Loaded::Hostage(look, hostage) => self.hostages[look] = Some(hostage),
             Loaded::Prop(path, model) => {
                 self.props.insert(path, model);
+            }
+            Loaded::Chicken(plumage, bird, graphs) => {
+                self.graphs.absorb(graphs);
+                self.chickens.insert(plumage, bird);
             }
         }
     }
@@ -597,32 +690,72 @@ impl Layer {
         &self.loadout
     }
 
-    /// Draws `loadout` from the next frame on: what changed for a team is loaded again.
+    /// Draws `loadout` from the next frame on: what is drawn otherwise by it ([`change`]) is
+    /// loaded again and drawn as it was until it is; its stickers' places and scrapes change on
+    /// what is loaded.
     pub fn set_loadout(&mut self, loadout: Loadout) {
         let loadout = valid(loadout);
-        if loadout != self.loadout {
-            // What is still loading was asked for as the old loadout wears it.
-            self.collect();
-            self.jobs.restart();
+        if loadout == self.loadout {
+            return;
         }
-        for t in [loadout::T, loadout::CT] {
-            if loadout.teams[t] != self.loadout.teams[t] {
-                self.agents[t] = None;
-                self.vanity = None;
-                self.inspected = None;
-                // The local player's, and another's of the team (the same agent's sleeves).
-                for w in [wearer(t, true), wearer(t, false)] {
-                    self.arms[w] = None;
-                    self.view_models.retain(|(worn_by, _), _| *worn_by != w);
-                    self.world.retain(|(worn_by, _), _| *worn_by != w);
-                }
-            }
+        self.collect();
+        let old = std::mem::replace(&mut self.loadout, loadout);
+        self.move_stickers();
+        let catalog = Catalog::shared(&self.language);
+        let item = |model: &str| catalog.as_ref().and_then(|c| c.item_by_model(model)).map(|i| i.name.clone());
+        let change = change::Change::new(&old, &self.loadout, &item);
+        if change.is_none() {
+            return;
         }
-        self.loadout = loadout;
-        // What was asked for ahead, as the new loadout wears it.
-        for want in self.ahead.clone() {
-            self.ask_for(want, false);
+        let outdated: Vec<Want> = self.worn_things().filter(|want| change.of(want)).collect();
+        self.outdated.extend(outdated);
+        if let Some(shown) = &mut self.vanity {
+            shown.outdated |= shown.key.changed(&change);
         }
+        if let Some(shown) = &mut self.inspected {
+            shown.outdated |= change.of_inspected(shown.key.0, &shown.key.1);
+        }
+        // What is still loading as the old loadout wears it, and what was asked for ahead.
+        let again = self.jobs.forget(|want| change.of(want));
+        for (want, now) in again.into_iter().chain(self.ahead.clone().into_iter().map(|want| (want, false))) {
+            self.ask_for(want, now);
+        }
+    }
+
+    /// The stickers of every loaded gun of the loadout's put where it has them now.
+    fn move_stickers(&self) {
+        let teams = &self.loadout.teams;
+        let own = self.view_models.iter().filter(|((w, _), _)| *w < 2).filter_map(|((w, _), vm)| vm.as_ref().map(|vm| (*w, &*vm.model, vm.weapon_type.as_str())));
+        let world = self.world.iter().filter(|((w, _), _)| *w < 2).filter_map(|((w, _), gun)| gun.as_ref().map(|gun| (*w, &*gun.model, gun.modules.item())));
+        let inspected = self.inspected.iter().filter_map(|shown| shown.it.as_ref().map(|it| (shown.key.0, &*it.model, it.modules.item())));
+        let menu = self.vanity.iter().filter_map(|shown| {
+            let (model, item) = shown.it.as_ref()?.weapon();
+            Some((shown.key.items(), model, item))
+        });
+        for (t, model, item) in own.chain(world).chain(inspected).chain(menu) {
+            move_stickers(&self.queue, model, &teams[t], item);
+        }
+    }
+
+    /// The StatTrak™ counters show, and from now on keep, the kills in the file at `path`.
+    pub fn keep_counts(&mut self, path: std::path::PathBuf) {
+        self.counter = Counter::open(path);
+    }
+
+    /// The StatTrak™ kills by weapon and finish.
+    pub fn counts(&self) -> &Arc<Counts> {
+        self.counter.counts()
+    }
+
+    /// A kill the local player made with `item` of team `t`'s loadout ([`loadout::T`],
+    /// [`loadout::CT`]): counted for the finish it has there.
+    pub fn count_kill(&mut self, t: usize, item: &str) {
+        self.counter.add(item, self.loadout.teams[t].skins.get(item).map(|s| s.paint.as_str()));
+    }
+
+    /// The kills made with `item` in `finish` back to zero.
+    pub fn reset_count(&mut self, item: &str, finish: Option<&str>) {
+        self.counter.reset(item, finish);
     }
 
     /// What wearer `w` ([`wearer`]) holds and wears: the local player their team's loadout;
@@ -649,6 +782,12 @@ impl Layer {
     /// frame as CS2's does.
     pub fn inspect(&mut self) {
         self.keys.look_pressed = true;
+    }
+
+    /// The player changes hands (CS2's `switchhands`): the gun goes to the left one or the right
+    /// one, where the frames that follow mirror it, and is drawn again there.
+    pub fn switch_hands(&mut self, left: bool) {
+        self.hand_asked = Some(left);
     }
 
     /// Whether the look-at key is down: held, an inspect loops, starts again once over, and the
@@ -737,10 +876,10 @@ impl Layer {
         let key = weapons::file_name(f.model).to_ascii_lowercase();
         let vm_key = (w, key.clone());
         self.collect();
-        if self.arms[w].is_none() {
+        if self.arms[w].is_none() || !self.outdated.is_empty() {
             self.ask(Want::Arms(w));
         }
-        if !self.view_models.contains_key(&vm_key) {
+        if !self.view_models.contains_key(&vm_key) || !self.outdated.is_empty() {
             self.ask(Want::ViewModel(w, key.clone()));
         }
         // Still loading: nothing is drawn of it, and what its gun starts meanwhile is kept
@@ -778,11 +917,20 @@ impl Layer {
         let (player, driver) = vm.playing.as_mut()?;
         let before = driver.action();
         if action.is_some() && elapsed > age {
-            advance(player, driver, elapsed - age, f.ammo, &mut self.graphs, &self.vpk, &vm.rig, None);
+            // (Of a frame's time its sounds are heard, only a time unseen is long over: the
+            // game's draw comes the frame after the gun does, whose clip starts with its sound.)
+            let heard = (elapsed <= MAX_STEP).then_some(&mut self.sounds);
+            advance(player, driver, elapsed - age, f.ammo, &mut self.graphs, &self.vpk, &vm.rig, heard);
         }
         let step = if action.is_some() { age } else { elapsed };
         if let Some(action) = action {
             driver.weapon_action(action, f.silenced, f.time - f64::from(age));
+        }
+        // CS2's models are right-handed: mirrored for a left-handed player.
+        let left_handed = if key == weapons::KNIFE { f.mirrored } else { !f.mirrored };
+        if f.own {
+            let asked = self.hand_asked.take_if(|left| *left == left_handed).is_some();
+            driver.hold_in(left_handed, asked, f.time);
         }
         driver.keys(keys, f.busy_for.is_some_and(|b| b > 0.0), f.time, f.ammo);
         // An action the engine times plays at the pace that leaves the gun ready when the engine
@@ -824,8 +972,10 @@ impl Layer {
             log::trace!("CS2 view model {key} at {:.3}:{}", f.time, player.describe());
         }
         let globals = vm.rig.globals(&locals);
-        // CS2's models are right-handed: mirrored for a left-handed player.
-        let left_handed = if key == weapons::KNIFE { f.mirrored } else { !f.mirrored };
+        // What the clip gives the gun's materials: the code on the bomb's screen as it is typed,
+        // its light as the last of it is.
+        let given = |name: &str| player.attribute(name).unwrap_or(0.0);
+        let shown = models::Shown { digits: given("c4_digits"), light: given("c4_light") };
         // Off the eye by CS2's own motion (its angles turned to the gun's, pitch inverted), or
         // where the engine put its own.
         let (origin, angles) = match &f.motion {
@@ -858,7 +1008,8 @@ impl Layer {
             })
             .collect();
         let posed = vm.binding.pose(&globals.weapon);
-        models.push((Arc::clone(&vm.model), vm.model.pose(&at, &vm.binding.skin(&posed))));
+        models.push((Arc::clone(&vm.model), vm.model.pose_showing(&at, &vm.binding.skin(&posed), shown)));
+        models.extend(vm.modules.pose(&vm.model, &posed, &at, self.counter.counts()));
         if let Some(charm) = &mut vm.charm
             && let Some(frame) = vm.model.attachment_on_bone(&posed, charm.attachment)
         {
@@ -946,6 +1097,8 @@ impl Layer {
 pub enum Ahead<'a> {
     /// A team's agent, the players' on it.
     Agent(usize),
+    /// CS2's hostage in one of its looks (under [`HOSTAGE_LOOKS`]).
+    Hostage(usize),
     /// The arms of a player on a team: the local player's (`own`) or another's.
     Arms { team: usize, own: bool },
     /// A weapon in the local player's hands on a team, with its clips.
@@ -967,6 +1120,13 @@ fn wearer(t: usize, own: bool) -> usize {
     if own { t } else { t + 2 }
 }
 
+
+/// `item`'s stickers on its loaded `model` put where `team` has them.
+fn move_stickers(queue: &wgpu::Queue, model: &GpuModel, team: &TeamLoadout, item: &str) {
+    if let Some(on) = team.stickers.get(item) {
+        model.move_stickers(queue, |slot| u8::try_from(slot).ok().and_then(|k| on.get(&k)).map(loader::sticker_pose));
+    }
+}
 
 /// The view model's projection (its field of view `fov` at 4:3 made vertical) and the view.
 fn projection(v: &gs_render::View, width: u32, height: u32, fov: f32) -> (Mat4, Mat4) {

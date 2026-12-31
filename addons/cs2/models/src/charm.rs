@@ -16,6 +16,8 @@ use cs2_assets::cloth::{FeModel, Hinge, Quad, RigidGroup, Rod};
 use cs2_render::models::{Collider, GpuModel, bind_pose};
 use glam::{Mat3, Mat4, Quat, Vec3};
 
+use crate::modules::hung;
+
 /// The share of its swing a node keeps after a second.
 const DAMPING_PER_SECOND: f32 = 0.08;
 /// The share of the attachment's acceleration through the world that swings it (CS2's
@@ -94,9 +96,11 @@ impl Charm {
     }
 
     /// The charm's skinning matrices, into the world, for the attachment's frame `frame` in
-    /// the view model `root` (into the world) at `time` (seconds), kept out of `colliders`.
+    /// the view model `root` (into the world) at `time` (seconds), kept out of `colliders`. On a
+    /// mirrored gun it is [`hung`] unmirrored, as CS2's is [INFERENCE: the side it shows, CS2
+    /// turning its bones once more with its cloth].
     pub(crate) fn palette(&mut self, root: Mat4, frame: Mat4, time: f64, colliders: &[Collider]) -> Vec<Mat4> {
-        let anchor = root * frame;
+        let anchor = hung(root * frame);
         let Some(fe) = self.model.cloth.sim.as_ref() else {
             return self.bind.iter().zip(&self.inverse_bind).map(|(b, i)| anchor * *b * *i).collect();
         };

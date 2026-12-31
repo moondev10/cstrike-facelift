@@ -265,7 +265,7 @@ impl BuyMenuView {
                 };
                 let text = item.description.as_deref().and_then(|d| localize(d.trim_start_matches('#'))).unwrap_or_default();
                 changed |= tree.set_var("item-name", name);
-                changed |= tree.set_var("item-desc", text);
+                changed |= tree.set_var("item-desc", cs2_panorama::tree::strip_tags(&text));
             }
         }
         changed

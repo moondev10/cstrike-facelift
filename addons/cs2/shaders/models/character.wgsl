@@ -60,6 +60,8 @@ const RETRO: u32 = 128u;
 const ALPHA_TEST: u32 = 256u;
 const EYEBALLS: u32 = 512u;
 const DISTANCE_CONTRAST: u32 = 1024u;
+// Not CS2's: cloth that folds into itself (CS2's hostage stood up, closed where it had no cloth).
+const FOLDS: u32 = 2048u;
 
 // S_USE_PER_VERTEX_CURVATURE (on with S_SUBSURFACE_SCATTERING): the falloff's curvature
 // coordinate, the vertex's flSSSCurvature (TEXCOORD2) by g_flCurvatureScale times 0.39767775,
@@ -218,11 +220,20 @@ fn fs_main(v: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
     // Back faces turned round where the material draws them (g_bRenderBackfaceNormals) and lets
     // them (not g_bDontFlipBackfaceNormals); the normal map's Y then not.
     let flip = has(BACKFACE_NORMALS) && !has(DONT_FLIP) && !front;
-    let n_in = v.normal * select(1.0, -1.0, flip);
+    var n_in = v.normal * select(1.0, -1.0, flip);
+    let to_eye = normalize(frame.eye.xyz - v.world);
+    if has(FOLDS) {
+        // A fold's corners face each other: between them the normal is no way or away from the
+        // eye, and the cloth shone pale as if seen edge on. Where it is seen much more edge on
+        // than the surface is, the cloth faces as the surface lies.
+        let across = cross(dpdx(v.world), dpdy(v.world));
+        let lies = across / max(length(across), 1e-12) * select(-1.0, 1.0, dot(across, to_eye) > 0.0);
+        let share = dot(n_in, to_eye) / max(dot(lies, to_eye), 1e-3);
+        n_in = mix(lies, n_in, smoothstep(0.2, 0.6, share));
+    }
     let ng = normalize(n_in);
     let tangent = v.tangent.xyz;
     let b = cross(n_in, tangent) * select(-1.0, 1.0, v.tangent.w > 0.0);
-    let to_eye = normalize(frame.eye.xyz - v.world);
     let sun = -frame.light_dir.xyz;
 
     // The rain on it: drops from CS2's rain ripples texture running down its upward faces,

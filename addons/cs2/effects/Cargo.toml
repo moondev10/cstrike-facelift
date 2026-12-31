@@ -10,6 +10,7 @@ publish.workspace = true
 cs-plugin.workspace = true
 cs2-assets.workspace = true
 cs2-goldsrc.workspace = true
+cs2-items.workspace = true
 cs2-level.workspace = true
 cs2-models.workspace = true
 cs2-particles.workspace = true

@@ -1,5 +1,6 @@
-// A posed model into a cascade of the sun's shadow maps: depth alone. Its uniform as model.wgsl's
-// `Frame` lays it out (only the placement and the bones read).
+// A posed model into a cascade of the sun's shadow maps: depth alone. Its uniform as
+// model_core.wgsl's `Frame` lays it out (only the placement, the camera it is about and the bones
+// read).
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -29,7 +30,7 @@ struct VertexIn {
 fn vs_shadow(v: VertexIn) -> @builtin(position) vec4<f32> {
     let skin = frame.bones[v.bones.x] * v.weights.x + frame.bones[v.bones.y] * v.weights.y
         + frame.bones[v.bones.z] * v.weights.z + frame.bones[v.bones.w] * v.weights.w;
-    return cascade * (frame.model * skin * vec4<f32>(v.pos, 1.0));
+    return cascade * (frame.model * skin * vec4<f32>(v.pos, 1.0) + vec4<f32>(frame.eye.xyz, 0.0));
 }
 
 // The view model's depth prepass (CS2's "ViewModel Depth Prepass" into SSAODepth): the posed

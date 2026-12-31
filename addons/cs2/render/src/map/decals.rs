@@ -139,7 +139,8 @@ struct Placed {
 struct Frame {
     rows: Vec<Row>,
     runs: Vec<(usize, std::ops::Range<u32>, bool)>,
-    order: Vec<usize>,
+    /// Each decal's box holds the eye, its material, which of them it is.
+    order: Vec<(bool, usize, usize)>,
     zoom: f32,
 }
 
@@ -250,7 +251,7 @@ impl Decals {
             ],
         });
         let depth_type = if multisampled { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        let source = format!("{}{}{}", shader!("map/shading.wgsl"), crate::shadows::receiver(2), shader!("map/decals.wgsl").replace("DEPTH_TYPE", depth_type));
+        let source = format!("{}{}{}{}", shader!("map/shading.wgsl"), shader!("map/curve.wgsl"), crate::shadows::receiver(2), shader!("map/decals.wgsl").replace("DEPTH_TYPE", depth_type));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("cs2 decals"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cs2 decals"), bind_group_layouts: &[Some(frame), Some(&material_layout), Some(shadows), Some(&view_layout)], immediate_size: 0 });
         const CORNER: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
@@ -506,15 +507,13 @@ impl Decals {
             .chain(thrown.iter().take(MAX).map(|t| (t.material, Row { rows: t.rows, tint: t.tint, lightmap: [0.0; 2], flags: 0, age: t.age })))
             .collect();
         order.clear();
-        order.extend(0..all.len());
-        order.sort_by_key(|&i| (inside(&all[i].1.rows), all[i].0));
-        for &i in order.iter() {
-            let (material, row) = all[i];
+        order.extend(all.iter().enumerate().map(|(i, (material, row))| (inside(&row.rows), *material, i)));
+        order.sort_unstable();
+        for &(within, material, i) in order.iter() {
             let start = rows.len() as u32;
-            rows.push(row);
-            let within = inside(&row.rows);
+            rows.push(all[i].1);
             match runs.last_mut() {
-                Some((m, range, run_inside)) if *m == material && *run_inside == within && !within => range.end = start + 1,
+                Some((m, range, false)) if *m == material && !within => range.end = start + 1,
                 _ => runs.push((material, start..start + 1, within)),
             }
         }

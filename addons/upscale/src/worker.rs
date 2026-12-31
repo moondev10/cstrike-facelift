@@ -12,7 +12,7 @@ use ort::ep::DirectML;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::names::{DIRECTML, RUNTIME};
+use addon_names::upscale::{DIRECTML, RUNTIME};
 use crate::upscale::{self, Edges, Network};
 
 const CACHE: &str = "cache";
@@ -40,7 +40,8 @@ impl Target {
 /// A level's images to upscale (and the textures' relief to make with `relief`), or none to stop.
 pub struct Order {
     pub generation: u64,
-    pub model: PathBuf,
+    /// The upscalers in turn ([`upscaled`]).
+    pub models: Vec<PathBuf>,
     pub relief: Option<PathBuf>,
     /// How much steeper the relief is given than the network sees it ([`upscale::steepened`]).
     pub relief_scale: f32,
@@ -93,7 +94,7 @@ impl Worker {
 }
 
 fn run(dir: &Path, orders: &Receiver<Order>, done: &Sender<Report>) {
-    let mut runtime = Runtime { dir: dir.to_owned(), loaded: false, nets: [None, None] };
+    let mut runtime = Runtime { dir: dir.to_owned(), loaded: false, nets: Vec::new() };
     let mut next = None;
     loop {
         let order = match next.take() {
@@ -126,7 +127,10 @@ struct Miss {
 /// `order` done, or the newer order that cut it short.
 fn work(runtime: &mut Runtime, order: Order, orders: &Receiver<Order>, done: &Sender<Report>) -> Result<Option<Order>, Gone> {
     let newer = || orders.try_iter().last();
-    let upscaler_id = model_id(&order.model);
+    let wanted: Vec<&Path> = order.models.iter().map(PathBuf::as_path).chain(order.relief.as_deref()).collect();
+    runtime.keep(&wanted);
+    // One model's id alone, so that its images made before stay in the cache.
+    let upscaler_id = order.models.iter().map(|m| model_id(m)).collect::<Vec<_>>().join("+");
     let relief_id = order.relief.as_deref().map(model_id);
     let cache = runtime.dir.join(CACHE);
     let mut misses = Vec::new();
@@ -157,33 +161,28 @@ fn work(runtime: &mut Runtime, order: Order, orders: &Receiver<Order>, done: &Se
         }
         let colour = match miss.colour {
             Some(colour) => colour,
-            None => {
-                let net = match runtime.network(Slot::Upscaler, &order.model) {
-                    Ok(net) => net,
-                    Err(e) => {
-                        log::warn!("upscale: {e}");
-                        done.send(Report::Stopped { generation: order.generation, reason: e }).map_err(|_| Gone)?;
-                        return Ok(None);
-                    }
-                };
-                match upscale::upscale(&miss.image, miss.target.edges(), net) {
-                    Ok(colour) => {
-                        save(&miss.path, &colour);
-                        colour
-                    }
-                    Err(e) => {
-                        log::warn!("upscale: {:?}: {e}", miss.target);
-                        done.send(Report::Skipped { generation: order.generation }).map_err(|_| Gone)?;
-                        continue;
-                    }
+            None => match upscaled(runtime, &order.models, &miss.image, miss.target.edges()) {
+                Ok(colour) => {
+                    save(&miss.path, &colour);
+                    colour
                 }
-            }
+                Err(Failed::Model(e)) => {
+                    log::warn!("upscale: {e}");
+                    done.send(Report::Stopped { generation: order.generation, reason: e }).map_err(|_| Gone)?;
+                    return Ok(None);
+                }
+                Err(Failed::Image(e)) => {
+                    log::warn!("upscale: {:?}: {e}", miss.target);
+                    done.send(Report::Skipped { generation: order.generation }).map_err(|_| Gone)?;
+                    continue;
+                }
+            },
         };
         let mut relief = None;
         if let (Some(path), Some(model)) = (&miss.relief_path, &order.relief)
             && !relief_failed
         {
-            match runtime.network(Slot::Relief, model) {
+            match runtime.network(model) {
                 Ok(net) => match upscale::relief(&colour, miss.target.edges(), net) {
                     Ok(made) => {
                         save(path, &made);
@@ -201,6 +200,29 @@ fn work(runtime: &mut Runtime, order: Order, orders: &Receiver<Order>, done: &Se
     }
     log::info!("upscale: {count} images in {:.1} s", started.elapsed().as_secs_f32());
     Ok(None)
+}
+
+/// Why an image was not upscaled: a model could not be loaded (the order stops), or the image
+/// could not be made (it is skipped).
+enum Failed {
+    Model(String),
+    Image(String),
+}
+
+/// `image` through `models` in turn, each upscaling what the one before gave; a later one only
+/// while the image is at most half the longest side kept, since more would be halved away.
+fn upscaled(runtime: &mut Runtime, models: &[PathBuf], image: &RgbaImage, edges: Edges) -> Result<RgbaImage, Failed> {
+    let Some((first, later)) = models.split_first() else {
+        return Err(Failed::Model("no upscaler named".to_owned()));
+    };
+    let mut image = upscale::upscale(image, edges, runtime.network(first).map_err(Failed::Model)?).map_err(Failed::Image)?;
+    for model in later {
+        if image.width.max(image.height) > upscale::MAX_SIDE / 2 {
+            break;
+        }
+        image = upscale::upscale(&image, edges, runtime.network(model).map_err(Failed::Model)?).map_err(Failed::Image)?;
+    }
+    Ok(image)
 }
 
 /// The model as its cache keys know it: its file's name and size.
@@ -248,23 +270,21 @@ fn save(path: &Path, image: &RgbaImage) {
     }
 }
 
-/// Which of the runtime's two networks.
-#[derive(Debug, Clone, Copy)]
-enum Slot {
-    Upscaler,
-    Relief,
-}
-
-/// ONNX Runtime, loaded once, and its networks' sessions.
+/// ONNX Runtime, loaded once, and its networks' sessions by model.
 struct Runtime {
     dir: PathBuf,
     loaded: bool,
-    nets: [Option<(PathBuf, Onnx)>; 2],
+    nets: Vec<(PathBuf, Onnx)>,
 }
 
 impl Runtime {
-    /// The network in `slot`, `model`'s (loaded when it is another's).
-    fn network(&mut self, slot: Slot, model: &Path) -> Result<&mut Onnx, String> {
+    /// Lets go of the networks of models other than `wanted`.
+    fn keep(&mut self, wanted: &[&Path]) {
+        self.nets.retain(|(path, _)| wanted.contains(&path.as_path()));
+    }
+
+    /// `model`'s network, loaded when it is not yet.
+    fn network(&mut self, model: &Path) -> Result<&mut Onnx, String> {
         if !self.loaded {
             let runtime = self.dir.join(RUNTIME);
             if !runtime.is_file() {
@@ -278,32 +298,31 @@ impl Runtime {
             let _ = ort::init_from(&runtime).map_err(|e| e.to_string())?.commit();
             self.loaded = true;
         }
-        let held = &mut self.nets[slot as usize];
-        if held.as_ref().is_none_or(|(path, _)| path != model) {
-            *held = None;
-            if !model.is_file() {
-                return Err(format!("{} is missing", model.display()));
-            }
-            let started = Instant::now();
-            // The CPU's half when there is no DirectML, so the game keeps the rest.
-            let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
-            let session = Session::builder()
-                .and_then(|b| Ok(b.with_execution_providers([DirectML::default().build()])?))
-                .and_then(|b| Ok(b.with_memory_pattern(false)?))
-                .and_then(|b| Ok(b.with_parallel_execution(false)?))
-                .and_then(|b| Ok(b.with_intra_threads(threads)?))
-                .and_then(|mut b| b.commit_from_file(model))
-                .map_err(|e| format!("{}: {e}", model.display()))?;
-            // `[1, channels, side, side]`, its side fixed or any (-1).
-            let dims: Vec<i64> = session.inputs().first().and_then(|i| i.dtype().tensor_shape()).map(|s| s.to_vec()).unwrap_or_default();
-            let (channels, side) = match dims[..] {
-                [_, c, h, w] if c > 0 => (c as usize, (h > 0 && h == w).then_some(h as usize)),
-                _ => (3, None),
-            };
-            log::info!("upscale: {} ({slot:?}, {channels} channels, side {side:?}) loaded in {:.1} s", model.display(), started.elapsed().as_secs_f32());
-            *held = Some((model.to_owned(), Onnx { session, channels, side }));
+        if let Some(at) = self.nets.iter().position(|(path, _)| path == model) {
+            return Ok(&mut self.nets[at].1);
         }
-        held.as_mut().map(|(_, net)| net).ok_or_else(|| "no model".to_owned())
+        if !model.is_file() {
+            return Err(format!("{} is missing", model.display()));
+        }
+        let started = Instant::now();
+        // The CPU's half when there is no DirectML, so the game keeps the rest.
+        let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+        let session = Session::builder()
+            .and_then(|b| Ok(b.with_execution_providers([DirectML::default().build()])?))
+            .and_then(|b| Ok(b.with_memory_pattern(false)?))
+            .and_then(|b| Ok(b.with_parallel_execution(false)?))
+            .and_then(|b| Ok(b.with_intra_threads(threads)?))
+            .and_then(|mut b| b.commit_from_file(model))
+            .map_err(|e| format!("{}: {e}", model.display()))?;
+        // `[1, channels, side, side]`, its side fixed or any (-1).
+        let dims: Vec<i64> = session.inputs().first().and_then(|i| i.dtype().tensor_shape()).map(|s| s.to_vec()).unwrap_or_default();
+        let (channels, side) = match dims[..] {
+            [_, c, h, w] if c > 0 => (c as usize, (h > 0 && h == w).then_some(h as usize)),
+            _ => (3, None),
+        };
+        log::info!("upscale: {} ({channels} channels, side {side:?}) loaded in {:.1} s", model.display(), started.elapsed().as_secs_f32());
+        self.nets.push((model.to_owned(), Onnx { session, channels, side }));
+        self.nets.last_mut().map(|(_, net)| net).ok_or_else(|| "no model".to_owned())
     }
 }
 

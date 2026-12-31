@@ -1,0 +1,4 @@
+[build]
+# The program, the engine's library and the plugins share one standard library: each with a copy
+# of its own, what one allocates another could not free.
+rustflags = ["-Cprefer-dynamic"]

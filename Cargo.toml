@@ -1,38 +1,50 @@
 [workspace]
 resolver = "3"
-members = ["addons/cs2/*", "addons/upscale", "addons/netgraph", "addons/launcher", "addons/client"]
+members = ["addons/client", "addons/engine", "addons/launcher", "addons/names", "addons/netgraph", "addons/upscale", "addons/cs2/*"]
+# All but the launcher, which is built by itself (`-p cstrike-launcher`): what its window asks of
+# the crates it shares with the game would make the engine another one than the plugins find
+# when they are built by themselves.
+default-members = ["addons/client", "addons/engine", "addons/names", "addons/netgraph", "addons/upscale", "addons/cs2/*"]
 # The CS2 layer's WGSL is not a crate.
 exclude = ["addons/cs2/shaders"]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.96"
-version = "0.1.14"
+version = "0.1.15"
 publish = false
 
 [workspace.dependencies]
 # The game (cstrike_rust), at the commit these addons are built against.
-cs-client = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-cs-plugin = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-assets = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-common = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-console = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-draw = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-formats = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-fs = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-render = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-serverquery = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-sound = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-steam = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-studio = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-vgui = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
-gs-world = { git = "https://github.com/moondev10/cstrike_rust", rev = "1a5d346ad94e904e6411af10c9c466e40eaab69a" }
+cs-client = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+cs-plugin = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+cs-plugin-file = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+cstrike-game = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-assets = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-client = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-common = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-console = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-draw = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-formats = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-fs = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-gameui = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-pmove = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-render = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-serverquery = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-sound = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-steam = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-studio = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-vgui = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
+gs-world = { git = "https://github.com/moondev10/cstrike_rust", rev = "0b58296737b1e3eff4c8e2a0e1cbbfcc22aafc79" }
 
-csgo-netgraph = { path = "addons/netgraph" }
-texture-upscale = { path = "addons/upscale" }
+# The game in one library, which the program and its plugins share, a crate of this workspace: a
+# library Cargo gets from Git is named after its hash, and is looked for by its name.
+cstrike-engine = { path = "addons/engine" }
+addon-names = { path = "addons/names" }
 cs2-anim = { path = "addons/cs2/anim" }
 cs2-assets = { path = "addons/cs2/assets" }
 cs2-audio = { path = "addons/cs2/audio" }
+cs2-chickens = { path = "addons/cs2/chickens" }
 cs2-effects = { path = "addons/cs2/effects" }
 cs2-frontend = { path = "addons/cs2/frontend" }
 cs2-gamehud = { path = "addons/cs2/gamehud" }
@@ -45,7 +57,6 @@ cs2-items = { path = "addons/cs2/items" }
 cs2-level = { path = "addons/cs2/level" }
 cs2-menu = { path = "addons/cs2/menu" }
 cs2-models = { path = "addons/cs2/models" }
-cs2-plugin = { path = "addons/cs2/plugin" }
 cs2-render = { path = "addons/cs2/render" }
 cs2-screen = { path = "addons/cs2/screen" }
 cs2-vgui = { path = "addons/cs2/vgui" }
@@ -65,6 +76,8 @@ log = "0.4"
 # Layer III only, like Miles' mssmp3.asi.
 nanomp3-core = { version = "0.2", default-features = false, features = ["wide"] }
 pollster = "1.0"
+# The CS2 effects' particles, run by a few threads (cs2-particles).
+rayon = "1.12"
 thiserror = "2.0"
 wgpu = "30.0"
 winit = "0.30"
@@ -88,7 +101,7 @@ eframe = { version = "0.36", default-features = false, features = ["wgpu", "defa
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # What the launcher downloads is checked against the digests it pins.
 sha2 = "0.10"
-# The folder pickers and the crash window: the platform's own dialogs.
+# The launcher's folder pickers: the platform's own dialog.
 rfd = { version = "0.18", default-features = false }
 # GitHub's releases, read by the launcher.
 serde_json = "1"

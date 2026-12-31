@@ -1,13 +1,17 @@
 //! What can be worn, from CS2's item schema: the guns, knives, gloves and agents, the paint kits
 //! with their Russian names, each kit's composite material, and which kits each item comes in
 //! (CS2 ships an icon per item and kit: `panorama/images/econ/default_generated/
-//! <item>_<kit>_light_png.vtex_c`); the stickers and charms whose material and model it ships.
+//! <item>_<kit>_light_png.vtex_c`); the stickers and charms whose material and model it ships; the
+//! music kits.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cs2_assets::Vpk;
-use cs2_assets::items::{Item, ItemsGame, Keychain, Localization, PaintKit, StickerKit};
+use cs2_assets::items::{Item, ItemsGame, Keychain, Localization, MusicKit, PaintKit, StickerKit};
+
+use crate::loadout::quoted;
+use crate::{TeamLoadout, stattrak};
 
 const ICONS: &str = "panorama/images/econ/default_generated/";
 const ICON_END: &str = "_light_png.vtex_c";
@@ -20,6 +24,11 @@ pub struct Catalog {
     /// stickers (indices into `stickers`), newest first; the newest collection first.
     pub sticker_collections: Vec<(String, Vec<usize>)>,
     pub keychains: Vec<Keychain>,
+    /// The graffiti of no tournament (`spray_…` among the sticker kits) whose picture it ships
+    /// ([`Catalog::graffiti_texture`]), and the colours they come in: id and `#874444`.
+    pub graffiti: Vec<StickerKit>,
+    pub graffiti_tints: Vec<(String, String)>,
+    music_kits: Vec<MusicKit>,
     names: Arc<Localization>,
     /// Composite material (`….vcompmat`) by paint kit.
     composites: HashMap<String, String>,
@@ -56,9 +65,12 @@ impl Catalog {
         let items = schema.items();
         let kits = schema.paint_kits();
         let shipped = |path: String| vpk.contains(&path);
-        let stickers: Vec<StickerKit> = schema.sticker_kits().into_iter().filter(|s| shipped(sticker_material(&s.material))).collect();
+        let kits_of_stickers = schema.sticker_kits();
+        let graffiti: Vec<StickerKit> = kits_of_stickers.iter().filter(|s| s.name.starts_with("spray_") && shipped(format!("{}_c", Catalog::graffiti_texture(s)))).cloned().collect();
+        let stickers: Vec<StickerKit> = kits_of_stickers.into_iter().filter(|s| shipped(sticker_material(&s.material))).collect();
         let keychains: Vec<Keychain> = schema.keychains().into_iter().filter(|k| shipped(format!("{}_c", k.model))).collect();
         let sticker_collections = collections(&stickers);
+        let music_kits = schema.music_kits();
         let names = cs2_assets::store::localization(language)?;
         let mut composites = HashMap::new();
         let mut icons = Vec::new();
@@ -82,17 +94,21 @@ impl Catalog {
                 }
             }
         }
+        // The package goes over its files in no order. By name, the finishes that show one name
+        // stand the same on every knife: a Doppler's phases as they are numbered, its gems.
+        finishes.values_mut().for_each(|kits| kits.sort_unstable());
         log::info!(
-            "CS2 catalog: {} items, {} paint kits, {} composite materials, {} items with finishes, {} stickers, {} charms",
+            "CS2 catalog: {} items, {} paint kits, {} composite materials, {} items with finishes, {} stickers, {} charms, {} graffiti",
             items.len(),
             kits.len(),
             composites.len(),
             finishes.len(),
             stickers.len(),
-            keychains.len()
+            keychains.len(),
+            graffiti.len()
         );
         let (finish_rarities, kit_rarities, rarity_colors) = (schema.finish_rarities(), schema.paint_kit_rarities(), schema.rarity_colors());
-        Ok(Self { items, kits, stickers, sticker_collections, keychains, names, composites, finishes, finish_rarities, kit_rarities, rarity_colors })
+        Ok(Self { items, kits, stickers, sticker_collections, keychains, graffiti, graffiti_tints: schema.graffiti_tints(), music_kits, names, composites, finishes, finish_rarities, kit_rarities, rarity_colors })
     }
 
     /// The rarity of `item` with finish `kit` (none: as it comes): a knife's or gloves' own
@@ -134,6 +150,28 @@ impl Catalog {
         self.items.iter().find(|i| i.model_player.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(model)))
     }
 
+    /// `item`'s name as `worn` has it: its own, its finish's after a bar (`AK-47 | Redline`),
+    /// as CS2 names a StatTrak™ one when it is ([`stattrak::stat_trak_name`]).
+    pub fn worn_name(&self, worn: &TeamLoadout, item: &str) -> String {
+        let schema = self.item(item);
+        let own = schema.map_or(item, |i| self.text(&i.item_name));
+        let name = match worn.skins.get(item) {
+            Some(s) => format!("{own} | {}", self.kit(&s.paint).map_or(s.paint.as_str(), |k| self.text(&k.tag))),
+            None => own.to_owned(),
+        };
+        if !worn.stat_trak.contains(item) {
+            return name;
+        }
+        let knife = schema.is_some_and(|i| i.prefabs.iter().any(|p| p == "melee_unusual"));
+        stattrak::stat_trak_name(&name, knife, &|token| Some(self.text(token)).filter(|t| *t != token).map(str::to_owned))
+    }
+
+    /// `item`'s name as CS2 lists it among `worn`'s (`GetItemName`): its name tag's in quotes,
+    /// else [`Catalog::worn_name`].
+    pub fn tagged_name(&self, worn: &TeamLoadout, item: &str) -> String {
+        worn.name_tags.get(item).map_or_else(|| self.worn_name(worn, item), |tag| quoted(tag))
+    }
+
     pub fn kit(&self, name: &str) -> Option<&PaintKit> {
         self.kits.iter().find(|k| k.name == name)
     }
@@ -147,6 +185,15 @@ impl Catalog {
         self.stickers.iter().find(|s| s.name == name)
     }
 
+    /// The music kits: each one's name and its name as shown (its own where the language has
+    /// none for it), by the latter.
+    pub fn music_kits(&self) -> Vec<(String, String)> {
+        let shown = |k: &MusicKit| Some(self.text(&k.loc_name)).filter(|t| !t.is_empty() && !t.starts_with('#')).unwrap_or(&k.name).to_owned();
+        let mut kits: Vec<(String, String)> = self.music_kits.iter().map(|k| (k.name.clone(), shown(k))).collect();
+        kits.sort_by_cached_key(|(_, shown)| shown.to_lowercase());
+        kits
+    }
+
     pub fn keychain(&self, name: &str) -> Option<&Keychain> {
         self.keychains.iter().find(|k| k.name == name)
     }
@@ -156,12 +203,17 @@ impl Catalog {
         format!("panorama/images/econ/stickers/{}_png.vtex_c", sticker.material)
     }
 
+    /// A graffiti's picture, as the client paints it on a wall (`materials/decals/sprays/%s.vtex`).
+    pub fn graffiti_texture(graffiti: &StickerKit) -> String {
+        format!("materials/decals/sprays/{}.vtex", graffiti.material)
+    }
+
     /// A charm's icon.
     pub fn keychain_icon(keychain: &Keychain) -> String {
         format!("panorama/images/{}_png.vtex_c", keychain.image)
     }
 
-    /// The kits item `item` comes in.
+    /// The kits item `item` comes in, by their names.
     pub fn finishes(&self, item: &str) -> &[String] {
         self.finishes.get(item).map_or(&[], Vec::as_slice)
     }

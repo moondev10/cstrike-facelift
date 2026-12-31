@@ -96,8 +96,8 @@ fn transformed(v: VertexIn) -> VertexOut {
         out.clip.z = lifted.z / lifted.w * out.clip.w;
     }
     // The texture transforms (`F_TEXTURETRANSFORMS`; identity without), each layer's off the
-    // first's colour UV.
-    let uv = xform(v.uv, 0u);
+    // first's colour UV; a scrolling surface's textures moved along U together.
+    let uv = xform(v.uv + vec2(fract(v.scroll * v.uv2.x), 0.0), 0u);
     out.uv = uv;
     out.uv_normal1 = xform(uv, 1u);
     out.uv_layer2 = vec4(xform(uv, 2u), xform(uv, 3u));
@@ -235,7 +235,7 @@ fn water(in: VertexOut) -> vec4<f32> {
     let v = normalize(frame.eye.xyz - in.world);
     let nv = max(dot(n, v), 1e-3);
     let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
-    var sky = textureSampleLevel(fog_sky, clamp_linear, reflect(-v, n), 0.0).rgb * frame.fog[3].x;
+    var sky = textureSampleLevel(fog_sky, clamp_linear, reflect(-v, n), 0.0).rgb * frame.fog[3].z;
     if frame.mirror.z > 0.5 && !below && abs(in.world.z - frame.mirror.x) < 2.0 {
         // The mirrored map where this is on the screen, shifted by the ripples.
         sky = textureSampleLevel(reflection, clamp_linear, in.clip.xy * frame.screen.xy + slope * 0.02, 0.0).rgb;

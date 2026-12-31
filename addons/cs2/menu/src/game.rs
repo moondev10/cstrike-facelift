@@ -1,10 +1,10 @@
 //! CS2's main menu and pause menu (`mainmenu.vxml`, as `mainmenu.ts` shows them) in place of
 //! GameUI's game menu: the top bar's home, settings and quit buttons and its loadout and play
-//! tabs; in a level the pause bar (resume, choose a team, leave) over the world, blurred. The
-//! settings button slides CS2's settings in ([`crate::settings`]), home slides them out. The
-//! right column's vanity controls (`mainmenu_right_column.vxml`'s `VanityControls`) are two
-//! drop-downs, the agent's team and the weapon it holds, in place of the button that opens CS2's
-//! context menu for them (`context_menu_mainmenu_vanity`). What
+//! tabs; in a level the pause bar (resume, choose a team, the original's player list, leave)
+//! over the world, blurred. The settings button slides CS2's settings in ([`crate::settings`]),
+//! home slides them out. The right column's vanity controls (`mainmenu_right_column.vxml`'s
+//! `VanityControls`) are two drop-downs, the agent's team and the weapon it holds, in place of
+//! the button that opens CS2's context menu for them (`context_menu_mainmenu_vanity`). What
 //! CS2 has and the game lacks (the store, the news, the inventory, matches to watch, the
 //! friends' bar, votes, reports) is left out. A map's screenshot stands in for the main menu's
 //! map scene. While a level loads, CS2's loading screen shows in its place
@@ -17,11 +17,15 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 use cs2_panorama::display::CrosshairParams;
+use cs2_panorama::tree::STYLES_ATTR;
 use cs2_panorama::ui::{Event, Ui};
 use cs2_panorama::{Document, Drawn, Panorama};
+use gs_fs::FileSystem;
 use winit::event::WindowEvent;
+use winit::keyboard::ModifiersState;
 
 use crate::Input;
+use crate::code_popup::{self, CodePopup, Did};
 use crate::loading::{Loading, LoadingView};
 use crate::settings::{self, Settings};
 
@@ -66,13 +70,20 @@ const BACKGROUND: &str = "s2r://panorama/images/map_icons/screenshots/1080p/de_d
 /// sheets set `flow-children: none` where one must not), the blur targets drawn plain (CS2
 /// blurs them only under the bars over them), a settings drop-down's choice kept clear of its
 /// arrow (`DropDown`'s `expand.vsvg`, 32 px in from its right) and a waiting binding's key
-/// centred in its box (`text-align: center`) [INFERENCE: CS2's code places both].
+/// centred in its box (`text-align: center`) [INFERENCE: CS2's code places both], the open
+/// page blurred under a popup as the menu holding it is (it is drawn apart, [`ELEMENTS`]), and
+/// the crosshair preview's buttons side by side where a language's names are long (CS2 draws
+/// the Russian ones over each other).
 const CSS: &str = "
 #MainMenuCore, #MainMenuBackground { blur: none; }
 #PauseMenuBackground { world-blur: mipmapgaussian( 4, 4, 4 ); }
+CSGOMainMenu.PopupBackgroundBlur #JsMainMenuContent { blur: mipmapgaussian( 4, 4, 4 ); }
 PopupCustomLayout { flow-children: down; }
 .SettingsMenuDropdownContainer DropDown.PopupButton > Label, .SettingsMenuDropdownContainer DropDown.PopupButton:focus > Label { margin-right: 60px; }
 #BindingLabelContainer.ActiveBindButton .BindingRowButton { width: 100%; }
+.crosshair-preview-crontrols { flow-children: left; }
+.crosshair-preview-crontrols Label { font-size: 16px; white-space: nowrap; text-overflow: shrink; }
+.dynamic-xhair-buttons { width: fill-parent-flow( 1 ); }
 #VanityPicker { flow-children: down; width: 480px; margin-top: 8px; }
 .vanity-picker__row { flow-children: right; width: 100%; margin-bottom: 8px; }
 .vanity-picker__row > Label { width: 180px; vertical-align: center; font-size: 18px; color: #ffffffcc; }
@@ -131,7 +142,22 @@ pub enum Action {
     Run(String),
     /// The crosshair preview's dynamic preview turned on or off.
     DynamicPreview(bool),
+    /// A spray picked: its file, to be written as [`crate::spray::TEMPDECAL`].
+    Spray(Vec<u8>),
+    /// A code's crosshair imported: its variables and their values, the sizes still of the
+    /// code's screen height, to be set all at once.
+    Crosshair(Vec<(&'static str, String)>),
+    /// Text for the clipboard (the crosshair's code).
+    Copy(String),
 }
+
+/// The pause bar's button of the original's player list (its voices muted there), which CS2's
+/// menu has none of: the id of the button it is made like and follows, its own, its icon and
+/// label.
+const PLAYERS_AFTER: &str = "MainMenuNavBarSwitchTeams";
+const PLAYERS: &str = "MainMenuNavBarPlayers";
+const PLAYERS_ICON: &str = "panorama/images/icons/ui/lobby.vsvg";
+const PLAYERS_LABEL: &str = "#CS2Port_PlayerList";
 
 /// The buttons, by id, and what they do.
 const BUTTONS: &[(&str, Action)] = &[
@@ -142,7 +168,8 @@ const BUTTONS: &[(&str, Action)] = &[
     ("MainMenuNavBarPlay", Action::Menu("OpenServerBrowser")),
     ("BrowserPopupOk", Action::Menu("OpenServerBrowser")),
     ("MainMenuNavBarResumeGame", Action::Menu("ResumeGame")),
-    ("MainMenuNavBarSwitchTeams", Action::Console("chooseteam")),
+    (PLAYERS_AFTER, Action::Console("chooseteam")),
+    (PLAYERS, Action::Menu("OpenPlayerListDialog")),
     ("MainMenuNavBarExitGame", Action::Menu("Disconnect")),
 ];
 
@@ -193,6 +220,8 @@ pub struct GameView {
     /// The popups' panel, the server browser's warning and its buttons and toggle.
     popups: Option<usize>,
     warning: Option<BrowserWarning>,
+    /// The crosshair's code's popup.
+    code: Option<CodePopup>,
     /// The loading screen over the menu while a level loads.
     loading: Option<LoadingView>,
     /// The top bar's particles and the tabs they follow.
@@ -228,8 +257,9 @@ struct BrowserWarning {
 }
 
 impl GameView {
-    /// The menu, its settings with the plugin's `switches`.
-    pub fn new(pano: &Panorama, switches: &[settings::Switches]) -> Result<GameView, String> {
+    /// The menu, its settings with the plugin's `switches`; CS2's names in `language`, the
+    /// original's files (the spray's logos) in `fs`.
+    pub fn new(pano: &Panorama, switches: &[settings::Switches], language: &str, fs: Option<FileSystem>) -> Result<GameView, String> {
         let load = |path: &str| pano.layout(path).map_err(|e| format!("{path}: {e}"));
         let layout = load(LAYOUT)?;
         let mut styles = layout.styles.clone();
@@ -261,6 +291,14 @@ impl GameView {
             }
             popups.children.push(popup);
         }
+        // The crosshair's code's popup beside it: its own style sheets are its alone (one of
+        // them changes every popup).
+        let code = load(code_popup::LAYOUT)?;
+        if let Some(popups) = find_node(&mut root, "PopupManager") {
+            let mut popup = code_popup::node(code.root);
+            popup.attrs.push((STYLES_ATTR.to_owned(), scope(&code.styles)));
+            popups.children.push(popup);
+        }
         let slider = load(settings::CONTROLS[0])?;
         let binder = load(settings::CONTROLS[1])?;
         let preview_controls = load(settings::CONTROLS[2])?;
@@ -279,6 +317,13 @@ impl GameView {
                 controls.children.push(picker_node());
             }
         }
+        // The original's player list among the pause bar's buttons.
+        if let Some(bar) = find_node(&mut root, "JsMainMenuNavBar")
+            && let Some(k) = bar.children.iter().position(|c| c.attr("id") == Some(PLAYERS_AFTER))
+        {
+            let button = players_node(&bar.children[k]);
+            bar.children.insert(k + 1, button);
+        }
         // The plugins' panels in the pause menu.
         if let Some(input) = find_node(&mut root, "MainMenuInput") {
             input.children.push(crate::panels::Panels::node());
@@ -290,10 +335,13 @@ impl GameView {
         let (loading, slide) = crate::loading::node(loading);
         root.children.push(loading);
         let mut seen = std::collections::HashSet::new();
-        let styles: Vec<&str> = styles.iter().map(String::as_str).filter(|s| seen.insert(*s)).collect();
+        styles.retain(|s| seen.insert(s.clone()));
+        root.attrs.push((STYLES_ATTR.to_owned(), scope(&styles)));
+        styles.extend(code.styles.into_iter().filter(|s| !seen.contains(s)));
+        let styles: Vec<&str> = styles.iter().map(String::as_str).collect();
         let mut doc = pano.build(&root, &styles, &format!("{CSS}{}", crate::panels::CSS), &ELEMENTS);
         let loading = doc.tree.find(0, crate::loading::ROOT).map(|r| LoadingView::new(&mut doc, r, slide));
-        let settings = doc.tree.find(0, "JsMainMenuContent").map(|content| Settings::new(&mut doc, content));
+        let settings = doc.tree.find(0, "JsMainMenuContent").map(|content| Settings::new(&mut doc, content, fs, language));
         // Drop-downs open their menus over the content they are in.
         let mut ui = Ui::new();
         if let Some(content) = doc.tree.find(0, "JsMainMenuContent") {
@@ -339,10 +387,11 @@ impl GameView {
         })();
         let picker = (|| Some(Picker { panel: tree.find(0, "VanityPicker")?, team: tree.find(0, "VanityTeam")?, weapon: tree.find(0, "VanityWeapon")?, shown: None }))();
         let panels = tree.find(0, crate::panels::ROOT).map(crate::panels::Panels::new);
+        let code = content.and_then(|content| CodePopup::new(tree, content));
         if let Some(p) = &picker {
             tree.set_hidden(p.panel, true);
         }
-        let mut view = GameView { doc, ui, settings, buttons, background, tabs, in_game: None, never_warn: false, popups, warning, loading, top_bar, picker, panels };
+        let mut view = GameView { doc, ui, settings, buttons, background, tabs, in_game: None, never_warn: false, popups, warning, code, loading, top_bar, picker, panels };
         view.update_top_bar(None);
         Ok(view)
     }
@@ -374,7 +423,7 @@ impl GameView {
 
     /// The main menu, or the pause menu in a level.
     pub fn set_state(&mut self, state: State) {
-        self.ui.set_screen(state.size, self.doc.min_width);
+        self.ui.set_screen(state.size);
         self.never_warn = state.never_warn;
         if self.in_game == Some((state.in_game, state.scene)) {
             return;
@@ -417,6 +466,12 @@ impl GameView {
         }
     }
 
+    /// After input: what settings show of the game's files read as it is needed; a spray picked,
+    /// made.
+    pub fn refresh(&mut self, pano: &mut Panorama) -> Option<Action> {
+        self.settings.as_mut()?.refresh(&mut self.doc, pano).map(Action::Spray)
+    }
+
     /// The loading screen shows.
     pub fn loading_shown(&self) -> bool {
         self.loading.as_ref().is_some_and(|v| v.shown(&self.doc))
@@ -433,6 +488,13 @@ impl GameView {
     pub fn set_keys(&mut self, keys: Vec<Vec<String>>) {
         if let Some(s) = self.settings.as_mut() {
             s.set_keys(&mut self.doc, keys);
+        }
+    }
+
+    /// The music kits settings offers ([`cs2_items::Catalog::music_kits`]).
+    pub fn set_music_kits(&mut self, kits: &[(String, String)]) {
+        if let Some(s) = self.settings.as_mut() {
+            s.set_music_kits(&mut self.doc, kits);
         }
     }
 
@@ -516,6 +578,18 @@ impl GameView {
 
     pub fn input(&mut self, input: Input) -> Vec<Action> {
         let events = match input {
+            // Esc leaves the crosshair's code, its entry having the keyboard or not.
+            Input::Key(cs2_panorama::ui::Key::Escape) if self.code_open() => {
+                self.close_code();
+                return Vec::new();
+            }
+            // A code pasted takes the place of what its entry has, wherever the keyboard is.
+            Input::Paste(t) if self.code_open() => {
+                if let Some(code) = self.code {
+                    code.paste(&mut self.doc, &mut self.ui, &t);
+                }
+                Vec::new()
+            }
             Input::Pointer(x, y) => self.ui.pointer_move(&mut self.doc, x, y),
             Input::Button(down) => self.ui.pointer_button(&mut self.doc, down),
             Input::Context(_) | Input::Middle(_) => Vec::new(),
@@ -523,7 +597,7 @@ impl GameView {
                 self.ui.wheel(&mut self.doc, n);
                 Vec::new()
             }
-            Input::Text(t) => self.ui.text(&mut self.doc, &t),
+            Input::Text(t) | Input::Paste(t) => self.ui.text(&mut self.doc, &t),
             // Esc leaves a page (a text entry or a drop-down's menu first).
             Input::Key(cs2_panorama::ui::Key::Escape) if self.ui.focus().is_none() && !self.ui.menu_open() => {
                 self.show_popup(None);
@@ -536,6 +610,9 @@ impl GameView {
         let mut out = Vec::new();
         let dynamic = self.settings.as_ref().map(Settings::dynamic_preview);
         for e in events {
+            if self.code_event(e, &mut out) {
+                continue;
+            }
             let mut run = Vec::new();
             if let Some(s) = self.settings.as_mut()
                 && s.event(&mut self.doc, e, &mut run)
@@ -616,11 +693,40 @@ impl GameView {
         out
     }
 
+    /// The crosshair's code's popup shows.
+    fn code_open(&self) -> bool {
+        self.code.is_some_and(|c| !self.doc.tree.panels[c.popup].classes.iter().any(|k| k == "Hidden"))
+    }
+
+    fn close_code(&mut self) {
+        self.ui.blur(&mut self.doc);
+        self.show_popup(None);
+    }
+
+    /// An event on the crosshair's code's popup, or the button that opens it; whether it was one.
+    fn code_event(&mut self, e: Event, out: &mut Vec<Action>) -> bool {
+        let (Some(code), Some(settings)) = (self.code, self.settings.as_ref()) else { return false };
+        match code.event(&mut self.doc, &mut self.ui, e, || settings.crosshair_code()) {
+            Some(Did::Open) => self.show_popup(Some(code.popup)),
+            Some(Did::Close) => self.close_code(),
+            Some(Did::Import(crosshair)) => {
+                out.push(Action::Crosshair(settings.import(&crosshair)));
+                self.close_code();
+            }
+            Some(Did::Copy(text)) => out.push(Action::Copy(text)),
+            Some(Did::Checked) => {}
+            None => return false,
+        }
+        true
+    }
+
     /// Shows `popup` over the menu (`None`: none).
     fn show_popup(&mut self, popup: Option<usize>) {
-        let (Some(popups), Some(w)) = (self.popups, self.warning) else { return };
+        let Some(popups) = self.popups else { return };
         self.doc.tree.set_hidden(popups, popup.is_none());
-        self.doc.tree.set_class(w.popup, "Hidden", popup != Some(w.popup));
+        for p in [self.warning.map(|w| w.popup), self.code.map(|c| c.popup)].into_iter().flatten() {
+            self.doc.tree.set_class(p, "Hidden", popup != Some(p));
+        }
         // `popupbackground="dim"`: the menu blurs under it (SetPopupBackgroundBlur).
         self.doc.tree.set_class(0, "PopupBackgroundBlur", popup.is_some());
         self.doc.touch(popups);
@@ -637,6 +743,11 @@ impl GameView {
     }
 }
 
+/// Style sheets `styles`, and the menu's own rules, as a panel's scope ([`STYLES_ATTR`]).
+fn scope(styles: &[String]) -> String {
+    format!("{}|{}", styles.join("|"), cs2_panorama::OWN_STYLES)
+}
+
 /// The vanity drop-downs' panel: a row each, its label and its drop-down (the teams' options
 /// here, the weapons' filled by the game).
 fn picker_node() -> cs2_panorama::layout::Node {
@@ -647,6 +758,23 @@ fn picker_node() -> cs2_panorama::layout::Node {
     };
     let teams = PICKER_TEAMS.iter().map(|t| node("Label", &[("text", t)], Vec::new())).collect();
     node("Panel", &[("id", "VanityPicker")], vec![row(PICKER_TEAM, "VanityTeam", teams), row(PICKER_WEAPON, "VanityWeapon", Vec::new())])
+}
+
+/// The player list's button, made like pause bar button `like`.
+fn players_node(like: &cs2_panorama::layout::Node) -> cs2_panorama::layout::Node {
+    let mut button = like.clone();
+    let set = |n: &mut cs2_panorama::layout::Node, name: &str, value: &str| {
+        if let Some((_, v)) = n.attrs.iter_mut().find(|(k, _)| k == name) {
+            value.clone_into(v);
+        }
+    };
+    set(&mut button, "id", PLAYERS);
+    set(&mut button, "onactivate", "");
+    for part in &mut button.children {
+        set(part, "src", PLAYERS_ICON);
+        set(part, "text", PLAYERS_LABEL);
+    }
+    button
 }
 
 fn find_node<'a>(n: &'a mut cs2_panorama::layout::Node, id: &str) -> Option<&'a mut cs2_panorama::layout::Node> {
@@ -728,6 +856,8 @@ pub struct GameMenu {
     language: String,
     /// The plugin's switches settings shows.
     switches: &'static [settings::Switches],
+    /// The original's files.
+    fs: FileSystem,
     thread: Option<(Sender<ToGame>, Receiver<FromGame>, JoinHandle<()>)>,
     sent: Option<State>,
     drawn: Option<Drawn>,
@@ -751,10 +881,10 @@ pub struct GameMenu {
 }
 
 impl GameMenu {
-    /// The menu, with text in `language` and the plugin's `switches` in settings; its thread
-    /// starts when it first shows.
-    pub fn new(language: &str, switches: &'static [settings::Switches]) -> GameMenu {
-        GameMenu { language: language.to_owned(), switches, thread: None, sent: None, drawn: None, cvars: Vec::new(), values: Vec::new(), binds: Vec::new(), keys: Vec::new(), page: false, waiting: false, video: None, crosshair: None, loading: None, loading_shown: false, vanity: None, panels: Vec::new() }
+    /// The menu, with text in `language` and the plugin's `switches` in settings, which read the
+    /// original's files in `fs`; its thread starts when it first shows.
+    pub fn new(language: &str, switches: &'static [settings::Switches], fs: &FileSystem) -> GameMenu {
+        GameMenu { language: language.to_owned(), switches, fs: fs.clone(), thread: None, sent: None, drawn: None, cvars: Vec::new(), values: Vec::new(), binds: Vec::new(), keys: Vec::new(), page: false, waiting: false, video: None, crosshair: None, loading: None, loading_shown: false, vanity: None, panels: Vec::new() }
     }
 
     /// Once a frame while it shows: tells it the game's state, the values of the variables
@@ -763,7 +893,7 @@ impl GameMenu {
     pub fn sync(&mut self, state: State, game: &Game) -> Vec<Action> {
         let Game { cvar, keys, text, video, crosshair, loading, vanity, panels } = *game;
         if self.thread.is_none() {
-            self.thread = spawn(&self.language, self.switches);
+            self.thread = spawn(&self.language, self.switches, self.fs.clone());
             // The original's text for its options' labels.
             self.send(ToGame::Texts(settings::tokens().into_iter().map(|t| (t.to_owned(), text(t))).collect()));
         }
@@ -846,7 +976,7 @@ impl GameMenu {
         }
         // Read while settings show.
         if self.page {
-            let bound: Vec<Vec<String>> = self.binds.iter().map(|b| keys(b)).collect();
+            let bound: Vec<Vec<String>> = self.binds.iter().map(|b| settings::keys_of(b, keys)).collect();
             if bound != self.keys {
                 self.keys.clone_from(&bound);
                 self.send(ToGame::Keys(bound));
@@ -856,10 +986,11 @@ impl GameMenu {
     }
 
     /// A window event while it shows and has the mouse, `cursor` where it leaves the pointer on
-    /// the screen (the video mode's pixels, which it is laid out in): whether it took it (the
-    /// buttons and the wheel; the pointer's moves go on to the game's cursor too, the keys to
-    /// the game, Esc resuming as GameUI's does).
-    pub fn on_event(&mut self, event: &WindowEvent, key: Option<&str>, cursor: (i32, i32)) -> bool {
+    /// the screen (the video mode's pixels, which it is laid out in), `modifiers` the modifier
+    /// keys held (Ctrl+V pastes): whether it took it (the buttons and the wheel; the pointer's
+    /// moves go on to the game's cursor too, the keys to the game, Esc resuming as GameUI's
+    /// does).
+    pub fn on_event(&mut self, event: &WindowEvent, key: Option<&str>, cursor: (i32, i32), modifiers: ModifiersState) -> bool {
         // A waiting binding takes the next key or button (`key`: as `bind` names it).
         if self.waiting {
             if let Some(k) = key {
@@ -873,7 +1004,7 @@ impl GameMenu {
         }
         // A page takes the keys too (Esc closes it).
         if self.page && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)) {
-            if let Some(input) = crate::input_of(event, cursor) {
+            if let Some(input) = crate::input_of(event, cursor, modifiers) {
                 self.send(ToGame::Input(input));
             }
             return true;
@@ -881,7 +1012,7 @@ impl GameMenu {
         if !matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
             return false;
         }
-        if let Some(input) = crate::input_of(event, cursor) {
+        if let Some(input) = crate::input_of(event, cursor, modifiers) {
             self.send(ToGame::Input(input));
         }
         !matches!(event, WindowEvent::CursorMoved { .. })
@@ -914,24 +1045,24 @@ impl Drop for GameMenu {
     }
 }
 
-fn spawn(language: &str, switches: &'static [settings::Switches]) -> Option<(Sender<ToGame>, Receiver<FromGame>, JoinHandle<()>)> {
+fn spawn(language: &str, switches: &'static [settings::Switches], fs: FileSystem) -> Option<(Sender<ToGame>, Receiver<FromGame>, JoinHandle<()>)> {
     let (tx, to_game) = mpsc::channel();
     let (from_game, rx) = mpsc::channel();
     let language = language.to_owned();
-    let thread = std::thread::Builder::new().name("cs2-gamemenu".to_owned()).spawn(move || run(&language, switches, &to_game, &from_game)).map_err(|e| log::warn!("CS2 game menu thread: {e}")).ok()?;
+    let thread = std::thread::Builder::new().name("cs2-gamemenu".to_owned()).spawn(move || run(&language, switches, fs, &to_game, &from_game)).map_err(|e| log::warn!("CS2 game menu thread: {e}")).ok()?;
     Some((tx, rx, thread))
 }
 
 /// The menu's thread: Panorama and the document loaded once, the state and input applied, what
 /// changed drawn at most [`FRAME_RATE`] times a second, each drawing once the game took the one
 /// before ([`ToGame::Taken`]: a hidden menu's drawings would pile up in the channel).
-fn run(language: &str, switches: &[settings::Switches], rx: &Receiver<ToGame>, tx: &Sender<FromGame>) {
+fn run(language: &str, switches: &[settings::Switches], fs: FileSystem, rx: &Receiver<ToGame>, tx: &Sender<FromGame>) {
     let started = Instant::now();
     let mut pano = match Panorama::load(language) {
         Ok(p) => p,
         Err(e) => return log::warn!("CS2 game menu: {e}"),
     };
-    let mut view = match GameView::new(&pano, switches) {
+    let mut view = match GameView::new(&pano, switches, language, Some(fs)) {
         Ok(v) => v,
         Err(e) => return log::warn!("CS2 game menu: {e}"),
     };
@@ -944,6 +1075,7 @@ fn run(language: &str, switches: &[settings::Switches], rx: &Receiver<ToGame>, t
     let frame = Duration::from_secs(1) / FRAME_RATE;
     let mut last_draw: Option<Instant> = None;
     let mut untaken = false;
+    let mut kits_read = false;
     loop {
         let due = last_draw.map_or_else(Instant::now, |t| t + frame);
         let first = if !untaken && (view.doc.busy() || view.loading_shown()) {
@@ -1007,6 +1139,18 @@ fn run(language: &str, switches: &[settings::Switches], rx: &Receiver<ToGame>, t
                     }
                 }
                 ToGame::Taken => untaken = false,
+            }
+        }
+        if let Some(a) = view.refresh(&mut pano)
+            && tx.send(FromGame::Action(a)).is_err()
+        {
+            return;
+        }
+        // The music kits' names, once settings first open.
+        if !kits_read && view.settings.as_ref().is_some_and(Settings::is_open) {
+            kits_read = true;
+            if let Some(catalog) = cs2_items::Catalog::shared(language) {
+                view.set_music_kits(&catalog.music_kits());
             }
         }
         view.tick(started.elapsed().as_secs_f64());

@@ -56,6 +56,10 @@ pub struct Draw {
     /// Which of the mesh's vertex sets and index buffers the draw uses.
     pub vertex_buffer: usize,
     pub index_buffer: usize,
+    /// Its cloth folds into itself: where its normals are seen much more edge on than its surface is
+    /// (or from behind), it is shaded as the surface lies. No file says so: for a mesh changed after
+    /// it was read.
+    pub folds: bool,
 }
 
 /// A named point on the model (`muzzle_flash`, `shell_eject`): a weighted blend of offsets in
@@ -164,9 +168,61 @@ pub struct StickerSlot {
     pub scale: f32,
     /// In turns.
     pub rotation: f32,
+    /// The triangles a sticker's offset may be moved over (its `Polygons`; none: it stays).
+    pub area: Vec<[[f32; 2]; 3]>,
 }
 
 impl StickerSlot {
+    /// Where on the second UV set the slot's sticker goes moved by `moved` and turned by
+    /// `degrees` (the item's `sticker slot N offset x`, `… offset y` and `… rotation`): its
+    /// offset, scale and rotation in turns (client.dll `sub_180783A30`).
+    pub fn place(&self, moved: [f32; 2], degrees: f32) -> [f32; 4] {
+        let [x, y] = self.held(moved);
+        [self.offset[0] + x, self.offset[1] + y, self.scale, self.rotation + degrees / 360.0]
+    }
+
+    /// `moved` held to what the slot's area allows: as it is where the sticker's place is on
+    /// it, else to the nearest place that is (client.dll `sub_180788390`).
+    pub fn held(&self, moved: [f32; 2]) -> [f32; 2] {
+        if moved == [0.0; 2] {
+            return moved;
+        }
+        let at = [self.offset[0] + moved[0], self.offset[1] + moved[1]];
+        let mut nearest: Option<(f32, [f32; 2])> = None;
+        for t in &self.area {
+            let edges = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
+            let sides = edges.map(|[a, b]| (b[0] - a[0]) * (at[1] - a[1]) - (b[1] - a[1]) * (at[0] - a[0]));
+            if sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0) {
+                return moved;
+            }
+            for [a, b] in edges {
+                let (along, to) = ([b[0] - a[0], b[1] - a[1]], [at[0] - a[0], at[1] - a[1]]);
+                let length = along[0] * along[0] + along[1] * along[1];
+                let share = if length > 0.0 { ((along[0] * to[0] + along[1] * to[1]) / length).clamp(0.0, 1.0) } else { 0.0 };
+                let on = [a[0] + along[0] * share, a[1] + along[1] * share];
+                let distance = (at[0] - on[0]).powi(2) + (at[1] - on[1]).powi(2);
+                if nearest.is_none_or(|(d, _)| distance < d) {
+                    nearest = Some((distance, on));
+                }
+            }
+        }
+        nearest.map_or([0.0; 2], |(_, on)| [on[0] - self.offset[0], on[1] - self.offset[1]])
+    }
+
+    /// The least and the greatest move along each axis that keeps the sticker's place within
+    /// the box about the slot's area.
+    pub fn reach(&self) -> [[f32; 2]; 2] {
+        let mut out = [[0.0f32; 2]; 2];
+        for corner in self.area.iter().flatten() {
+            for axis in 0..2 {
+                let moved = corner[axis] - self.offset[axis];
+                out[0][axis] = out[0][axis].min(moved);
+                out[1][axis] = out[1][axis].max(moved);
+            }
+        }
+        out
+    }
+
     fn parse_list(keyvalues: &Value) -> Vec<Self> {
         keyvalues
             .array("StickerMarkup")
@@ -180,10 +236,22 @@ impl StickerSlot {
                     offset: [*offset.first()?, *offset.get(1)?],
                     scale: s.float("Scale")? as f32,
                     rotation: s.float("Rotation").unwrap_or(0.0) as f32,
+                    area: s.array("Polygons").iter().flat_map(|p| p.floats("Vertices").chunks_exact(6).map(|v| [[v[0], v[1]], [v[2], v[3]], [v[4], v[5]]]).collect::<Vec<_>>()).collect(),
                 })
             })
             .collect()
     }
+}
+
+/// The text of a model's keyvalues (`m_keyValueText`) read, when it has any.
+fn keyvalues(data: &Value) -> Option<Result<Value>> {
+    data.get("m_modelInfo").and_then(|i| i.str("m_keyValueText")).filter(|t| !t.is_empty()).map(kv3::parse_text)
+}
+
+/// The sticker slots of the model in `res` alone, its meshes left unread.
+pub fn sticker_slots(res: &Resource) -> Result<Vec<StickerSlot>> {
+    let data = kv3::parse(res.data(b"DATA").ok_or_else(|| malformed(WHAT, "no DATA block"))?)?;
+    keyvalues(&data).map_or(Ok(Vec::new()), |kv| kv.map(|kv| StickerSlot::parse_list(&kv)))
 }
 
 impl Model {
@@ -220,8 +288,7 @@ impl Model {
             })
             .collect::<Result<_>>()?;
         let name = data.str("m_name").unwrap_or_default().to_owned();
-        let keyvalues = data.get("m_modelInfo").and_then(|i| i.str("m_keyValueText")).filter(|t| !t.is_empty());
-        let (constraints, sticker_slots, ao_proxies) = match keyvalues.map(kv3::parse_text) {
+        let (constraints, sticker_slots, ao_proxies) = match keyvalues(&data) {
             Some(Ok(kv)) => (constraint::parse_list(&kv), StickerSlot::parse_list(&kv), AoProxy::parse_list(&kv)),
             Some(Err(e)) => {
                 log::warn!("{name}: keyvalues: {e}");
@@ -307,6 +374,7 @@ impl Mesh {
                     index_count: dc.int("m_nIndexCount").unwrap_or(0) as u32,
                     vertex_buffer,
                     index_buffer: dc.get("m_indexBuffer").map_or(0, handle),
+                    folds: false,
                 });
             }
         }
@@ -666,6 +734,36 @@ mod tests {
         // X = Y = 1 folds below the equator: -Z.
         let (down, t) = frame_v2((1023 << 12) | (1023 << 22));
         assert!((down[2] + 1.0).abs() < 0.01 && dot(down, t).abs() < 0.01, "{down:?} {t:?}");
+    }
+
+    /// A slot at (0.4, 0.3) on the area from (0.2, 0.2) to (0.6, 0.4), as a model has it.
+    fn sticker_slot() -> StickerSlot {
+        let markup = "{\n\tStickerMarkup = [ { Index = 2 Mesh = \"body_hd\" Offset = [0.4, 0.3] Scale = 3.0 Rotation = 0.25 Polygons = [ { Vertices = [0.2, 0.2, 0.6, 0.2, 0.6, 0.4, 0.2, 0.2, 0.6, 0.4, 0.2, 0.4] } ] } ]\n}";
+        let header = "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->\n";
+        let mut slots = StickerSlot::parse_list(&kv3::parse_text(&format!("{header}{markup}")).unwrap());
+        assert_eq!(slots.len(), 1);
+        slots.remove(0)
+    }
+
+    #[test]
+    fn a_sticker_goes_where_it_was_moved_and_turned() {
+        let slot = sticker_slot();
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert_eq!(slot.place([0.0; 2], 0.0), [0.4, 0.3, 3.0, 0.25], "left alone, its own place to the bit");
+        assert!(close(slot.place([-0.1, 0.05], 90.0), [0.3, 0.35, 3.0, 0.5]), "a quarter turn on");
+        assert!(close(slot.place([0.1, -0.05], -180.0), [0.5, 0.25, 3.0, -0.25]));
+    }
+
+    #[test]
+    fn a_sticker_stays_on_its_slot_s_area() {
+        let mut slot = sticker_slot();
+        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        assert!(close(slot.held([0.9, 0.05]), [0.2, 0.05]), "off its side: to the nearest place on it");
+        assert!(close(slot.held([-1.0, -1.0]), [-0.2, -0.1]), "off a corner: to the corner");
+        assert!(slot.reach().into_iter().zip([[-0.2, -0.1], [0.2, 0.1]]).all(|(a, b)| close(a, b)));
+        slot.area.clear();
+        assert_eq!(slot.held([0.1, 0.0]), [0.0; 2], "no area: it does not move");
+        assert_eq!(slot.reach(), [[0.0; 2]; 2]);
     }
 
     #[test]

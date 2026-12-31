@@ -19,13 +19,15 @@ use glam::{Mat4, Vec3};
 use gs_render::LayerDraw;
 
 use crate::animgraph::{Params, Player, Val};
+use crate::change::Change;
 use crate::loader::{Want, locked};
+use crate::modules::{self, Modules};
 use crate::rig::{Binding, Rig};
-use crate::{Layer, loadout, weapons};
+use crate::{Layer, Shown, loadout, weapons};
 
 /// The UI pawn's graph and the skeleton its clips move.
 const GRAPH: &str = "animation/graphs/ui/uimodel.vnmgraph";
-const SKELETON: &str = "animation/skeletons/characters/worldmodel.vnmskel";
+pub(crate) const SKELETON: &str = "animation/skeletons/characters/worldmodel.vnmskel";
 /// `character_mode` for `animgraphcharactermode` `main-menu` and `inventory-inspect` (the
 /// inspect popup's agent, `_InitCharScene`; client.dll `sub_180790450`, `sub_1800EF680`).
 const MODE: &str = "main_menu";
@@ -79,6 +81,16 @@ pub(crate) struct AgentKey {
 }
 
 impl AgentKey {
+    /// The team whose loadout paints the weapon.
+    pub(crate) fn items(&self) -> usize {
+        self.items.min(1)
+    }
+
+    /// Whether `change` shows on the agent (the loadout's, when it is) or the weapon.
+    pub(crate) fn changed(&self, change: &Change) -> bool {
+        (self.agent.is_none() && change.of(&Want::Agent(self.team.min(1)))) || crate::stock_key(&self.weapon).is_some_and(|key| change.of(&Want::World(self.items(), key)))
+    }
+
     fn is(&self, f: &VanityFrame) -> bool {
         self.team == f.team
             && self.weapon.eq_ignore_ascii_case(weapons::file_name(f.weapon))
@@ -100,15 +112,24 @@ impl AgentKey {
     }
 }
 
-/// The agent and its weapon, each bound to the skeleton the graph moves, and the graph playing.
+/// The agent and its weapon, each bound to the skeleton the graph moves, the weapon's counter
+/// and name tag, and the graph playing.
 pub(crate) struct Vanity {
     rig: Rig,
     agent: (Arc<GpuModel>, Binding, Arc<Instance>),
     weapon: (Arc<GpuModel>, Binding, Arc<Instance>),
+    modules: (Modules, [Arc<Instance>; modules::MOST]),
     player: Player,
     params: Params,
     /// When the graph last stepped.
     at: f64,
+}
+
+impl Vanity {
+    /// The weapon held, and its item's name.
+    pub(crate) fn weapon(&self) -> (&GpuModel, &str) {
+        (&self.weapon.0, self.modules.0.item())
+    }
 }
 
 /// The weapons a team's agent may hold in the menu: the engine view models of the guns the
@@ -138,11 +159,11 @@ impl Layer {
     /// The main menu's agent drawn where the frame stands it; `None` when the agent, its
     /// weapon or the graph cannot be loaded.
     pub fn vanity(&mut self, device: &wgpu::Device, f: &VanityFrame) -> Option<Arc<dyn LayerDraw>> {
-        if self.vanity.as_ref().is_none_or(|(loaded, _)| !loaded.is(f)) {
+        if self.vanity.as_ref().is_none_or(|shown| shown.outdated || !shown.key.is(f)) {
             self.load_agent(device, AgentKey::of(f));
         }
-        let Layer { vanity, graphs, vpk, pipeline, .. } = self;
-        let v = vanity.as_mut()?.1.as_mut()?;
+        let Layer { vanity, graphs, vpk, pipeline, counter, .. } = self;
+        let v = vanity.as_mut()?.it.as_mut()?;
         // (Its first frame steps nothing.)
         let dt = (f.time - v.at).clamp(0.0, MAX_STEP) as f32;
         v.at = f.time;
@@ -159,14 +180,18 @@ impl Layer {
             opacity: 1.0,
         };
         let mut ao = Vec::new();
-        let mut posed = Vec::with_capacity(2);
+        let mut posed = Vec::with_capacity(2 + modules::MOST);
+        let mut held = Vec::new();
         for ((model, binding, instance), bones) in [(&mut v.agent, &globals.arms), (&mut v.weapon, &globals.weapon)] {
-            let bones = binding.pose(bones);
-            let palette = binding.skin(&bones);
+            held = binding.pose(bones);
+            let palette = binding.skin(&held);
             let world: Vec<Mat4> = palette.iter().map(|m| at.transform * *m).collect();
             ao.extend(model.ao_object(&world, world.first().copied().unwrap_or(at.transform)));
             posed.push((Arc::clone(instance), Arc::clone(model), model.pose(&at, &palette)));
         }
+        let (modules, instances) = &v.modules;
+        let modules = modules.pose(&v.weapon.0, &held, &at, counter.counts());
+        posed.extend(instances.iter().zip(modules).map(|(instance, (model, bytes))| (Arc::clone(instance), model, bytes)));
         Some(cs2_goldsrc::layer(Arc::new(pipeline.draw_instances(posed).with_ao(ao))))
     }
 
@@ -175,14 +200,19 @@ impl Layer {
     /// its first frame.
     pub fn load_menu_agent(&mut self, device: &wgpu::Device, team: usize, weapon: &str, inspect: bool) {
         let key = AgentKey { team, weapon: weapons::file_name(weapon).to_ascii_lowercase(), inspect, agent: None, items: team, cheer: None };
-        if self.vanity.as_ref().is_none_or(|(loaded, _)| *loaded != key) {
+        if self.vanity.as_ref().is_none_or(|shown| shown.outdated || shown.key != key) {
             self.load_agent(device, key);
         }
     }
 
+    /// Lets the main menu's agent and the inspect popup's go: loaded again as they are drawn.
+    pub fn forget_menu_agent(&mut self) {
+        (self.vanity, self.inspected) = (None, None);
+    }
+
     fn load_agent(&mut self, device: &wgpu::Device, key: AgentKey) {
-        let loaded = self.load_vanity(device, &key).map_err(|e| log::warn!("CS2 menu agent: {e}")).ok();
-        self.vanity = Some((key, loaded));
+        let it = self.load_vanity(device, &key).map_err(|e| log::warn!("CS2 menu agent: {e}")).ok();
+        self.vanity = Some(Shown { key, it, outdated: false });
     }
 
     fn load_vanity(&mut self, device: &wgpu::Device, key: &AgentKey) -> cs2_assets::Result<Vanity> {
@@ -198,7 +228,7 @@ impl Layer {
                 self.agents[t].as_ref().and_then(Option::as_ref).map(|a| Arc::clone(&a.model)).ok_or_else(|| missing("the team's agent"))?
             }
         };
-        let held = locked(&self.loader).world(&self.worn(items), weapon)?;
+        let held = locked(&self.loader).world(&self.worn(items), items, weapon)?;
         let (folder, category) = if weapon == weapons::KNIFE {
             let knife = &self.loadout.teams[items].knife;
             (format!("knife/{}", if knife == "knife_default_ct" { "_default_knife" } else { knife.as_str() }), weapons::KNIFE_CATEGORY)
@@ -233,6 +263,7 @@ impl Layer {
         Ok(Vanity {
             agent: bound(&agent, &rig.arms, "cs2 menu agent"),
             weapon: bound(&held.model, &rig.weapon, "cs2 menu weapon"),
+            modules: (held.modules, std::array::from_fn(|_| Arc::new(self.pipeline.instance(device, "cs2 menu weapon module")))),
             rig,
             player: Player::new(graph),
             params,

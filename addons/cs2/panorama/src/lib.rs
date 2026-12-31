@@ -46,23 +46,51 @@ use crate::store::Store;
 use crate::text::Fonts;
 use crate::tree::{Rect, Tree};
 
+/// The name of a document's own rules among its style sheets ([`Panorama::build`]'s `css`), for
+/// scoping panels to them ([`tree::STYLES_ATTR`]).
+pub const OWN_STYLES: &str = "code";
+
 /// Panorama lays panels out for a screen this many units high.
 pub const REFERENCE_HEIGHT: f32 = 1080.0;
 
+/// The least a document is laid out wide, in units: 4:3's width, the narrowest shape CS2's
+/// windows are made for ([`SHAPES`]).
+pub const LEAST_WIDTH: f32 = REFERENCE_HEIGHT * 4.0 / 3.0;
+
+/// The screen shapes CS2's style sheets have rules of their own for (`.AspectRatio4x3 …`): the
+/// class of each and its width over its height. client.dll keeps the nearest one's on the root
+/// of every window (`CCSGO_MainMenu`, `CCSGO_Hud`, `CCSGO_LoadingScreen`, `CCSGO_GlobalPopups`,
+/// `0x1801951E0`, by the list at `0x181D2F110`, where 17:9 counts as 16:9).
+const SHAPES: [(&str, f32); 5] = [
+    ("AspectRatio16x9", 16.0 / 9.0),
+    ("AspectRatio16x9", 17.0 / 9.0),
+    ("AspectRatio16x10", 16.0 / 10.0),
+    ("AspectRatio4x3", 4.0 / 3.0),
+    ("AspectRatio21x9", 21.0 / 9.0),
+];
+
+/// The class of the shape nearest to a `w` × `h` screen's ([`SHAPES`]).
+fn shape((w, h): (u32, u32)) -> &'static str {
+    let ratio = w as f32 / h.max(1) as f32;
+    SHAPES.iter().min_by(|a, b| (a.1 - ratio).abs().total_cmp(&(b.1 - ratio).abs())).map_or(SHAPES[0].0, |s| s.0)
+}
+
 /// How a document is laid out on a screen of `size` pixels: its width and height in units and
-/// the pixels a unit; `None` for an empty screen. The screen is [`REFERENCE_HEIGHT`] units high,
-/// or, where that leaves it narrower than `min_width` units, `min_width` wide (and taller).
-pub fn layout_size((w, h): (u32, u32), min_width: f32) -> Option<(f32, f32, f32)> {
+/// the pixels a unit; `None` for an empty screen. The screen is [`REFERENCE_HEIGHT`] units
+/// high, or, narrower than 4:3 (5:4), [`LEAST_WIDTH`] wide and taller. (CS2 squeezes its windows
+/// across there, by `ui-scale` on their roots; here they keep their proportions.)
+pub fn layout_size((w, h): (u32, u32)) -> Option<(f32, f32, f32)> {
     if w == 0 || h == 0 {
         return None;
     }
     let (w, h) = (w as f32, h as f32);
-    let scale = h / REFERENCE_HEIGHT;
-    if w / scale >= min_width {
-        return Some((w / scale, REFERENCE_HEIGHT, scale));
-    }
-    let scale = w / min_width;
-    Some((min_width, h / scale, scale))
+    let scale = (h / REFERENCE_HEIGHT).min(w / LEAST_WIDTH);
+    Some((w / scale, h / scale, scale))
+}
+
+/// The pixels a unit on a screen of `size` pixels ([`layout_size`]).
+pub fn unit_scale(size: (u32, u32)) -> f32 {
+    layout_size(size).map_or(1.0, |(_, _, scale)| scale)
 }
 
 /// What documents draw from: the game's archives, fonts and localized text.
@@ -96,9 +124,6 @@ pub struct Document {
     /// The labels code wants the text's places of (the chat's history, to select from); theirs
     /// on the screen come with the frames.
     pub text_labels: Vec<LabelStops>,
-    /// The narrowest the document is laid out, in units ([`layout_size`]): one made for a wide
-    /// screen keeps its width on a narrower one, everything smaller. None by default.
-    pub min_width: f32,
     size: (u32, u32),
     /// Panels code changed since the last drawing ([`Document::touch`]).
     touched: Vec<usize>,
@@ -120,7 +145,21 @@ impl Document {
     /// given.
     pub fn new(tree: Tree, elements: Vec<Option<usize>>) -> Document {
         let n = elements.len();
-        Document { tree, elements, dirty: true, repaint: vec![true; n], moving: vec![false; n], buttons: Vec::new(), text_entry: None, text_labels: Vec::new(), min_width: 0.0, size: (0, 0), touched: Vec::new(), was_moving: Vec::new(), shown: vec![false; n], store: Store::new(n), fresh: true, scenes: HashMap::new() }
+        Document { tree, elements, dirty: true, repaint: vec![true; n], moving: vec![false; n], buttons: Vec::new(), text_entry: None, text_labels: Vec::new(), size: (0, 0), touched: Vec::new(), was_moving: Vec::new(), shown: vec![false; n], store: Store::new(n), fresh: true, scenes: HashMap::new() }
+    }
+
+    /// The document is for a screen of `size` pixels: its root takes the class of the screen's
+    /// shape ([`SHAPES`]). Whether that is another size.
+    fn resize(&mut self, size: (u32, u32)) -> bool {
+        if self.size == size {
+            return false;
+        }
+        self.size = size;
+        let shape = shape(size);
+        for (class, _) in SHAPES {
+            self.tree.set_class(0, class, class == shape);
+        }
+        true
     }
 
     /// Panel `i` changed (its text, its image, its state): it is drawn again where it is.
@@ -313,7 +352,7 @@ impl Panorama {
     pub fn build(&self, root: &Node, styles: &[&str], css: &str, elements: &[&str]) -> Document {
         let mut defines = HashMap::new();
         let mut sheets: Vec<StyleSheet> = styles.iter().filter_map(|s| self.sheet(s, &mut defines).map(|sheet| StyleSheet { name: (*s).to_owned(), ..sheet }).map_err(|e| log::warn!("Panorama style {s}: {e}")).ok()).collect();
-        sheets.push(StyleSheet { name: "code".to_owned(), ..css::parse(css, &mut defines) });
+        sheets.push(StyleSheet { name: OWN_STYLES.to_owned(), ..css::parse(css, &mut defines) });
         let mut tree = Tree::new(root, &sheets, HashMap::new());
         tree.plural = self.plural;
         let elements = elements.iter().map(|id| tree.find(0, id)).collect();
@@ -348,8 +387,8 @@ impl Panorama {
     /// code to load (a panel
     /// code makes loading another file's snippet: `avatar.vxml`'s `AvatarParty`). Each layout's
     /// style sheets style its own panels only, as Panorama scopes them (a money panel in the buy
-    /// menu takes none of the buy menu's rules).
-    pub fn document(&self, layout: &str, elements: &[(&str, &str)], snippet_layouts: &[&str]) -> Result<Document> {
+    /// menu takes none of the buy menu's rules); `css`, code's own rules, styles any.
+    pub fn document(&self, layout: &str, elements: &[(&str, &str)], snippet_layouts: &[&str], css: &str) -> Result<Document> {
         let hud = layout::load(&self.vpk, layout)?;
         let mut styles = hud.styles.clone();
         let mut snippets: HashMap<String, Node> = scoped_snippets(hud.snippets, &hud.styles);
@@ -376,12 +415,13 @@ impl Panorama {
         // `@define`s carry from one sheet to the ones after it.
         let mut defines = HashMap::new();
         let mut seen = HashSet::new();
-        let sheets: Vec<StyleSheet> = styles
+        let mut sheets: Vec<StyleSheet> = styles
             .iter()
             .map(|s| resource_path(s))
             .filter(|s| seen.insert(s.clone()))
             .filter_map(|s| self.sheet(&s, &mut defines).map(|sheet| StyleSheet { name: s.clone(), ..sheet }).map_err(|e| log::warn!("Panorama style {s}: {e}")).ok())
             .collect();
+        sheets.push(StyleSheet { name: OWN_STYLES.to_owned(), ..css::parse(css, &mut defines) });
         let mut tree = Tree::new(&root, &sheets, snippets);
         tree.plural = self.plural;
         let elements: Vec<Option<usize>> = elements.iter().map(|(kind, _)| tree.panels.iter().position(|p| p.kind == *kind)).collect();
@@ -440,13 +480,12 @@ impl Panorama {
     /// something in it changed — a panel's style, its place, its content, a running transition
     /// or animation, a video it shows — (all of them when the size changed).
     pub fn render(&mut self, screen: &mut Document, screen_w: u32, screen_h: u32, now: f64) -> Option<Drawn> {
-        let resized = screen.size != (screen_w, screen_h);
+        let resized = screen.resize((screen_w, screen_h));
         if !screen.busy() && !resized {
             return None;
         }
         let mut styled = screen.tree.restyle(now);
         screen.dirty = false;
-        screen.size = (screen_w, screen_h);
         let mut moving = screen.tree.animate(now);
         // A video shown plays on: its panel moves while it can be seen; so does a particle scene.
         self.images.set_time(now);
@@ -470,7 +509,7 @@ impl Panorama {
         let forced: Vec<bool> = (0..screen.elements.len()).map(|k| resized || reset || screen.repaint[k]).collect();
         screen.moving = now_moving;
         screen.repaint.iter_mut().for_each(|r| *r = false);
-        let Some((layout_w, layout_h, scale)) = layout_size((screen_w, screen_h), screen.min_width) else {
+        let Some((layout_w, layout_h, scale)) = layout_size((screen_w, screen_h)) else {
             let canvases = (0..screen.elements.len()).map(|k| (k, None)).collect();
             for k in 0..screen.elements.len() {
                 screen.store.finish_element(k, false);
@@ -719,9 +758,9 @@ fn resource_path(name: &str) -> String {
 }
 
 /// Marks a layout's (or snippet's) root with the style sheets its layout includes
-/// ([`tree::STYLES_ATTR`]), which style it and the panels under it.
+/// ([`tree::STYLES_ATTR`]), which with code's own rules style it and the panels under it.
 fn scope(root: &mut Node, styles: &[String]) {
-    let list: Vec<String> = styles.iter().map(|s| resource_path(s)).collect();
+    let list: Vec<String> = styles.iter().map(|s| resource_path(s)).chain([OWN_STYLES.to_owned()]).collect();
     root.attrs.push((tree::STYLES_ATTR.to_owned(), list.join("|")));
 }
 
@@ -809,11 +848,35 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_screen_keeps_a_documents_least_width() {
-        assert_eq!(layout_size((1920, 1080), 1600.0), Some((1920.0, 1080.0, 1.0)), "16:9 by its height");
-        assert_eq!(layout_size((2560, 1080), 1600.0), Some((2560.0, 1080.0, 1.0)), "wider too");
-        assert_eq!(layout_size((1440, 1080), 1600.0), Some((1600.0, 1200.0, 0.9)), "4:3 as wide as asked, taller");
-        assert_eq!(layout_size((1440, 1080), 0.0), Some((1440.0, 1080.0, 1.0)), "no least width: by its height");
-        assert_eq!(layout_size((0, 1080), 1600.0), None);
+    fn a_document_is_laid_out_by_the_screens_height_and_no_narrower_than_4_3() {
+        assert_eq!(layout_size((1920, 1080)), Some((1920.0, 1080.0, 1.0)));
+        assert_eq!(layout_size((2560, 1080)), Some((2560.0, 1080.0, 1.0)));
+        // Every 4:3 mode the same, to less than a rounding a wrapping row allows.
+        for (w, h) in [(640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 960), (1400, 1050), (1600, 1200)] {
+            let (width, height, scale) = layout_size((w, h)).unwrap();
+            assert!((width - 1440.0).abs() < 0.005 && (height - 1080.0).abs() < 0.005 && (scale - h as f32 / 1080.0).abs() < 1e-6, "{w} x {h}: {width} x {height}");
+        }
+        assert_eq!(layout_size((1280, 1024)), Some((1440.0, 1152.0, 1280.0 / 1440.0)), "5:4 as wide as 4:3, taller");
+        assert_eq!(layout_size((0, 1080)), None);
+    }
+
+    #[test]
+    fn a_documents_root_has_the_class_of_the_nearest_shape_and_its_rules_apply() {
+        for (size, class) in [((640, 480), "4x3"), ((1280, 1024), "4x3"), ((2160, 1440), "16x10"), ((1680, 1050), "16x10"), ((1366, 768), "16x9"), ((2560, 1440), "16x9"), ((4096, 2160), "16x9"), ((3440, 1440), "21x9"), ((5120, 1440), "21x9")] {
+            assert_eq!(shape(size), format!("AspectRatio{class}"), "{size:?}");
+        }
+        let sheet = css::parse(".box { width: 400px; } .AspectRatio4x3 .box { width: 300px; }", &mut HashMap::new());
+        let node = |class: &str, children| Node { kind: "Panel".to_owned(), attrs: vec![("class".to_owned(), class.to_owned())], children };
+        let mut d = Document::new(Tree::new(&node("window", vec![node("box", Vec::new())]), &[sheet], HashMap::new()), vec![Some(0)]);
+        let mut width = |size| {
+            let resized = d.resize(size);
+            d.tree.restyle(0.0);
+            d.tree.animate(0.0);
+            (resized, d.tree.panels[1].style.width, d.tree.panels[0].classes.clone())
+        };
+        let px = |v| style::Size::Len(style::Len::Px(v));
+        assert_eq!(width((1920, 1080)), (true, px(400.0), vec!["window".to_owned(), "AspectRatio16x9".to_owned()]));
+        assert_eq!(width((1024, 768)), (true, px(300.0), vec!["window".to_owned(), "AspectRatio4x3".to_owned()]), "one shape's class at a time");
+        assert_eq!(width((1024, 768)), (false, px(300.0), vec!["window".to_owned(), "AspectRatio4x3".to_owned()]));
     }
 }

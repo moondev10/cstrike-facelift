@@ -12,6 +12,9 @@ pub struct Material {
     pub ints: Vec<(String, i64)>,
     pub floats: Vec<(String, f32)>,
     pub vectors: Vec<(String, [f32; 4])>,
+    /// The parameters worked out as the material is drawn, from attributes of what it is drawn on
+    /// (their expressions are not kept: each has its value without any among the others).
+    pub dynamic: Vec<String>,
     /// String attributes (`composite_inputs`, …).
     pub strings: Vec<(String, String)>,
     /// Number attributes (`left` on a left glove).
@@ -36,6 +39,7 @@ impl Material {
             ints: pairs("m_intParams", "m_nValue").into_iter().filter_map(|(k, v)| Some((k, v.as_i64()?))).collect(),
             floats: pairs("m_floatParams", "m_flValue").into_iter().filter_map(|(k, v)| Some((k, v.as_f64()? as f32))).collect(),
             vectors: pairs("m_vectorParams", "m_value").into_iter().map(|(k, v)| (k, vec4(&v))).collect(),
+            dynamic: data.array("m_dynamicParams").iter().filter_map(|p| Some(p.str("m_name")?.to_owned())).collect(),
             strings: pairs("m_stringAttributes", "m_value").into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_owned()))).collect(),
             int_attributes: pairs("m_intAttributes", "m_nValue").into_iter().filter_map(|(k, v)| Some((k, v.as_i64()?))).collect(),
             float_attributes: pairs("m_floatAttributes", "m_flValue").into_iter().filter_map(|(k, v)| Some((k, v.as_f64()? as f32))).collect(),

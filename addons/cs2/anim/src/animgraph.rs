@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use cs2_assets::nmgraph::{Easing, FloatComparison, FloatOperator, Graph, GraphEventType, Id, LayerMode, Node, ParameterType, TimeComparison, rules, transition as opt};
-use cs2_assets::{Clip, Skeleton, Transform, Vpk, read_resource};
+use cs2_assets::{Clip, ClipAttribute, Skeleton, Transform, Vpk, read_resource};
+use glam::Vec3;
 
 use crate::rig::{self, Locals, Rig};
 
@@ -215,7 +216,8 @@ fn synchronized_duration(d0: f32, d1: f32, n0: i32, n1: i32, lcm: i32, w: f32) -
 // ------------------------------------------------------------------------------------------
 // Loaded graphs and clips.
 
-/// A clip as a graph plays it: the clip, its sync track, its ID events and its sounds.
+/// A clip as a graph plays it: the clip, its sync track, its ID events, its sounds and its
+/// material attributes.
 pub struct GraphClip {
     pub clip: Clip,
     sync: SyncTrack,
@@ -223,6 +225,7 @@ pub struct GraphClip {
     events: Vec<(Id, f32, f32)>,
     /// Sound events: the name and the start (a fraction of the clip), by start.
     sounds: Vec<(Id, f32)>,
+    attributes: Vec<(Id, ClipAttribute)>,
 }
 
 impl GraphClip {
@@ -266,10 +269,28 @@ impl Library {
                 let sync = SyncTrack::from_clip(&clip, 0);
                 let events = clip.events.iter().map(|e| (Id::from(e.id.as_str()), e.start, e.start + e.duration)).collect();
                 let sounds = clip.sounds.iter().map(|s| (Id::from(s.name.as_str()), s.start)).collect();
-                Some(Arc::new(GraphClip { clip, sync, events, sounds }))
+                let attributes = clip.attributes.iter().map(|a| (Id::from(a.name.as_str()), a.clone())).collect();
+                Some(Arc::new(GraphClip { clip, sync, events, sounds, attributes }))
             })
             .clone()?;
         (clip.clip.skeleton == skeleton).then_some(clip)
+    }
+
+    /// Reads the clips `graph` names.
+    fn read_clips(&mut self, vpk: &Vpk, graph: &Graph) {
+        for path in graph.resources.iter().filter(|r| r.ends_with(".vnmclip")) {
+            self.clip(vpk, path, &graph.skeleton);
+        }
+    }
+
+    /// Reads the clips `graph` names, the graphs it refers to and theirs.
+    fn read_whole(&mut self, vpk: &Vpk, graph: &Graph) {
+        self.read_clips(vpk, graph);
+        for &slot in &graph.referenced_graphs {
+            if let Some(referenced) = graph.resource(Some(slot)).and_then(|path| self.graph(vpk, path)) {
+                self.read_whole(vpk, &referenced);
+            }
+        }
     }
 }
 
@@ -285,6 +306,7 @@ pub enum Val {
     Mask(Option<Arc<Mask>>),
     /// A bone target (the bone's name).
     Target(Option<Id>),
+    Vector(Vec3),
 }
 
 impl Val {
@@ -302,6 +324,9 @@ impl Val {
     }
     fn target(&self) -> Option<Id> {
         if let Val::Target(t) = self { t.clone() } else { None }
+    }
+    fn vector(&self) -> Vec3 {
+        if let Val::Vector(v) = self { *v } else { Vec3::ZERO }
     }
 }
 
@@ -333,13 +358,22 @@ enum GraphEvent {
     Generic,
 }
 
+/// What an event sampled is: one of the graph's or of a clip's by its ID, which the graph's
+/// conditions look for; or what they do not see, by its name: a clip's sound, or a material
+/// attribute and the value the clip gives it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Event,
+    Sound,
+    Attribute(f32),
+}
+
 #[derive(Debug, Clone)]
 struct Sampled {
     id: Id,
-    /// `None`: a clip's ID event or sound.
+    /// `None`: a clip's.
     graph: Option<GraphEvent>,
-    /// A clip's sound event (the ID is its name), which no condition and no ID-event reader sees.
-    sound: bool,
+    kind: Kind,
     active: bool,
     ignored: bool,
     weight: f32,
@@ -510,7 +544,7 @@ impl Ctx<'_> {
     }
 
     fn graph_event(&mut self, id: &Id, kind: GraphEvent) {
-        self.events.push(Sampled { id: id.clone(), graph: Some(kind), sound: false, active: self.active, ignored: false, weight: 1.0, through: 1.0 });
+        self.events.push(Sampled { id: id.clone(), graph: Some(kind), kind: Kind::Event, active: self.active, ignored: false, weight: 1.0, through: 1.0 });
     }
 
     /// `BlendEventRanges`: the source's events weighed down, the target's up.
@@ -581,7 +615,7 @@ enum State {
     /// a transition and its events of the last update.
     Entered { elapsed: f32, first: bool, phase: Phase, events: Range },
     Transition(Box<TransitionState>),
-    /// A two-bone IK's weight, eased in and out.
+    /// A two-bone IK's or a look's weight, eased in and out.
     Ik { weight: f32 },
 }
 
@@ -633,7 +667,7 @@ impl Instance {
             (Node::State { child: Some(c), .. }, _) => self.sync(*c),
             (_, State::Transition(t)) => &t.sync,
             (Node::LayerBlend { base, .. }, _) => self.sync(*base),
-            (Node::Scale { child, .. } | Node::SpeedScale { child, .. } | Node::TwoBoneIk { child, .. } | Node::SnapWeapon { child, .. }, _) => self.sync(*child),
+            (Node::Scale { child, .. } | Node::SpeedScale { child, .. } | Node::TwoBoneIk { child, .. } | Node::ChainLookat { child, .. } | Node::SnapWeapon { child, .. }, _) => self.sync(*child),
             (Node::ReferencedGraph { graph: Some(g), fallback }, _) => match self.referenced.get(*g).and_then(Option::as_ref) {
                 Some(child) => child.sync(child.graph.root),
                 None => fallback.map_or(&*DEFAULT_TRACK, |f| self.sync(f)),
@@ -691,6 +725,7 @@ impl Instance {
                     (None, ParameterType::Bool) => Val::Bool(false),
                     (None, ParameterType::Float) => Val::Float(0.0),
                     (None, ParameterType::Id) => Val::Id(EMPTY.clone()),
+                    (None, ParameterType::Vector) => Val::Vector(Vec3::ZERO),
                 }
             }
             Node::ConstId(id) => Val::Id(id.clone()),
@@ -748,6 +783,10 @@ impl Instance {
                 let (node, constant) = if self.value(*switch, ctx).bool() { (*if_true, true_value) } else { (*if_false, false_value) };
                 Val::Id(node.map_or_else(|| constant.clone(), |n| self.value(n, ctx).id()))
             }
+            Node::IdToFloat { input, ids, values, default } => {
+                let id = self.value(*input, ctx).id();
+                Val::Float(ids.iter().position(|i| **i == *id).and_then(|i| values.get(i)).copied().unwrap_or(*default))
+            }
             Node::CurrentSyncEventId { source_state } => {
                 let track = self.sync(*source_state);
                 let time = track.time(self.times[*source_state].current);
@@ -758,7 +797,7 @@ impl Instance {
                 let graph = r & (rules::SEARCH_BOTH | rules::SEARCH_ONLY_GRAPH_EVENTS) != 0;
                 let mut found = vec![false; ids.len()];
                 for e in ctx.events.iter() {
-                    if e.sound || e.ignored || (r & rules::IGNORE_INACTIVE_EVENTS != 0 && !e.active) || (e.graph.is_none() && !anim) || (e.graph.is_some() && !graph) {
+                    if e.kind != Kind::Event || e.ignored || (r & rules::IGNORE_INACTIVE_EVENTS != 0 && !e.active) || (e.graph.is_none() && !anim) || (e.graph.is_some() && !graph) {
                         continue;
                     }
                     if let Some(i) = ids.iter().position(|i| **i == *e.id) {
@@ -898,7 +937,7 @@ impl Instance {
                 }
                 self.select(idx, picked.or(*fallback), ctx, at);
             }
-            Node::TwoBoneIk { child, enabled, .. } => {
+            Node::TwoBoneIk { child, enabled, .. } | Node::ChainLookat { child, enabled, .. } => {
                 self.initialize(*child, ctx, at);
                 self.copy_time(idx, *child);
                 let on = enabled.is_none_or(|e| self.value(e, ctx).bool());
@@ -1012,7 +1051,7 @@ impl Instance {
                     self.shutdown(l.input, ctx);
                 }
             }
-            (Node::Scale { child, .. } | Node::SpeedScale { child, .. } | Node::TwoBoneIk { child, .. } | Node::SnapWeapon { child, .. }, _) => self.shutdown(*child, ctx),
+            (Node::Scale { child, .. } | Node::SpeedScale { child, .. } | Node::TwoBoneIk { child, .. } | Node::ChainLookat { child, .. } | Node::SnapWeapon { child, .. }, _) => self.shutdown(*child, ctx),
             (Node::ReferencedGraph { graph: Some(gi), fallback }, _) => match self.referenced.get_mut(*gi).and_then(Option::as_mut) {
                 Some(child) => {
                     let root = child.graph.root;
@@ -1040,6 +1079,16 @@ impl Instance {
     }
 
     // ---- update ---------------------------------------------------------------------------
+
+    /// How far in node `idx` is, stepped on: over `blend_time` seconds in while `enabled` (or
+    /// nothing says), out while not.
+    fn eased(&mut self, idx: usize, ctx: &mut Ctx, enabled: Option<usize>, blend_time: f32) -> f32 {
+        let on = enabled.is_none_or(|e| self.value(e, ctx).bool());
+        let step = if blend_time > 0.0 { ctx.dt / blend_time } else { 1.0 };
+        let State::Ik { weight } = &mut self.states[idx] else { return 0.0 };
+        *weight = if on { (*weight + step).min(1.0) } else { (*weight - step).max(0.0) };
+        *weight
+    }
 
     fn update(&mut self, idx: usize, ctx: &mut Ctx, range: Option<SyncRange>) -> PoseOut {
         let g = self.graph.clone();
@@ -1102,7 +1151,7 @@ impl Instance {
                 // IK off, or the weapon is a grenade, the health shot or a knife other than the
                 // Shadow Daggers; the Molotov's and the Shadow Daggers' own placing of their
                 // second part (`lighter`, `weapon_l`) is left out [INFERENCE: not decompiled].
-                let off_events = ctx.events.iter().any(|e| !e.sound && e.graph.is_none() && matches!(&*e.id, "WPN_DISABLE_LEFT_HAND_IK" | "WPN_DISABLE_HAND_IK"));
+                let off_events = ctx.events.iter().any(|e| e.kind == Kind::Event && e.graph.is_none() && matches!(&*e.id, "WPN_DISABLE_LEFT_HAND_IK" | "WPN_DISABLE_HAND_IK"));
                 let kind = weapon_type.map(|n| self.value(n, ctx).id()).unwrap_or_else(|| EMPTY.clone());
                 let group = category.map(|n| self.value(n, ctx).id()).unwrap_or_else(|| EMPTY.clone());
                 let mut left_hand = !(flashed.is_some_and(|n| self.value(n, ctx).float() > 0.0) || off_events);
@@ -1118,20 +1167,24 @@ impl Instance {
             Node::TwoBoneIk { child, effector, target, enabled, blend_time } => {
                 let mut out = self.update(*child, ctx, range);
                 self.copy_time(idx, *child);
-                let on = enabled.is_none_or(|e| self.value(e, ctx).bool());
-                let step = if *blend_time > 0.0 { ctx.dt / blend_time } else { 1.0 };
-                let weight = match &mut self.states[idx] {
-                    State::Ik { weight } => {
-                        *weight = if on { (*weight + step).min(1.0) } else { (*weight - step).max(0.0) };
-                        *weight
-                    }
-                    _ => 0.0,
-                };
+                let weight = self.eased(idx, ctx, *enabled, *blend_time);
                 if weight > 0.0
                     && let (Some(pose), Some(bone)) = (out.pose.as_mut(), self.value(*target, ctx).target())
                     && let (Some(e), Some(t)) = (ctx.rig.arms.bone(effector), ctx.rig.arms.bone(&bone))
                 {
                     rig::two_bone_ik(&ctx.rig.arms, &mut pose.arms, e, t, weight);
+                }
+                out
+            }
+            Node::ChainLookat { child, effector, forward, target, enabled, blend_time, shares } => {
+                let mut out = self.update(*child, ctx, range);
+                self.copy_time(idx, *child);
+                let weight = self.eased(idx, ctx, *enabled, *blend_time);
+                if weight > 0.0
+                    && let (Some(pose), Some(bone)) = (out.pose.as_mut(), ctx.rig.arms.bone(effector))
+                {
+                    let target = self.value(*target, ctx).vector();
+                    rig::chain_lookat(&ctx.rig.arms, &mut pose.arms, bone, Vec3::from(*forward), target, shares, weight);
                 }
                 out
             }
@@ -1233,7 +1286,12 @@ impl Instance {
         }
         for (name, at) in &clip.sounds {
             if sound_passed(*at, (from, to), looped) {
-                ctx.events.push(Sampled { id: name.clone(), graph: None, sound: true, active: ctx.active, ignored: false, weight: 1.0, through: 1.0 });
+                ctx.events.push(Sampled { id: name.clone(), graph: None, kind: Kind::Sound, active: ctx.active, ignored: false, weight: 1.0, through: 1.0 });
+            }
+        }
+        for (name, attribute) in &clip.attributes {
+            if let Some(value) = attribute.at(to) {
+                ctx.events.push(Sampled { id: name.clone(), graph: None, kind: Kind::Attribute(value), active: ctx.active, ignored: false, weight: 1.0, through: 1.0 });
             }
         }
         for id in graph_events {
@@ -1256,7 +1314,7 @@ impl Instance {
             }
             if from <= *end && *start <= to && (trailing || *start != to) {
                 let through = if end > start { ((to - start) / (end - start)).clamp(0.0, 1.0) } else { 1.0 };
-                ctx.events.push(Sampled { id: id.clone(), graph: None, sound: false, active: ctx.active, ignored: false, weight: 1.0, through });
+                ctx.events.push(Sampled { id: id.clone(), graph: None, kind: Kind::Event, active: ctx.active, ignored: false, weight: 1.0, through });
             }
         }
     }
@@ -1824,7 +1882,8 @@ impl Instance {
                     self.describe(s.state, out);
                 }
             }
-            (Node::State { child: Some(c), .. }, _) | (Node::Scale { child: c, .. } | Node::SpeedScale { child: c, .. } | Node::TwoBoneIk { child: c, .. } | Node::SnapWeapon { child: c, .. }, _) => self.describe(*c, out),
+            (Node::State { child: Some(c), .. }, _)
+            | (Node::Scale { child: c, .. } | Node::SpeedScale { child: c, .. } | Node::TwoBoneIk { child: c, .. } | Node::ChainLookat { child: c, .. } | Node::SnapWeapon { child: c, .. }, _) => self.describe(*c, out),
             (Node::LayerBlend { base, .. }, _) => self.describe(*base, out),
             (_, State::Selector { selected: Some(s) }) => self.describe(*s, out),
             (Node::ReferencedGraph { graph: Some(g), .. }, _) => {
@@ -1865,6 +1924,22 @@ impl Player {
         self.root.update(root, &mut ctx, None).pose
     }
 
+    /// Reads into `lib` what the graph may play from here on: its own clips, and all of the
+    /// graphs it has picked (the weapon's; the rest it refers to are the other weapons').
+    pub fn read_ahead(&self, lib: &mut Library, vpk: &Vpk) {
+        lib.read_clips(vpk, &self.root.graph);
+        for picked in self.root.referenced.iter().flatten() {
+            lib.read_whole(vpk, &picked.graph);
+        }
+    }
+
+    /// The seconds till what plays is over (its base layer's clip; a looped one's lap), for one
+    /// who starts the next action then.
+    pub fn left(&self) -> f32 {
+        let t = self.root.times[self.root.graph.root];
+        ((1.0 - t.current) * t.duration).max(0.0)
+    }
+
     /// The states and transitions playing, for the logs.
     pub fn describe(&self) -> String {
         let mut out = String::new();
@@ -1875,12 +1950,19 @@ impl Player {
     /// The playing branch's clip and graph events of the last update, with how far through
     /// each it got.
     pub fn events(&self) -> impl Iterator<Item = (&str, f32)> {
-        self.events.iter().filter(|e| !e.sound && e.active && !e.ignored).map(|e| (&*e.id, e.through))
+        self.events.iter().filter(|e| e.kind == Kind::Event && e.active && !e.ignored).map(|e| (&*e.id, e.through))
+    }
+
+    /// The value the clip playing (of several, the one that weighs most) gives material
+    /// attribute `name` where the last update left it; `None` where none gives it one.
+    pub fn attribute(&self, name: &str) -> Option<f32> {
+        let given = self.events.iter().filter(|e| e.active && !e.ignored && *e.id == *name).filter_map(|e| if let Kind::Attribute(value) = e.kind { Some((e.weight, value)) } else { None });
+        given.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, value)| value)
     }
 
     /// The playing branch's clip sounds the last update passed the start of, each name once.
     pub fn sounds(&self) -> impl Iterator<Item = &str> {
-        let heard = |e: &Sampled| e.sound && e.active && !e.ignored;
+        let heard = |e: &Sampled| e.kind == Kind::Sound && e.active && !e.ignored;
         self.events.iter().enumerate().filter(move |&(i, e)| heard(e) && !self.events[..i].iter().any(|p| heard(p) && p.id == e.id)).map(|(_, e)| &*e.id)
     }
 

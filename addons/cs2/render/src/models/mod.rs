@@ -9,24 +9,26 @@
 pub mod composite;
 pub mod compositor;
 mod glow;
+mod tint;
 
 pub use glow::{GlowDraw, MAX_GLOWING};
+pub use tint::{MAX_TINTED, TintDraw, TintKind, TintLook};
 
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use cs2_assets::cloth::Cloth;
 use cs2_assets::constraint::Constraint;
-use cs2_assets::mesh::{Attachment, Bone};
+use cs2_assets::mesh::{Attachment, Bone, StickerSlot};
 use cs2_assets::{Material, Model, Vpk, read_resource};
 use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
 use self::composite::{Bag, Prop, Tex};
 use self::compositor::Compositor;
-use crate::Draw;
 use crate::shadows::{self, Shadows};
 use crate::vfx::textures::Textures;
+use crate::{Draw, in_view};
 
 /// A box something hung from a model stays out of (a charm): its frame in the world and half
 /// its size.
@@ -35,6 +37,9 @@ pub struct Collider {
     pub frame: Mat4,
     pub half_size: Vec3,
 }
+
+/// A pipeline per program ([`WEAPON`], [`CHARACTER`], [`CUT`]).
+type Programs = [wgpu::RenderPipeline; 3];
 
 /// Skinning matrices per model (`model_core.wgsl`'s `bones`).
 const MAX_BONES: usize = 128;
@@ -86,7 +91,7 @@ const POSED: [wgpu::VertexAttribute; 3] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: std::mem::offset_of!(Vertex, weights) as u64, shader_location: 5 },
 ];
 
-/// The uniform's head; the skinning matrices follow it.
+/// The uniform's head (`model_core.wgsl`'s `Frame`); the skinning matrices follow it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FrameUniform {
@@ -113,6 +118,21 @@ struct MaterialUniform {
     tint: [f32; 4],
     pearl: [f32; 4],
     iridescence: [f32; 4],
+    glow: [f32; 4],
+    detail: Detail,
+    /// 1 in the first: its glow goes by [`Shown::light`].
+    shown: [f32; 4],
+}
+
+/// csgo_weapon's detail texture as a material has it: `g_fDetailBlendFactor` (0: none),
+/// `g_bMaskDetailTextureByTintMask`, `g_nDetailBlendMode`; `g_vDetailTexCoordXform`;
+/// `g_vDetailTexCoordOffset`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct Detail {
+    blend: [f32; 4],
+    xform: [f32; 4],
+    offset: [f32; 4],
 }
 
 /// `character.wgsl`'s `Material` (each field's variables there).
@@ -131,9 +151,16 @@ struct CharacterUniform {
     modes: [u32; 4],
 }
 
-/// The CS2 model shaders drawn, each its own pipeline (`Pipeline::programs`).
+/// `character.wgsl`'s mode of a draw whose cloth folds into itself ([`cs2_assets::mesh::Draw::folds`]).
+const FOLDS: u32 = 2048;
+
+/// The CS2 model shaders drawn, each its own pipeline (`Pipeline::programs`); csgo_weapon with
+/// its S_ALPHA_TEST apart, as what may leave a pixel out costs every pixel its early depth
+/// test (the knives' StatTrak digits alone: their cut-out quads take no part in the depth
+/// prepasses and the shadows).
 const WEAPON: usize = 0;
 const CHARACTER: usize = 1;
+const CUT: usize = 2;
 
 /// CS2's weather on a model, as csgo_weapon takes it: its exposure to the sky's rain
 /// (`g_flRainExposureToSkyWetness`, 0–1), its rain timer (`g_flRainExposureLocalTimer`,
@@ -151,7 +178,7 @@ pub struct Weather {
 
 /// `weapon.wgsl`'s `StickerSlot`.
 #[repr(C)]
-#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 struct StickerSlotUniform {
     place: [f32; 4],
     wear: [f32; 4],
@@ -205,21 +232,37 @@ impl StickerConstants {
     }
 }
 
-/// A sticker to put on a gun: its slot, how scraped it is, its material and the constants its
+/// Where a sticker goes: how far it is moved from its slot's place, on the gun's second UV
+/// set, how far it is turned (degrees), and how scraped it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StickerPose {
+    pub moved: [f32; 2],
+    pub turned: f32,
+    pub wear: f32,
+}
+
+/// A sticker to put on a gun: its slot, where it goes there, its material and the constants its
 /// shader gives it.
 pub struct StickerDraw {
     pub slot: usize,
-    pub wear: f32,
+    pub pose: StickerPose,
     pub material: Material,
     pub constants: StickerConstants,
 }
 
-/// A sticker in its slot's place on the gun's second UV set (offset, scale, rotation in turns,
-/// from the model's sticker markup for the mesh drawn), and that mesh.
+/// A sticker in its slot on the gun (the model's sticker markup for the mesh drawn).
 struct PlacedSticker<'a> {
     sticker: &'a StickerDraw,
-    place: [f32; 4],
-    mesh: &'a str,
+    slot: &'a StickerSlot,
+}
+
+/// The stickers on a model: what its draws bind, and the parameters in it, each slot's as last
+/// made with the slot's markup, to move the sticker by ([`GpuModel::move_stickers`]).
+#[derive(Debug)]
+struct Stickers {
+    group: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    slots: Vec<(usize, StickerSlot, StickerSlotUniform)>,
 }
 
 /// What loading needs: the device, CS2's archives, the texture cache and the compositor.
@@ -236,13 +279,13 @@ pub struct Loader<'a> {
 pub type Replace<'a> = dyn FnMut(&mut Loader, &Material) -> Option<Bag> + 'a;
 
 pub struct Pipeline {
-    /// Each CS2 model shader's pipeline ([`WEAPON`], [`CHARACTER`]).
-    programs: [wgpu::RenderPipeline; 2],
+    /// Each CS2 model shader's pipeline.
+    programs: Programs,
     /// The same writing depth alone, where it is past what is there ([`Pipeline::legs`]).
-    depth_after: [wgpu::RenderPipeline; 2],
+    depth_after: Programs,
     /// A faded model's ([`Pipeline::faded`]): its depth alone where it is nearest, then its
     /// colour blended over what is behind it there.
-    faded: [[wgpu::RenderPipeline; 2]; 2],
+    faded: [Programs; 2],
     /// The CS2 shaders a material's constants are read from.
     shaders: Mutex<crate::vfx::Library>,
     frame_layout: wgpu::BindGroupLayout,
@@ -267,6 +310,8 @@ pub struct Pipeline {
     caster: wgpu::RenderPipeline,
     /// The glows around models ([`Pipeline::glow`]).
     glow: Arc<glow::Glow>,
+    /// Models in one colour over their own drawing ([`Pipeline::tint`]).
+    tint: Arc<tint::Tint>,
 }
 
 fn texture_entry(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
@@ -329,7 +374,9 @@ impl Pipeline {
             bind_group_layouts: &[Some(&frame_layout), Some(&material_layout), Some(&env_layout), Some(&sticker_layout), Some(&shared.shadows.layout)],
             immediate_size: 0,
         });
-        let program = |shader: &wgpu::ShaderModule, write_mask: wgpu::ColorWrites, depth_compare: wgpu::CompareFunction, blend: Option<wgpu::BlendState>, depth_write: bool| {
+        let program = |p: usize, write_mask: wgpu::ColorWrites, depth_compare: wgpu::CompareFunction, blend: Option<wgpu::BlendState>, depth_write: bool| {
+            let shader = if p == CHARACTER { &modules[1] } else { &modules[0] };
+            let constants: &[(&str, f64)] = if p == CUT { &[("alpha_test", 1.0)] } else { &[] };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("cs2 model"),
                 layout: Some(&layout),
@@ -346,7 +393,7 @@ impl Pipeline {
                 fragment: Some(wgpu::FragmentState {
                     module: shader,
                     entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
                     targets: &[Some(wgpu::ColorTargetState { format: color_format, blend, write_mask })],
                 }),
                 primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
@@ -362,12 +409,14 @@ impl Pipeline {
                 cache: None,
             })
         };
-        let programs = [WEAPON, CHARACTER].map(|p| program(&modules[p], wgpu::ColorWrites::ALL, wgpu::CompareFunction::LessEqual, None, true));
+        let programs = [WEAPON, CHARACTER, CUT].map(|p| program(p, wgpu::ColorWrites::ALL, wgpu::CompareFunction::LessEqual, None, true));
         // The legs' depth after they are drawn over the world: no colour, past what is there.
-        let depth_after = [WEAPON, CHARACTER].map(|p| program(&modules[p], wgpu::ColorWrites::empty(), wgpu::CompareFunction::Greater, None, true));
+        // (The legs have nothing cut out.)
+        let [weapon, character] = [WEAPON, CHARACTER].map(|p| program(p, wgpu::ColorWrites::empty(), wgpu::CompareFunction::Greater, None, true));
+        let depth_after = [weapon.clone(), character, weapon];
         let faded = [
-            [WEAPON, CHARACTER].map(|p| program(&modules[p], wgpu::ColorWrites::empty(), wgpu::CompareFunction::LessEqual, None, true)),
-            [WEAPON, CHARACTER].map(|p| program(&modules[p], wgpu::ColorWrites::ALL, wgpu::CompareFunction::LessEqual, Some(wgpu::BlendState::ALPHA_BLENDING), false)),
+            [WEAPON, CHARACTER, CUT].map(|p| program(p, wgpu::ColorWrites::empty(), wgpu::CompareFunction::LessEqual, None, true)),
+            [WEAPON, CHARACTER, CUT].map(|p| program(p, wgpu::ColorWrites::ALL, wgpu::CompareFunction::LessEqual, Some(wgpu::BlendState::ALPHA_BLENDING), false)),
         ];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cs2 material"),
@@ -422,6 +471,7 @@ impl Pipeline {
         let prepass = prepass_pipeline(device, &frame_layout, crate::ssao::DEPTH_FORMAT, 1);
         let scene_prepass = prepass_pipeline(device, &frame_layout, depth_format, samples);
         let glow = Arc::new(glow::Glow::new(device, &frame_layout, color_format, depth_format, samples));
+        let tint = Arc::new(tint::Tint::new(device, &frame_layout, color_format, depth_format, samples));
         Self {
             programs,
             depth_after,
@@ -443,6 +493,7 @@ impl Pipeline {
             shadows: Arc::clone(shared.shadows),
             caster,
             glow,
+            tint,
         }
     }
 
@@ -453,14 +504,19 @@ impl Pipeline {
         GlowDraw::new(device, &self.glow, objects, size)
     }
 
-    /// Uploads `path`'s meshes (the highest LOD, in the default mesh groups with the choice
+    /// `objects` in one colour over their drawing this frame (each a model drawn this frame, its
+    /// uniform as that draw writes it, and its tint), in the frame's pass after them.
+    pub fn tint(&self, device: &wgpu::Device, objects: Vec<(Arc<Instance>, Arc<GpuModel>, TintLook)>) -> TintDraw {
+        TintDraw::new(device, &self.tint, objects)
+    }
+
+    /// Uploads `model`'s meshes (the highest LOD, in the default mesh groups with the choice
     /// named `choice` where the model has one — `firstperson_default`,
     /// `firstperson_hide_default_gloves` — less those named in `hidden`) and their materials;
     /// `material` may replace a draw's textures (a skin). `stickers` go on the draws of their
     /// mesh whose material takes stickers (csgo_weapon's F_STICKERS).
-    pub fn upload(&self, l: &mut Loader, path: &str, choice: &str, hidden: &[&str], material: &mut Replace, stickers: &[StickerDraw]) -> cs2_assets::Result<GpuModel> {
-        let device = l.device;
-        let model = Model::parse(&read_resource(l.vpk, path)?)?;
+    pub fn upload(&self, l: &mut Loader, model: Model, choice: &str, hidden: &[&str], material: &mut Replace, stickers: &[StickerDraw]) -> GpuModel {
+        let (device, path) = (l.device, model.name.as_str());
         let groups = model.mesh_mask(choice);
         let shown = |m: &&cs2_assets::mesh::Mesh| m.lod_mask & 1 != 0 && m.group_mask & groups != 0 && !hidden.contains(&m.name.as_str());
         let (mut vertices, mut indices, mut draws) = (Vec::new(), Vec::new(), Vec::new());
@@ -472,7 +528,7 @@ impl Pipeline {
             .iter()
             .filter_map(|sticker| {
                 let slot = model.sticker_slots.iter().find(|m| m.index as usize == sticker.slot && drawn.contains(&m.mesh.as_str()))?;
-                Some(PlacedSticker { sticker, place: [slot.offset[0], slot.offset[1], slot.scale, slot.rotation], mesh: &slot.mesh })
+                Some(PlacedSticker { sticker, slot })
             })
             .collect();
         for mesh in model.meshes.iter().filter(shown) {
@@ -494,10 +550,10 @@ impl Pipeline {
                 index_starts.push(indices.len() as u32);
                 indices.extend_from_slice(ib);
             }
-            let carries_stickers = placed.iter().any(|s| s.mesh == mesh.name);
+            let carries_stickers = placed.iter().any(|s| s.slot.mesh == mesh.name);
             for d in &mesh.draws {
                 let (Some(&vb), Some(&ib)) = (vertex_starts.get(d.vertex_buffer), index_starts.get(d.index_buffer)) else { continue };
-                let (group, inputs, program, turned) = self.material_group(l, &d.material, material);
+                let (group, inputs, program, turned) = self.material_group(l, &d.material, d.folds, material);
                 walleye = walleye.or(turned);
                 let stickered = carries_stickers && inputs.is_some();
                 if stickered && sticker_inputs.is_none() {
@@ -509,11 +565,12 @@ impl Pipeline {
         if model.bones.len() > MAX_BONES {
             log::warn!("CS2 model {path}: {} bones, only {MAX_BONES} skinned", model.bones.len());
         }
+        let bounds = vertices.iter().map(|v: &Vertex| Vec3::from(v.pos)).fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[lo, hi], p| [lo.min(p), hi.max(p)]);
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(path), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(path), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
         let own = Arc::new(self.instance(device, path));
-        let plain_group = self.sticker_group(l, None, &[]);
-        let sticker_group = sticker_inputs.as_deref().map(|inputs| self.sticker_group(l, Some(inputs), &placed));
+        let plain_group = self.stickers(l, None, &[]).group;
+        let stickers = sticker_inputs.as_deref().map(|inputs| self.stickers(l, Some(inputs), &placed));
         let mut attachments: Vec<Attachment> = Vec::new();
         for a in model.meshes.iter().filter(shown).flat_map(|m| &m.attachments) {
             if !attachments.iter().any(|b| b.name == a.name) {
@@ -526,13 +583,14 @@ impl Pipeline {
         // `eye_target_bone_index` name them to csgo_character).
         let bone = |name: &str| model.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name)).filter(|&b| b < MAX_BONES);
         let eyes = walleye.and_then(|walleye| Some(Eyes { bones: [bone("eyeball_l")?, bone("eyeball_r")?], target: bone("eye_target")?, walleye }));
-        Ok(GpuModel {
+        GpuModel {
             vertices,
             indices,
             draws,
             own,
             plain_group,
-            sticker_group,
+            stickers,
+            bounds,
             bones: model.bones,
             bind,
             constraints: model.constraints,
@@ -540,18 +598,21 @@ impl Pipeline {
             cloth: model.cloth,
             ao,
             eyes,
-        })
+            _textures: l.textures.taken(),
+            _made: l.compositor.shown(),
+        }
     }
 
-    /// The stickers' bind group: the gun's sticker inputs, the slots' parameters and textures
+    /// The stickers as drawn: the gun's sticker inputs, the slots' parameters and textures
     /// (empty slots, and no inputs, draw nothing).
-    fn sticker_group(&self, l: &mut Loader, inputs: Option<&str>, stickers: &[PlacedSticker]) -> wgpu::BindGroup {
+    fn stickers(&self, l: &mut Loader, inputs: Option<&str>, stickers: &[PlacedSticker]) -> Stickers {
         let (device, queue, vpk) = (l.device, l.queue, l.vpk);
         let mut texture = |path: Option<&str>, srgb: bool, fallback: [u8; 4]| path.and_then(|p| l.textures.get(device, queue, vpk, p, srgb)).unwrap_or_else(|| l.textures.solid(device, queue, fallback, srgb));
         let wep_inputs = texture(inputs, false, [0; 4]);
         let scratches_path = stickers.iter().find_map(|s| sticker_texture(&s.sticker.material, "g_tStickerScratches"));
         let scratches = texture(scratches_path, false, [0, 0, 0, 255]);
         let mut slots = [StickerSlotUniform::default(); STICKER_SLOTS];
+        let mut placed = Vec::new();
         let mut views = Vec::with_capacity(STICKER_SLOTS * SLOT_TEXTURES as usize);
         for (slot, uniform) in slots.iter_mut().enumerate() {
             let sticker = stickers.iter().find(|s| s.sticker.slot == slot);
@@ -561,11 +622,12 @@ impl Pipeline {
             views.push(texture(tex("g_tSfxMaskSticker0"), false, [0, 0, 0, 255]));
             views.push(texture(tex("g_tHoloSpectrumSticker0"), true, [128, 128, 128, 255]));
             views.push(texture(tex("g_tGlitterNormalSticker0"), false, [128, 128, 255, 255]));
-            if let Some(s) = sticker.filter(|s| s.place[2] != 0.0) {
+            if let Some(s) = sticker.filter(|s| s.slot.scale != 0.0) {
                 *uniform = slot_uniform(s);
+                placed.push((slot, s.slot.clone(), *uniform));
             }
         }
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 stickers"), contents: bytemuck::cast_slice(&slots), usage: wgpu::BufferUsages::UNIFORM });
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 stickers"), contents: bytemuck::cast_slice(&slots), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         let view = wgpu::BindingResource::TextureView;
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
@@ -575,53 +637,80 @@ impl Pipeline {
             wgpu::BindGroupEntry { binding: 4, resource: view(&scratches) },
         ];
         entries.extend(views.iter().zip(FIRST_SLOT_BINDING..).map(|(v, binding)| wgpu::BindGroupEntry { binding, resource: view(v) }));
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cs2 stickers"), layout: &self.sticker_layout, entries: &entries })
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cs2 stickers"), layout: &self.sticker_layout, entries: &entries });
+        Stickers { group, params, slots: placed }
     }
 
     /// A material's bind group: its textures (CS2's defaults where it names none or they fail
     /// to load) and parameters, as its shader's program takes them; its sticker inputs
     /// (`g_tStickerWepInputs`) when it takes stickers; its program ([`WEAPON`], [`CHARACTER`]);
     /// with eyeballs (`F_EYEBALLS`), how far each turns out (`g_flEyeBallWalleyeL1`, `…R1`,
-    /// degrees).
-    fn material_group(&self, l: &mut Loader, path: &str, replace: &mut Replace) -> (wgpu::BindGroup, Option<String>, usize, Option<[f32; 2]>) {
+    /// degrees). `folds`: [`cs2_assets::mesh::Draw::folds`].
+    fn material_group(&self, l: &mut Loader, path: &str, folds: bool, replace: &mut Replace) -> (wgpu::BindGroup, Option<String>, usize, Option<[f32; 2]>) {
         let material = read_resource(l.vpk, path).and_then(|r| Material::parse(&r)).map_err(|e| log::warn!("CS2 material {path}: {e}")).ok();
         let bag = material.as_ref().map(|m| replace(l, m).unwrap_or_else(|| Bag::from_material(m))).unwrap_or_default();
         let texture = |l: &mut Loader, param: &str, srgb: bool, fallback: [u8; 4]| {
             let (device, queue, vpk) = (l.device, l.queue, l.vpk);
             match bag.get(param) {
                 Some(Prop::Texture(Tex::Resource(p) | Tex::Color(p))) => l.textures.get(device, queue, vpk, p, srgb),
-                Some(Prop::Texture(Tex::Generated(id))) => l.compositor.view(*id, srgb),
+                Some(Prop::Texture(Tex::Generated(id))) => l.compositor.show(*id, srgb),
                 _ => None,
             }
             .unwrap_or_else(|| l.textures.solid(device, queue, fallback, srgb))
         };
-        let program = if bag.shader.starts_with("csgo_character") { CHARACTER } else { WEAPON };
+        // The StatTrak module's digits (S_STATTRAK): lit by themselves, or cut out of theirs.
+        let digits = |feature: &str| bag.int("F_STATTRAK").is_some_and(|v| v != 0) && bag.int(feature).is_some_and(|v| v != 0);
+        let program = if bag.shader.starts_with("csgo_character") {
+            CHARACTER
+        } else if digits("F_ALPHA_TEST") {
+            CUT
+        } else {
+            WEAPON
+        };
         // A flat normal (hemi-octahedral), mid roughness and no metal, no occlusion (csgo_character:
         // roughness in the normal map's B; no metal, no cloth, a full rim mask).
         let color = texture(l, "g_tColor", true, [255; 4]);
         let normal = texture(l, "g_tNormal", false, if program == CHARACTER { [128, 128, 153, 255] } else { [128, 128, 0, 255] });
         let metal = texture(l, "g_tMetalness", false, if program == CHARACTER { [0, 0, 0, 255] } else { [153, 0, 0, 255] });
         let ao = texture(l, "g_tAmbientOcclusion", false, [255; 4]);
-        // csgo_character's skin: no mask, a falloff adding nothing.
-        let sss_mask = texture(l, "g_tSssMask", false, [0; 4]);
-        let falloff = texture(l, "g_tDiffuseFalloff", false, [128, 128, 128, 255]);
-        let aniso = texture(l, "g_tAnisoGloss", false, [153, 153, 0, 255]);
+        // csgo_character's skin: no mask, a falloff adding nothing. csgo_weapon has what of it
+        // lights itself there, its detail texture and where that shows.
+        let detail = material.as_ref().filter(|_| program != CHARACTER).and_then(|m| self.detail(l.vpk, m));
+        let sss_mask = if program == CHARACTER { texture(l, "g_tSssMask", false, [0; 4]) } else { texture(l, "g_tSelfIllumMask", true, [0; 4]) };
+        let (falloff, aniso) = if detail.is_some() {
+            (texture(l, "g_tDetail", true, [255; 4]), texture(l, "g_tTintMask", false, [255; 4]))
+        } else {
+            (texture(l, "g_tDiffuseFalloff", false, [128, 128, 128, 255]), texture(l, "g_tAnisoGloss", false, [153, 153, 0, 255]))
+        };
         // csgo_character's eyeballs: no eyeball without their mask.
         let eye_albedo = texture(l, "g_tEyeAlbedo1", true, [128, 128, 128, 255]);
         let eye_mask = texture(l, "g_tEyeMask1", false, [0; 4]);
         let number = |name: &str| bag.get(name).and_then(Prop::number);
         let tint = number("g_vColorTint").unwrap_or([1.0; 4]);
         let constants = if program == CHARACTER {
-            bytemuck::bytes_of(&self.character_params(l.vpk, material.as_ref(), tint)).to_vec()
+            let mut params = self.character_params(l.vpk, material.as_ref(), tint);
+            if folds {
+                params.modes[0] |= FOLDS;
+            }
+            bytemuck::bytes_of(&params).to_vec()
         } else {
             let remap = number("g_vMetalnessRemapRange").unwrap_or([0.0, 1.0, 0.0, 0.0]);
             let bias = number("g_flMetalnessTransitionBias").map_or(2.0, |v| v[0]);
             let scalar = |name: &str| number(name).map_or(0.0, |v| v[0]);
+            // The bomb's light is as bright as the clip has it: its tint alone here.
+            let led = material.as_ref().filter(|m| m.dynamic.iter().any(|p| p == "g_flSelfIllumScale"));
+            let glow = match led {
+                Some(m) => m.vector("g_vSelfIllumTint").map(|[r, g, b, _]| [r, g, b, scalar("g_flSelfIllumAlbedoFactor")]),
+                None => material.as_ref().filter(|_| digits("F_SELF_ILLUM")).and_then(|m| self.self_illum(l.vpk, m)),
+            };
             bytemuck::bytes_of(&MaterialUniform {
-                metal: [remap[0], remap[1], bias, 0.0],
+                metal: [remap[0], remap[1], bias, scalar("g_flAlphaTestReference")],
                 tint: [tint[0], tint[1], tint[2], 1.0],
                 pearl: [scalar("g_flPearlescentScale"), scalar("bIridescence"), scalar("g_flIridescentScale"), scalar("g_flIridescentStrength")],
                 iridescence: [scalar("g_flIridescentHueShift"), 0.0, 0.0, 0.0],
+                glow: glow.unwrap_or_default(),
+                detail: detail.unwrap_or_default(),
+                shown: [if led.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             })
             .to_vec()
         };
@@ -652,6 +741,25 @@ impl Pipeline {
             [degrees("g_flEyeBallWalleyeL1"), degrees("g_flEyeBallWalleyeR1")]
         });
         (group, inputs, program, walleye)
+    }
+
+    /// csgo_weapon's light of its own (S_SELF_ILLUM) for material `m`: `g_vSelfIllumTintScaled`
+    /// and `g_flSelfIllumAlbedoFactor` as its program gives them.
+    fn self_illum(&self, vpk: &Vpk, m: &Material) -> Option<[f32; 4]> {
+        let shader = self.shaders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shader("csgo_weapon")?;
+        let v = crate::map::environment::Values::new(&shader, m, vpk)?;
+        let [r, g, b, _] = v.four("g_vSelfIllumTintScaled");
+        Some([r, g, b, v.one("g_flSelfIllumAlbedoFactor")])
+    }
+
+    /// The detail texture of csgo_weapon's material `m` (the bomb's code, a charm's print);
+    /// `None` for one without, or with the default's grey.
+    fn detail(&self, vpk: &Vpk, m: &Material) -> Option<Detail> {
+        m.texture("g_tDetail").filter(|t| !t.starts_with("materials/default/"))?;
+        let shader = self.shaders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shader("csgo_weapon")?;
+        let v = crate::map::environment::Values::new(&shader, m, vpk)?;
+        let [x, y, ..] = v.vs4("g_vDetailTexCoordOffset");
+        Some(Detail { blend: [v.one("g_fDetailBlendFactor"), v.one("g_bMaskDetailTextureByTintMask"), v.one("g_nDetailBlendMode"), 0.0], xform: v.vs4("g_vDetailTexCoordXform"), offset: [x, y, 0.0, 0.0] })
     }
 
     /// csgo_character's constants for material `m` (its variables as the shader's programs give
@@ -797,7 +905,7 @@ pub struct GpuDraw {
     group: wgpu::BindGroup,
     /// Its material takes the model's stickers.
     stickered: bool,
-    /// Its material's program ([`WEAPON`], [`CHARACTER`]).
+    /// Its material's program ([`WEAPON`], [`CHARACTER`], [`CUT`]).
     program: usize,
     start: u32,
     count: u32,
@@ -811,10 +919,12 @@ pub struct GpuModel {
     draws: Vec<GpuDraw>,
     /// The uniform of the model drawn once.
     own: Arc<Instance>,
-    /// The sticker group of draws without stickers, and of those with them (when any draw
-    /// takes stickers).
+    /// The sticker group of draws without stickers, and the stickers of those with them (when
+    /// any draw takes stickers).
     plain_group: wgpu::BindGroup,
-    sticker_group: Option<wgpu::BindGroup>,
+    stickers: Option<Stickers>,
+    /// The box its vertices are in as it is bound (mins, maxs).
+    bounds: [Vec3; 2],
     /// The model's skeleton (bind pose), which the skinning matrices are for, its bone
     /// constraints and the attachments of the meshes drawn.
     pub bones: Vec<Bone>,
@@ -828,6 +938,9 @@ pub struct GpuModel {
     ao: Vec<crate::aoproxy::AoLocal>,
     /// Its eyeballs, when a material of it draws them.
     eyes: Option<Eyes>,
+    /// The textures its materials read, held for the caches they are shared through.
+    _textures: Vec<crate::vfx::textures::Held>,
+    _made: Vec<Arc<compositor::Made>>,
 }
 
 /// A model's eyeballs as csgo_character draws them (`S_EYEBALLS`): the left and the right
@@ -970,6 +1083,12 @@ pub fn bind_pose(bones: &[Bone]) -> Vec<Mat4> {
 }
 
 impl GpuModel {
+    /// Whether the model in its bind pose, placed by `transform`, may show in the view
+    /// `view_proj`.
+    pub fn in_view(&self, view_proj: Mat4, transform: Mat4) -> bool {
+        in_view(view_proj * transform, self.bounds)
+    }
+
     /// Its AO proxies placed for skinning matrices `palette` (one per bone, its bind pose into
     /// the world; a bone past them stays at its bind pose under `root`) and the model's own place
     /// `root` (the proxies on no bone); `None` without any.
@@ -1020,9 +1139,10 @@ impl GpuModel {
         let mean = light.around.iter().fold([0.0; 3], |s, c| [s[0] + c[0] / 6.0, s[1] + c[1] / 6.0, s[2] + c[2] / 6.0]);
         let level = (0..3).map(|k| (mean[k] + light.sun[k]) * [0.2126, 0.7152, 0.0722][k]).sum::<f32>();
         let handedness = if at.transform.determinant() < 0.0 { -1.0 } else { 1.0 };
+        // (About the camera, as `Frame` says.)
         let head = FrameUniform {
-            view_proj: at.view_proj.to_cols_array_2d(),
-            model: at.transform.to_cols_array_2d(),
+            view_proj: (at.view_proj * Mat4::from_translation(at.eye)).to_cols_array_2d(),
+            model: (Mat4::from_translation(-at.eye) * at.transform).to_cols_array_2d(),
             light_dir: [light.dir[0], light.dir[1], light.dir[2], at.legs.and_then(|l| l.over).map_or(0.0, |o| o[0])],
             light_color: [light.sun[0], light.sun[1], light.sun[2], at.opacity],
             params: [if at.view_model { 1.0 } else { 0.0 }, at.legs.map_or(0.0, |l| l.near), level * ENV_STRENGTH, handedness],
@@ -1033,13 +1153,64 @@ impl GpuModel {
             around: light.around.map(|c| [c[0], c[1], c[2], 0.0]),
             eyes: self.eyes.map_or([[0.0; 4]; 8], |e| e.posed(|b| at.transform * palette.get(b).copied().unwrap_or(Mat4::IDENTITY) * self.bind.get(b).copied().unwrap_or(Mat4::IDENTITY))),
         };
-        let mut bytes = Vec::with_capacity(UNIFORM_SIZE);
+        let palette = &palette[..palette.len().min(MAX_BONES)];
+        let mut bytes = Vec::with_capacity(size_of::<FrameUniform>() + size_of_val(palette));
         bytes.extend_from_slice(bytemuck::bytes_of(&head));
-        for m in palette.iter().take(MAX_BONES) {
+        for m in palette {
             bytes.extend_from_slice(bytemuck::bytes_of(&m.to_cols_array_2d()));
         }
         bytes
     }
+
+    /// Its stickers where `pose` has them (by slot; `None`: as they are) from the next frame
+    /// drawn on, wherever the model is drawn; nothing is loaded.
+    pub fn move_stickers(&self, queue: &wgpu::Queue, pose: impl Fn(usize) -> Option<StickerPose>) {
+        let Some(stickers) = &self.stickers else { return };
+        for (slot, markup, uniform) in &stickers.slots {
+            if let Some(p) = pose(*slot) {
+                let mut uniform = *uniform;
+                uniform.place = markup.place(p.moved, p.turned);
+                uniform.wear[0] = p.wear;
+                queue.write_buffer(&stickers.params, (slot * size_of::<StickerSlotUniform>()) as u64, bytemuck::bytes_of(&uniform));
+            }
+        }
+    }
+
+    /// As [`GpuModel::pose`], a StatTrak module's: its digits show `count`
+    /// (`g_nStatTrakValue`).
+    pub fn pose_counting(&self, at: &Placement, palette: &[Mat4], count: u32) -> Vec<u8> {
+        let mut bytes = self.pose(at, palette);
+        // (Six digits show, which a float holds.)
+        put_beside(&mut bytes, 0, (count % 1_000_000) as f32 + 1.0);
+        bytes
+    }
+
+    /// As [`GpuModel::pose`], its materials showing `shown`.
+    pub fn pose_showing(&self, at: &Placement, palette: &[Mat4], shown: Shown) -> Vec<u8> {
+        let mut bytes = self.pose(at, palette);
+        // The bomb's materials' own expressions: `g_vDetailTexCoordOffset`'s V, a row of the
+        // sixteen in its code's texture; `g_flSelfIllumScale` by 2 to the
+        // `g_flSelfIllumBrightness`.
+        put_beside(&mut bytes, 1, shown.digits / 16.0);
+        put_beside(&mut bytes, 2, shown.light * (12.0 * shown.light * shown.light - 6.0).exp2());
+        bytes
+    }
+}
+
+/// What the clip playing gives the materials of the bomb in hand (CS2's material attributes,
+/// `c4_digits` and `c4_light`): how many digits of its code are typed (8: it is whole, 0: none),
+/// and how bright its light is (0 to 1).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Shown {
+    pub digits: f32,
+    pub light: f32,
+}
+
+/// `value` in the free place beside the `k`th of the lights around ([`FrameUniform`]) in a
+/// model's uniform `bytes`.
+fn put_beside(bytes: &mut [u8], k: usize, value: f32) {
+    let place = std::mem::offset_of!(FrameUniform, around) + (4 * k + 3) * size_of::<f32>();
+    bytes[place..place + size_of::<f32>()].copy_from_slice(&value.to_ne_bytes());
 }
 
 /// A model drawn in a frame: the instance its uniform bytes for the frame go into, the model
@@ -1050,7 +1221,7 @@ pub type Posed = (Arc<Instance>, Arc<GpuModel>, Vec<u8>);
 /// the view model with its SSAO first.
 #[derive(Debug)]
 pub struct ModelDraw {
-    programs: [wgpu::RenderPipeline; 2],
+    programs: Programs,
     env_group: wgpu::BindGroup,
     shadows: Arc<Shadows>,
     caster: Option<wgpu::RenderPipeline>,
@@ -1063,9 +1234,9 @@ pub struct ModelDraw {
     seen: bool,
     in_prepass: bool,
     /// Models drawn after the others for their depth alone, and the pipelines that do.
-    after: Option<([wgpu::RenderPipeline; 2], Vec<Posed>)>,
+    after: Option<(Programs, Vec<Posed>)>,
     /// The models are drawn faded ([`Pipeline::faded`]) by these pipelines.
-    faded: Option<[[wgpu::RenderPipeline; 2]; 2]>,
+    faded: Option<[Programs; 2]>,
     /// Each model with the instance its uniform bytes for this frame go into.
     models: Vec<Posed>,
     /// Its shadows were cast in the map's passes this frame ([`shadows::Caster`]).
@@ -1104,7 +1275,7 @@ fn cast_models<'a>(pass: &mut wgpu::RenderPass<'_>, models: impl Iterator<Item =
         pass.set_bind_group(0, &instance.frame_group, &[]);
         pass.set_vertex_buffer(0, model.vertices.slice(..));
         pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for d in &model.draws {
+        for d in model.draws.iter().filter(|d| d.program != CUT) {
             pass.draw_indexed(d.start..d.start + d.count, d.base_vertex, 0..1);
         }
     }
@@ -1152,7 +1323,7 @@ fn draw_depth<'a>(pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeli
         pass.set_bind_group(0, &instance.frame_group, &[]);
         pass.set_vertex_buffer(0, model.vertices.slice(..));
         pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for d in &model.draws {
+        for d in model.draws.iter().filter(|d| d.program != CUT) {
             pass.draw_indexed(d.start..d.start + d.count, d.base_vertex, 0..1);
         }
     }
@@ -1263,7 +1434,7 @@ impl Draw for ModelDraw {
 }
 
 /// A model's draws with `programs` (the program last set `bound`, kept from draw to draw).
-fn draw_model(pass: &mut wgpu::RenderPass<'_>, programs: &[wgpu::RenderPipeline; 2], instance: &Instance, model: &GpuModel, bound: &mut Option<usize>) {
+fn draw_model(pass: &mut wgpu::RenderPass<'_>, programs: &Programs, instance: &Instance, model: &GpuModel, bound: &mut Option<usize>) {
     pass.set_bind_group(0, &instance.frame_group, &[]);
     pass.set_vertex_buffer(0, model.vertices.slice(..));
     pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1273,7 +1444,7 @@ fn draw_model(pass: &mut wgpu::RenderPass<'_>, programs: &[wgpu::RenderPipeline;
             *bound = Some(d.program);
         }
         pass.set_bind_group(1, &d.group, &[]);
-        let stickers = model.sticker_group.as_ref().filter(|_| d.stickered).unwrap_or(&model.plain_group);
+        let stickers = model.stickers.as_ref().filter(|_| d.stickered).map_or(&model.plain_group, |s| &s.group);
         pass.set_bind_group(3, stickers, &[]);
         pass.draw_indexed(d.start..d.start + d.count, d.base_vertex, 0..1);
     }
@@ -1374,12 +1545,13 @@ fn sticker_texture<'a>(material: &'a Material, name: &str) -> Option<&'a str> {
     material.textures.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
 }
 
-/// A sticker's slot parameters from its place, wear and shader constants.
+/// A sticker's slot parameters from where it is, its wear and shader constants.
 fn slot_uniform(s: &PlacedSticker) -> StickerSlotUniform {
     let c = &s.sticker.constants;
+    let pose = &s.sticker.pose;
     StickerSlotUniform {
-        place: s.place,
-        wear: [s.sticker.wear, c.wear_scratches, c.wear_bias[0], c.wear_bias[1]],
+        place: s.slot.place(pose.moved, pose.turned),
+        wear: [pose.wear, c.wear_scratches, c.wear_bias[0], c.wear_bias[1]],
         tint: [c.tint[0], c.tint[1], c.tint[2], c.saturate],
         boost: [c.boost[0], c.boost[1], c.boost[2], 1.0],
         flags: [c.flags, 0, 0, 0],
@@ -1395,6 +1567,22 @@ mod tests {
     fn eyes(target: Vec3, walleye: [f32; 2]) -> [[f32; 4]; 8] {
         let places = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -1.0, 0.0), target];
         Eyes { bones: [0, 1], target: 2, walleye }.posed(|b| Mat4::from_translation(places[b]))
+    }
+
+    /// A chip leaves the view as the whole of it does, not as its middle does; one behind the eye
+    /// or turned about it is told right too.
+    #[test]
+    fn a_model_is_in_view_while_any_of_its_box_is() {
+        let looking = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, Vec3::X, Vec3::Z);
+        let view = glam::camera::rh::proj::directx::perspective(std::f32::consts::FRAC_PI_2, 1.0, 1.0, 1000.0) * looking;
+        let chip = [Vec3::new(0.0, -2.0, -1.0), Vec3::new(8.0, 2.0, 1.0)];
+        let seen = |at: Vec3, yaw: f32| in_view(view * Mat4::from_translation(at) * Mat4::from_rotation_z(yaw), chip);
+        assert!(seen(Vec3::new(100.0, 0.0, 0.0), 0.0) && !seen(Vec3::new(-100.0, 0.0, 0.0), 0.0) && !seen(Vec3::new(1100.0, 0.0, 0.0), 0.0));
+        // The view's edge is at y = x: from 101 out the chip's side reaches into it, from 111 not;
+        // from 107 its far end does when it is turned toward it.
+        assert!(seen(Vec3::new(100.0, 101.0, 0.0), 0.0) && !seen(Vec3::new(100.0, 111.0, 0.0), 0.0));
+        let quarter = std::f32::consts::FRAC_PI_2;
+        assert!(seen(Vec3::new(100.0, 107.0, 0.0), -quarter) && !seen(Vec3::new(100.0, 107.0, 0.0), quarter));
     }
 
     fn row(rows: &[[f32; 4]; 8], k: usize) -> Vec3 {

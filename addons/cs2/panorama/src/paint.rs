@@ -607,17 +607,17 @@ impl Painter<'_> {
         if is_empty(clip) {
             return;
         }
-        for b in scene.draws(r.w, r.h) {
+        let Some(view) = scene.view(r.w, r.h) else { return };
+        for b in scene.draws() {
             let Some(textures) = b.textures.iter().map(|(name, t)| Some((*name, self.store.texels(t)?))).collect::<Option<Vec<_>>>() else { continue };
             out.push(Cmd::Particles(Arc::new(Particles {
                 features: b.features,
-                view: b.view,
+                view: Arc::clone(&view),
                 vertex: b.vertex,
                 pixel: b.pixel,
                 textures,
                 instances: b.instances,
                 count: b.count,
-                trail: b.trail,
                 viewport: [panel[0], panel[1], panel[2] - panel[0], panel[3] - panel[1]],
                 scissor: clip,
             })));

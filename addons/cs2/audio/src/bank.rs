@@ -17,10 +17,9 @@ impl Slot {
         self.0.get().map(Option::as_ref)
     }
 
-    /// Sets the samples, as the loading thread does.
-    #[cfg(test)]
-    pub fn set_for_test(&self, pcm: Pcm) {
-        let _ = self.0.set(Some(pcm));
+    /// Sets the samples, or that they failed, as its loading thread does once.
+    pub(crate) fn set(&self, pcm: Option<Pcm>) {
+        let _ = self.0.set(pcm);
     }
 }
 
@@ -51,8 +50,7 @@ impl Bank {
                         None
                     }
                 });
-                // The slot is only ever set here, once.
-                let _ = slot.0.set(pcm);
+                slot.set(pcm);
             }
         });
         let queue = match started {

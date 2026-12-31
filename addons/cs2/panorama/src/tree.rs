@@ -502,6 +502,13 @@ impl Tree {
         true
     }
 
+    /// Gives label `to` the text of label `from`, shown as that one shows it; whether it changed.
+    pub fn copy_text(&mut self, from: usize, to: usize) -> bool {
+        let Some(p) = self.panels.get(from) else { return false };
+        let (text, literal) = (p.text.clone().unwrap_or_default(), p.literal);
+        if literal { self.set_literal(to, &text) } else { self.set_text(to, &text) }
+    }
+
     /// Gives a label coloured `runs` of text, shown as they are and wrapped as one text;
     /// whether they changed.
     pub fn set_runs(&mut self, i: usize, runs: Vec<(String, crate::style::Color)>) -> bool {
@@ -537,6 +544,20 @@ impl Tree {
             self.mark(i);
         }
         moved
+    }
+
+    /// Moves `panels` to the end of `parent`'s children, in their order; whether they were not
+    /// there already.
+    pub fn place_last(&mut self, parent: usize, panels: impl DoubleEndedIterator<Item = usize> + Clone) -> bool {
+        let Some(p) = self.panels.get(parent) else { return false };
+        let mut children = p.children.iter().rev();
+        if panels.clone().rev().all(|i| children.next() == Some(&i)) {
+            return false;
+        }
+        for i in panels {
+            self.reparent(i, parent, None);
+        }
+        true
     }
 
     /// Panel `node` (with the panels under it) added under `parent`, last.
@@ -842,7 +863,8 @@ impl Tree {
             Some(token) => localize(token).or_else(|| token.split_once(':').and_then(|(t, _)| localize(t))).unwrap_or_default(),
             None => raw.to_owned(),
         };
-        strip_tags(&self.substitute_at(Some(i), &text))
+        // (Its variables show whole: a name may hold a `<`.)
+        self.substitute_at(Some(i), &strip_tags(&text))
     }
 
     /// `text` with its dialog variables (`{d:money}`, `{s:name}`) replaced, and ICU plurals
@@ -868,7 +890,7 @@ impl Tree {
                     let n = value.trim().parse::<i64>().unwrap_or(0);
                     let forms = forms.trim_start().trim_start_matches("plural").trim_start().trim_start_matches(',');
                     let chosen = plural_form(forms, &format!("={n}")).or_else(|| plural_form(forms, self.plural.category(n))).or_else(|| plural_form(forms, "other")).unwrap_or("");
-                    out.push_str(&self.substitute_at(at, &chosen.replace('#', value)));
+                    out.push_str(&self.substitute_at(at, &numbered(chosen, value)));
                 }
                 None => {
                     // `{d:money}`, `{d:r:money}`: the name comes last; `{t:d:duration}` shows
@@ -944,6 +966,20 @@ fn matching(text: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// ICU plural form `form` with the number `value` for its `#`s (not a tag's: a colour's).
+fn numbered(form: &str, value: &str) -> String {
+    let mut out = String::with_capacity(form.len());
+    let mut in_tag = false;
+    for c in form.chars() {
+        in_tag = c == '<' || in_tag && c != '>';
+        match c {
+            '#' if !in_tag => out.push_str(value),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// In ICU plural `forms` (`one{…} few{…} other{…}`), the text of `category`.
 fn plural_form<'a>(forms: &'a str, category: &str) -> Option<&'a str> {
     let mut rest = forms;
@@ -1015,8 +1051,37 @@ fn new_panel(kind: &str, parent: Option<usize>, node: &Node) -> Panel {
     }
 }
 
-/// `text` without HTML tags (labels with `html="true"`), its line breaks new lines.
-fn strip_tags(text: &str) -> String {
+/// `text` in the colours of the `<font color='…'>` tags its parts stand in (`default` outside
+/// them), the other tags left out as [`strip_tags`] does: a label's runs ([`Tree::set_runs`]).
+pub fn tagged_runs(text: &str, default: crate::style::Color) -> Vec<(String, crate::style::Color)> {
+    let mut runs: Vec<(String, crate::style::Color)> = Vec::new();
+    let mut open = Vec::new();
+    // Each piece but the first starts with a tag's inside.
+    for (k, piece) in text.split('<').enumerate() {
+        let (tag, shown) = if k == 0 { ("", piece) } else { piece.split_once('>').unwrap_or(("", "")) };
+        if tag.eq_ignore_ascii_case("/font") {
+            open.pop();
+        } else if tag.get(..4).is_some_and(|t| t.eq_ignore_ascii_case("font")) {
+            let value = tag.split_once("color=").and_then(|(_, v)| v.split(['\'', '"']).find(|v| !v.is_empty()));
+            let outer = open.last().copied().unwrap_or(default);
+            open.push(value.and_then(crate::style::color).unwrap_or(outer));
+        }
+        let shown = if tag.trim_end_matches('/').trim().eq_ignore_ascii_case("br") { format!("\n{shown}") } else { shown.to_owned() };
+        if shown.is_empty() {
+            continue;
+        }
+        let color = open.last().copied().unwrap_or(default);
+        match runs.last_mut().filter(|(_, c)| *c == color) {
+            Some((run, _)) => run.push_str(&shown),
+            None => runs.push((shown, color)),
+        }
+    }
+    runs
+}
+
+/// `text` without HTML tags (labels with `html="true"`), its line breaks new lines: a label's
+/// own text loses them as it shows, a localized one set as a variable before it is.
+pub fn strip_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -1042,6 +1107,20 @@ mod tests {
 
     fn node(kind: &str, class: &str, children: Vec<Node>) -> Node {
         Node { kind: kind.into(), attrs: vec![("class".into(), class.into())], children }
+    }
+
+    #[test]
+    fn a_text_shows_in_the_colours_of_its_tags() {
+        use crate::style::Color;
+        let (white, grey) = (Color::WHITE, Color([160.0 / 255.0, 160.0 / 255.0, 160.0 / 255.0, 1.0]));
+        let runs = tagged_runs("<font color='#A0A0A0'>Damage given:  </font><font color='#FFFFFF'><b>84</b></font> in <b>4</b> hits<br>", grey);
+        let expected = [("Damage given:  ", grey), ("84", white), (" in 4 hits\n", grey)];
+        assert_eq!(runs, expected.map(|(t, c)| (t.to_owned(), c)));
+        assert_eq!(tagged_runs("a <font size='3'>b</font", white), [("a b".to_owned(), white)]);
+        // In a plural's form the number's `#` is no colour's.
+        let mut tree = Tree::new(&node("Label", "", vec![]), &[], Default::default());
+        tree.set_var("hits", "3");
+        assert_eq!(tree.substitute("{hits, plural, one{# hit} other{<font color='#A0A0A0'># hits</font>}}"), "<font color='#A0A0A0'>3 hits</font>");
     }
 
     #[test]
@@ -1136,6 +1215,10 @@ mod tests {
         // Line breaks break the line; other tags go.
         tree.panels[1].text = Some("<b>Wear</b>: 0.1<br><br><b>Pattern</b>: 7<BR/>".into());
         assert_eq!(tree.label_text(1, &|_| None), "Wear: 0.1\n\nPattern: 7\n");
+        // A variable's text is no markup: a name shows whole.
+        tree.panels[1].text = Some("<b>{s:name}</b>".into());
+        tree.set_var("name", "<3 {s:health} >");
+        assert_eq!(tree.label_text(1, &|_| None), "<3 {s:health} >");
     }
 
     #[test]

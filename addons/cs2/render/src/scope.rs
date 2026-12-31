@@ -133,7 +133,6 @@ impl Pass {
             cull: None,
             depth: None,
             samples,
-            encode: false,
             unfilterable: &[],
         };
         let vertex = |_: &[cs2_assets::spirv::Input]| vec![(12, wgpu::VertexStepMode::Vertex, vec![wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 }])];
@@ -218,7 +217,7 @@ impl Pass {
             put(view::INV_VIEWPORT_SIZE, [1.0 / w, 1.0 / h]);
             queue.write_buffer(&self.view, 0, &crate::vfx::aligned_block(self.view_layout.0, &self.view_layout.1, &block));
             let (view, view_at, globals, globals_at) = (&self.view, self.view_at, &self.globals, self.globals_at);
-            let blocks = |set: u32, binding: u32| if (set, binding) == view_at { Some(view.clone()) } else { ((set, binding) == globals_at).then(|| globals.clone()) };
+            let blocks = |set: u32, binding: u32| if (set, binding) == view_at { Some(view.clone().into()) } else { ((set, binding) == globals_at).then(|| globals.clone().into()) };
             let mut texture = |v: &cs2_assets::vcs::Variable, _cube: bool| (v.name == FRAME).then(|| frame.clone());
             let solid_textures = &mut self.solid;
             let mut solid = |rgba: [u8; 4], _cube: bool| solid_textures.solid(device, queue, rgba, false);

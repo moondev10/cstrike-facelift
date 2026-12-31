@@ -1,0 +1,19 @@
+[package]
+name = "cs2-chickens"
+description = "CS2's pet chickens running after the player: how each gets about the 1.6 map, what it does there, and the settings they are chosen by"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cs2-level.workspace = true
+cs2-models.workspace = true
+cs2-render.workspace = true
+glam.workspace = true
+gs-common.workspace = true
+gs-render.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

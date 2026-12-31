@@ -317,7 +317,7 @@ fn fs_decal(in: DecalOut) -> DecalFrag {
     // environment, the eye's direction, the sun's distance fade, the fogs); the cascades and the
     // per-pixel lights at the surface.
     let shaded = world + normal;
-    var light = decal_light(in, world, shaded, normal, albedo, metal, ao, rough);
+    var light = decal_light(in, world, shaded, n, normal, albedo, metal, ao, rough);
     if has(FOG) {
         light = fogged(light, shaded);
     }
@@ -340,18 +340,19 @@ fn pbr_fitted(c: vec3<f32>, metal: f32) -> vec3<f32> {
     return mix(vec3(low), fitted, vec3(pow(smoothstep(0.0003, low, lum), 0.5)));
 }
 
-// The decal's light at `world` (shaded at `shaded`, a unit out along `normal`): the baked light
-// (the lightmap's texel at the decal, else the probes'), the sun where it faces and is not baked
+// The decal's light at `world`, on a surface facing `vn` (shaded at `shaded`, a unit out along
+// its own `normal`): the baked light (the lightmap's texel at the decal, else the probes'), the
+// sun where it faces and is not baked
 // out under its cascades, the per-pixel lights, each diffuse; with the direct specular their
 // highlights, with the indirect the environment through the BRDF lookup normalized to the baked
 // light (the diffuse left the rest); the occlusion the decal's. Without either specular the
 // colour is taken as it is (the fitted one already darkened by the metalness), with them the
 // diffuse colour is the fitted one darkened by it and the reflectance takes it undarkened.
-fn decal_light(in: DecalOut, world: vec3<f32>, shaded: vec3<f32>, normal: vec3<f32>, albedo: vec3<f32>, metal: f32, ao: f32, rough: vec2<f32>) -> vec3<f32> {
+fn decal_light(in: DecalOut, world: vec3<f32>, shaded: vec3<f32>, vn: vec3<f32>, normal: vec3<f32>, albedo: vec3<f32>, metal: f32, ao: f32, rough: vec2<f32>) -> vec3<f32> {
     var baked: vec3<f32>;
     var shadow_texel: vec4<f32>;
     if (in.flags & LIGHTMAPPED) != 0u {
-        baked = textureSampleLevel(irradiance, clamp_linear, in.lightmap, 0.0).rgb;
+        baked = style_lit(textureSampleLevel(irradiance, clamp_linear, in.lightmap, 0.0).rgb, in.lightmap, vn);
         shadow_texel = textureSampleLevel(baked_shadows, clamp_linear, in.lightmap, 0.0);
     } else {
         let probed = probe_light(shaded, normal);
@@ -381,6 +382,7 @@ fn decal_light(in: DecalOut, world: vec3<f32>, shaded: vec3<f32>, normal: vec3<f
     let lit = lights_at(world, b, shadow_texel);
     diffuse += lit.diffuse;
     spec += lit.specular;
+    diffuse += dynamic_light(world, vn, normal, baked + diffuse);
     if !specular {
         let fitted = select(albedo, albedo * (1.0 - metal), has(PBR_COLOR_FITTING));
         return (diffuse + baked * ao) * fitted;

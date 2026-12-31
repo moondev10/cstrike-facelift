@@ -13,7 +13,7 @@ use gs_studio::anim::Mat3x4;
 use gs_studio::model::StudioModel;
 
 use crate::loader::{Loader, Want};
-use crate::retarget::Retarget;
+use crate::retarget::{AGENT, Retarget};
 use crate::{Layer, loadout};
 
 /// A player model the engine is about to draw.
@@ -31,6 +31,8 @@ pub struct PlayerModel<'a> {
     /// The colour it glows in (linear, its alpha how much it covers; CS2's glow,
     /// [`cs2_render::models::GlowDraw`]), if it glows.
     pub glow: Option<[f32; 4]>,
+    /// The one colour it is drawn over in ([`cs2_render::models::TintDraw`]), if it is.
+    pub tint: Option<cs2_render::models::TintLook>,
 }
 
 /// The frame's player models.
@@ -47,7 +49,15 @@ pub struct PlayersFrame<'a> {
     pub own_shadow: bool,
 }
 
-/// A team's agent: its model and how it follows each 1.6 skeleton met so far ([`skeleton`];
+/// The frame's draws of the players: the models', each at its stage, and the glows' around
+/// them, which go after everything in the world, its smokes too.
+pub struct PlayersDraws {
+    pub models: Vec<(Stage, Arc<dyn LayerDraw>)>,
+    pub glow: Option<Arc<dyn LayerDraw>>,
+}
+
+/// A team's agent: its model and how it follows each 1.6 skeleton met so far
+/// ([`StudioModel::skeleton`]: a retarget goes by the bones' places and measures how they rest;
 /// `None` when they cannot be matched), and a uniform for each copy drawn in a frame.
 pub(crate) struct Agent {
     pub(crate) model: Arc<GpuModel>,
@@ -95,20 +105,6 @@ impl Agent {
     }
 }
 
-/// What tells a 1.6 model's skeleton from another's: its bones' names and parents in their
-/// order (FNV-1a). A retarget goes by the bones' places in that order, and a model's own name
-/// does not tell: servers' models keep the name of what they were made from (`gign\gign.mdl`
-/// on a dozen of them), and two of one name can order their bones differently, one then
-/// posing the agent by the other's bones.
-fn skeleton(model: &StudioModel) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut eat = |byte: u8| h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    for b in &model.bones {
-        b.name.bytes().chain([0]).chain(b.parent.to_le_bytes()).for_each(&mut eat);
-    }
-    h
-}
-
 impl Layer {
     /// The agents drawn in place of the frame's player models, marking those it draws in
     /// `taken`, each with the stage it is drawn at: a player the server fades drawn as faded
@@ -116,7 +112,7 @@ impl Layer {
     /// neither team, or whose agent or model cannot be matched, keeps the engine's model. Of the
     /// player the view looks out of, what the frame asks for: the legs as CS2 draws them in
     /// first person and the body's shadow.
-    pub fn players(&mut self, device: &wgpu::Device, f: &PlayersFrame, taken: &mut [bool]) -> Vec<(Stage, Arc<dyn LayerDraw>)> {
+    pub fn players(&mut self, device: &wgpu::Device, f: &PlayersFrame, taken: &mut [bool]) -> PlayersDraws {
         self.collect();
         let view_proj = gs_render::camera::view_projection(f.view, f.width, f.height);
         let (forward, ..) = gs_render::camera::angle_vectors(f.view.angles);
@@ -126,6 +122,8 @@ impl Layer {
         let mut faded: Vec<(f32, Posed)> = Vec::new();
         let mut ao = Vec::new();
         let mut glowing = Vec::new();
+        // The tinted ones, opaque and faded: each drawn over after its own drawing.
+        let (mut tinted, mut tinted_faded) = (Vec::new(), Vec::new());
         let mut out: Vec<(Stage, Arc<dyn LayerDraw>)> = Vec::new();
         let mut legs_draw = None;
         for (m, taken) in f.models.iter().zip(taken.iter_mut()) {
@@ -145,18 +143,19 @@ impl Layer {
                 *taken = true;
                 continue;
             }
-            if self.agents[t].is_none() {
+            if self.agents[t].is_none() || !self.outdated.is_empty() {
                 self.ask(Want::Agent(t));
             }
-            // Still loading: neither it nor the engine's is drawn meanwhile.
+            // Still loading: a player is the engine's meanwhile, not one nobody sees; of the body
+            // the view looks out of nothing is drawn.
             if self.agents[t].is_none() {
-                *taken = true;
+                *taken = m.unseen;
                 continue;
             }
             let Some(Some(agent)) = self.agents[t].as_mut() else { continue };
             let bones = &agent.model.bones;
-            let retarget = agent.retargets.entry(skeleton(m.model)).or_insert_with(|| {
-                let r = Retarget::new(bones, m.model);
+            let retarget = agent.retargets.entry(m.model.skeleton).or_insert_with(|| {
+                let r = Retarget::new(bones, m.model, &AGENT);
                 if r.is_none() {
                     log::warn!("CS2 players: {} cannot pose the agent (bones missing)", m.model.name);
                 }
@@ -213,15 +212,24 @@ impl Layer {
                 glowing.push((Arc::clone(&posed.0), Arc::clone(&posed.1), color));
             }
             if opacity < 1.0 {
+                if let Some(tint) = m.tint {
+                    tinted_faded.push((Arc::clone(&posed.0), Arc::clone(&posed.1), tint));
+                }
                 let root = m.bones.first().map_or(f.view.origin, |b| Vec3::new(b[0][3], b[1][3], b[2][3]));
                 faded.push((root.distance(f.view.origin), posed));
             } else {
+                if let Some(tint) = m.tint {
+                    tinted.push((Arc::clone(&posed.0), Arc::clone(&posed.1), tint));
+                }
                 ao.extend(proxy);
                 draws.push(posed);
             }
         }
         if !draws.is_empty() {
             out.push((Stage::Opaque, cs2_goldsrc::layer(Arc::new(self.pipeline.draw_instances(draws).with_ao(ao)))));
+        }
+        if !tinted.is_empty() {
+            out.push((Stage::Opaque, cs2_goldsrc::layer(Arc::new(self.pipeline.tint(device, tinted)))));
         }
         // The legs last of the opaque models: what is drawn after them tests their pushed-back
         // depth and would come through them (CS2's world layers leave their pixels alone).
@@ -233,11 +241,12 @@ impl Layer {
             let draw = self.pipeline.draw_instances(faded.into_iter().map(|(_, posed)| posed).collect());
             out.push((Stage::Translucent, cs2_goldsrc::layer(Arc::new(self.pipeline.faded(draw)))));
         }
-        // CS2's glows after the translucent layers: around the agents drawn this frame.
-        if !glowing.is_empty() {
-            out.push((Stage::Translucent, cs2_goldsrc::layer(Arc::new(self.pipeline.glow(device, glowing, (f.width, f.height))))));
+        if !tinted_faded.is_empty() {
+            out.push((Stage::Translucent, cs2_goldsrc::layer(Arc::new(self.pipeline.tint(device, tinted_faded)))));
         }
-        out
+        // CS2's glows, around the agents drawn this frame.
+        let glow = (!glowing.is_empty()).then(|| cs2_goldsrc::layer(Arc::new(self.pipeline.glow(device, glowing, (f.width, f.height)))));
+        PlayersDraws { models: out, glow }
     }
 }
 

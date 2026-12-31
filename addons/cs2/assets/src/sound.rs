@@ -135,6 +135,8 @@ fn decode_audio(header: &Header, audio: &[u8]) -> Result<Pcm> {
         Format::Mp3 => {
             let mut samples = decode_mp3(audio, channels)?;
             samples.truncate(header.frames.saturating_mul(channels));
+            // They are kept as long as the game runs: without the room they grew into.
+            samples.shrink_to_fit();
             samples
         }
     };
@@ -183,9 +185,10 @@ fn decode_mp3(data: &[u8], channels: usize) -> Result<Vec<i16>> {
     Ok(out)
 }
 
-/// `CPiecewiseCurve` knot interpolation modes (2, FREE, and unknown modes keep the stored slope).
+/// `CPiecewiseCurve` knot interpolation modes (FREE, and unknown modes, keep the stored slope).
 const LINEAR: i32 = 0;
 const SPLINE: i32 = 1;
+const FREE: i32 = 2;
 const MIRROR: i32 = 3;
 const SINE: i32 = 4;
 const FLAT: i32 = 5;
@@ -233,6 +236,20 @@ impl Curve {
             return None;
         }
         Some(Self::from_raw(raw))
+    }
+
+    /// A `CPiecewiseCurve` as other resources keep one (`m_spline`: its knots, their slopes
+    /// worked out); `None` with less than two knots.
+    pub fn from_spline(v: &Value) -> Option<Curve> {
+        let raw: Vec<[f32; 6]> = v
+            .array("m_spline")
+            .iter()
+            .map(|k| {
+                let number = |key: &str| k.float(key).unwrap_or(0.0) as f32;
+                [number("x"), number("y"), number("m_flSlopeIncoming"), number("m_flSlopeOutgoing"), FREE as f32, FREE as f32]
+            })
+            .collect();
+        (raw.len() >= 2).then(|| Self::from_raw(raw))
     }
 
     /// Sorts, dedups and spaces the knots, then recomputes their tangents.
@@ -512,6 +529,18 @@ mod tests {
         assert_eq!(decode_vsnd(&res).unwrap(), Pcm { rate: 22050, channels: 1, samples: vec![0, -32768, 32512, 256], loop_start: None });
         let res = Resource::parse(old_vsnd(0x0101_5622, u32::MAX, 5, &[128; 4])).unwrap();
         assert!(decode_vsnd(&res).is_err(), "more frames than bytes");
+    }
+
+    /// Forty MPEG-1 layer III frames of silence (128 kbit/s, 44.1 kHz, stereo): cut to the frames
+    /// declared, in no more room than they take.
+    #[test]
+    fn old_mp3() {
+        let mut frame = [0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        let res = Resource::parse(old_vsnd(0x0202_AC44, u32::MAX, 40000, &frame.repeat(40))).unwrap();
+        let pcm = decode_vsnd(&res).unwrap();
+        assert_eq!((pcm.rate, pcm.channels, pcm.frames()), (44100, 2, 40000));
+        assert!(pcm.samples.capacity() < 40000 * 2 + 1000, "{}", pcm.samples.capacity());
     }
 
     fn obj(members: &[(&str, Value)]) -> Value {

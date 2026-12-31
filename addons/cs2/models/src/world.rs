@@ -14,7 +14,6 @@
 //! third of the engine's length, 5 units to 17.6, too small to follow in the air) and comes
 //! back to its own as it settles ([`GrenadeTrack`]).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use cs2_assets::mesh::Model;
@@ -24,24 +23,27 @@ use glam::{Mat3, Mat4, Vec3};
 use gs_render::{LayerDraw, Stage};
 use gs_studio::anim::Mat3x4;
 use gs_studio::model::StudioModel;
+use gs_studio::pose::{AnimState, PoseParams, setup_bones};
 
 use cs2_items::{TeamLoadout, knife_model};
 
 use crate::loader::{Loader, Want};
-use crate::{Finish, Layer, loadout, weapons};
+use crate::modules::Modules;
+use crate::{Layer, loadout, weapons};
 
 /// CS2's defuse kit, standing in for the engine's dropped one.
 const DEFUSER: &str = "weapons/models/defuser/defuser.vmdl";
 /// The engine's models of the dropped bomb (its backpack) and the dropped defuse kit.
 const BACKPACK: &str = "w_backpack.mdl";
 const THIGHPACK: &str = "w_thighpack.mdl";
-/// The engine's view model of the bomb.
+/// The engine's view model of the bomb, and its model of the planted one.
 const C4: &str = "v_c4.mdl";
+const PLANTED: &str = "w_c4.mdl";
 /// The bone of a CS2 model a second hand holds (the Dual Berettas' left gun's).
 const LEFT_BONE: &str = "weapon_hand_l";
-/// CS2's muzzle, and the bomb's attachment on its upper side.
+/// CS2's muzzle, and the attachment that tells the bomb.
 const MUZZLE: &str = "muzzle_flash";
-const TOP: &str = "led";
+const LED: &str = "led";
 /// The most points of a shape the fit goes by (evenly taken of its vertices).
 const POINTS: usize = 600;
 /// The share of an engine model's vertices a second hand's gun has at least.
@@ -52,6 +54,8 @@ const GRENADES: [&str; 3] = ["v_hegrenade.mdl", "v_flashbang.mdl", "v_smokegrena
 const THIN: f32 = 1.5;
 /// How far along its length the fit slides a shape for the best overlap, and by what steps.
 const SLIDE: (f32, f32) = (8.0, 0.5);
+/// An entity turned no way.
+const UPRIGHT: Mat3x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
 /// A studio model the engine is about to draw.
 pub struct WorldModel<'a> {
@@ -118,16 +122,27 @@ struct Place {
     middle: Vec3,
 }
 
+/// An engine model a CS2 weapon was laid over, by its name and its file's length (servers' own
+/// keep the stock ones' names), and the weapon's place on it (`None` when it cannot be told).
+pub(crate) struct Laid {
+    engine: String,
+    length: usize,
+    place: Option<Place>,
+}
+
 /// A CS2 weapon as drawn in the world.
 pub(crate) struct WorldWeapon {
     pub(crate) path: String,
     pub(crate) model: Arc<GpuModel>,
+    /// Its legacy mesh is drawn.
+    pub(crate) legacy: bool,
+    /// Its StatTrak™ counter and its name tag, and its bones' bind poses, which place them.
+    pub(crate) modules: Modules,
+    bind: Vec<Mat4>,
     /// The bones a second hand holds (the Dual Berettas' left gun).
     left: Vec<usize>,
-    /// Its guns as they rest, for placing it (`None`: it has no vertices to go by).
-    shape: Option<Shape>,
-    /// Its place on each engine model met so far (by name; `None` when it cannot be told).
-    places: HashMap<String, Option<Place>>,
+    /// Its guns as they rest, for placing it (`None`: they cannot be read).
+    shape: Option<Arc<Shape>>,
 }
 
 /// What stands in for engine model `name` (its file name): whether it is held, and the engine
@@ -188,7 +203,7 @@ impl Layer {
                 _ => continue,
             };
             let wearer = (crate::wearer(t, own), key);
-            if !self.world.contains_key(&wearer) {
+            if !self.world.contains_key(&wearer) || !self.outdated.is_empty() {
                 self.ask(Want::World(wearer.0, wearer.1));
             }
             // Still loading: neither it nor the engine's is drawn meanwhile.
@@ -196,17 +211,22 @@ impl Layer {
                 *taken = true;
                 continue;
             }
-            let Some(Some(weapon)) = self.world.get_mut(&wearer) else { continue };
-            let name = m.model.name.as_str();
-            if !weapon.places.contains_key(name) {
-                let grenade = !held && GRENADES.iter().any(|g| g.eq_ignore_ascii_case(key));
-                let place = weapon.shape.as_ref().and_then(|shape| place(shape, m.model, !held, grenade));
-                if place.is_none() {
-                    log::warn!("CS2 world model {}: cannot be laid over {name}", weapon.path);
+            let Some(Some(weapon)) = self.world.get(&wearer) else { continue };
+            let (engine, length) = (m.model.name.as_str(), m.model.data.len());
+            let laid = self.places.get(&weapon.path).and_then(|over| over.iter().find(|laid| laid.length == length && laid.engine == engine));
+            let place = match laid {
+                Some(laid) => laid.place,
+                None => {
+                    let grenade = !held && GRENADES.iter().any(|g| g.eq_ignore_ascii_case(key));
+                    let place = weapon.shape.as_ref().and_then(|shape| place(shape, m.model, !held, grenade));
+                    if place.is_none() {
+                        log::warn!("CS2 world model {}: cannot be laid over {engine}", weapon.path);
+                    }
+                    self.places.entry(weapon.path.clone()).or_default().push(Laid { engine: engine.to_owned(), length, place });
+                    place
                 }
-                weapon.places.insert(name.to_owned(), place);
-            }
-            let Some(Some(place)) = weapon.places.get(name) else { continue };
+            };
+            let Some(place) = place else { continue };
             let Some(mut transform) = m.bones.get(place.bone).map(|b| mat4(b) * place.on_bone) else { continue };
             if place.grow != 1.0 {
                 let growth = grow_grenade(&mut last, &mut self.grenades, key, transform.w_axis.truncate(), dt);
@@ -223,18 +243,22 @@ impl Layer {
             }
             let opacity = if m.unseen { 1.0 } else { m.opacity };
             let at = Placement { view_proj, transform, eye: f.view.origin, light: m.light, weather: Weather::default(), view_model: false, legs: None, opacity };
-            let bytes = weapon.model.pose(&at, &palette);
-            let used = draws.len() + casting.len() + faded.len();
-            if self.world_instances.len() <= used {
-                self.world_instances.push(Arc::new(self.pipeline.instance(device, "cs2 world weapon")));
-            }
-            let draw = (Arc::clone(&self.world_instances[used]), Arc::clone(&weapon.model), bytes);
-            if m.unseen {
-                casting.push(draw);
-            } else if opacity < 1.0 {
-                faded.push((transform.w_axis.truncate().distance(f.view.origin), draw));
-            } else {
-                draws.push(draw);
+            // The gun, then its counter and its name tag (too small for a shadow).
+            let posed: Vec<Mat4> = if m.unseen || weapon.modules.is_empty() { Vec::new() } else { palette.iter().zip(&weapon.bind).map(|(skin, bind)| *skin * *bind).collect() };
+            let gun = (Arc::clone(&weapon.model), weapon.model.pose(&at, &palette));
+            for (model, bytes) in std::iter::once(gun).chain(weapon.modules.pose(&weapon.model, &posed, &at, self.counter.counts())) {
+                let used = draws.len() + casting.len() + faded.len();
+                if self.world_instances.len() <= used {
+                    self.world_instances.push(Arc::new(self.pipeline.instance(device, "cs2 world weapon")));
+                }
+                let draw = (Arc::clone(&self.world_instances[used]), model, bytes);
+                if m.unseen {
+                    casting.push(draw);
+                } else if opacity < 1.0 {
+                    faded.push((transform.w_axis.truncate().distance(f.view.origin), draw));
+                } else {
+                    draws.push(draw);
+                }
             }
             *taken = true;
         }
@@ -256,8 +280,8 @@ impl Layer {
 
 impl Loader {
     /// The CS2 weapon named by engine view model `key` (the knife `team` carries for the knife,
-    /// or the defuse kit's model itself), skinned as what `team` wears says.
-    pub(crate) fn world(&mut self, team: &TeamLoadout, key: &str) -> cs2_assets::Result<WorldWeapon> {
+    /// or the defuse kit's model itself), skinned as what `team` of team `t` wears says.
+    pub(crate) fn world(&mut self, team: &TeamLoadout, t: usize, key: &str) -> cs2_assets::Result<WorldWeapon> {
         let (path, hidden) = if key == DEFUSER {
             (DEFUSER.to_owned(), &[][..])
         } else if key == weapons::KNIFE {
@@ -268,14 +292,20 @@ impl Loader {
         };
         let catalog = self.catalog();
         let item = catalog.as_ref().and_then(|c| c.item_by_model(&path)).map(|i| i.name.clone());
-        let skin = item.as_deref().and_then(|i| self.skin_plan(catalog.as_deref(), team, i));
-        let stickers = item.as_deref().map(|i| self.stickers(catalog.as_deref(), team, i)).unwrap_or_default();
-        let choice = if skin.as_ref().is_some_and(|s| s.legacy) { "body_legacy" } else { "" };
-        let model = self.upload(&path, choice, hidden, Finish { skin: skin.as_ref(), stickers: &stickers, material: None })?;
+        let (model, legacy) = self.gun(catalog.as_deref(), (team, t), item.as_deref(), &path, hidden)?;
+        let modules = item.as_deref().map(|i| self.modules(team, i, legacy, &model)).unwrap_or_default();
+        let bind = cs2_render::models::bind_pose(&model.bones);
         let left = under(&model.bones, LEFT_BONE);
         log::info!("CS2 world model for {key}: {path} ({})", team.skins.get(item.as_deref().unwrap_or_default()).map_or("no skin", |s| s.paint.as_str()));
-        let shape = shape(&self.vpk, &path);
-        Ok(WorldWeapon { path, model: Arc::new(model), left, shape, places: HashMap::new() })
+        let shape = match self.shapes.get(&path) {
+            Some(known) => known.clone(),
+            None => {
+                let read = shape(&self.vpk, &path).map(Arc::new);
+                self.shapes.insert(path.clone(), read.clone());
+                read
+            }
+        };
+        Ok(WorldWeapon { path, model, legacy, modules, bind, left, shape })
     }
 }
 
@@ -305,14 +335,15 @@ fn sample(points: Vec<Vec3>) -> Vec<Vec3> {
 }
 
 /// A CS2 weapon's guns as they rest (the second its bones under [`LEFT_BONE`]), each by a
-/// sample of its vertices and by where its muzzle and its top attachments are; read with the
-/// model, off the frame.
+/// sample of its vertices and by where its muzzle attachment is; read with the model, off the
+/// frame.
 pub(crate) struct Shape {
     parts: [Vec<Vec3>; 2],
     muzzles: [Option<Vec3>; 2],
-    tops: [Option<Vec3>; 2],
     /// It has a second gun.
     paired: bool,
+    /// It lies on its back by itself, its model's +Z up (the bomb, its screen on top).
+    flat: bool,
 }
 
 /// The shape of the CS2 model at `path`.
@@ -334,24 +365,21 @@ fn shape(vpk: &cs2_assets::Vpk, path: &str) -> Option<Shape> {
         })
         .collect();
     let part = |second: bool| sample(vertices.iter().filter(|(_, bone)| left.contains(bone) == second).map(|(p, _)| *p).collect());
-    let attachment = |name: &str, second: bool| {
-        model.meshes.iter().flat_map(|m| &m.attachments).filter(|a| a.name.starts_with(name)).find_map(|a| {
+    let attachments = || model.meshes.iter().flat_map(|m| &m.attachments);
+    let muzzle = |second: bool| {
+        attachments().filter(|a| a.name.starts_with(MUZZLE)).find_map(|a| {
             let influence = a.influences.first()?;
             let bone = model.bones.iter().position(|b| b.name == influence.bone)?;
             (left.contains(&bone) == second).then(|| bind[bone].transform_point3(Vec3::from(influence.offset)))
         })
     };
-    Some(Shape {
-        parts: [part(false), part(true)],
-        muzzles: [attachment(MUZZLE, false), attachment(MUZZLE, true)],
-        tops: [attachment(TOP, false), attachment(TOP, true)],
-        paired: !left.is_empty(),
-    })
+    Some(Shape { parts: [part(false), part(true)], muzzles: [muzzle(false), muzzle(true)], paired: !left.is_empty(), flat: attachments().any(|a| a.name == LED) })
 }
 
-/// Where the CS2 model of `shape` goes on engine model `gs` ([`fit`]), from both models'
-/// vertices as they rest: each gun of the engine model (the vertices of one bone: its own, or
-/// a hand's; a second gun has at least [`SECOND_SHARE`] of them) and the CS2 model's.
+/// Where the CS2 model of `shape` goes on engine model `gs` ([`fit`]; the bomb on the ground:
+/// [`lay`]), from both models' vertices as they rest: each gun of the engine model (the
+/// vertices of one bone: its own, or a hand's; a second gun has at least [`SECOND_SHARE`] of
+/// them) and the CS2 model's.
 /// `lying`: the engine model lies on the ground (its own up is the ground's); `grenade`: how
 /// much longer the engine's is goes with it ([`Place::grow`]). `None` when either has no
 /// vertices.
@@ -398,15 +426,18 @@ fn place(shape: &Shape, gs: &StudioModel, lying: bool, grenade: bool) -> Option<
         let at = |a: &gs_studio::model::Attachment| Some((to_bone * mat4(rest.get(usize::try_from(a.bone).ok()?)?)).transform_point3(Vec3::from(a.org)));
         gs.attachments.iter().filter_map(at).min_by(|a, b| a.distance_squared(middle).total_cmp(&b.distance_squared(middle)))
     };
-    // The ground's up in the bone's space, for a model lying on it.
-    let up = |bone: usize| lying.then(|| mat4(&rest[bone]).inverse().transform_vector3(Vec3::Z));
+    // An axis of the engine model in the bone's space, as its first sequence has it lie (which
+    // turns it from how it rests: the stock ones a quarter about the ground's up): the ground's
+    // up, for a model lying on it.
+    let lies = setup_bones(gs, &AnimState::default(), &UPRIGHT, &PoseParams { time: 0.0, interpolate: false, mirror: false }).bones;
+    let axis = |bone: usize, axis: Vec3| mat4(lies.get(bone).unwrap_or(&rest[bone])).inverse().transform_vector3(axis);
+    let up = |bone: usize| lying.then(|| axis(bone, Vec3::Z));
     // A gun's muzzle end, each model's in its own space: where its shots flash, else its thin
     // end when it has one.
     let fitted = |bone: usize, gun: &[Vec3], second_gun: bool| {
         let ours = &shape.parts[usize::from(second_gun)];
         let muzzles = engine_muzzle(bone, gun).or_else(|| thin_end(gun)).zip(shape.muzzles[usize::from(second_gun)].or_else(|| thin_end(ours)));
-        let top = up(bone).map(|up| (up, shape.tops[usize::from(second_gun)]));
-        fit(gun, ours, muzzles, top)
+        fit(gun, ours, muzzles, up(bone))
     };
     if let Some(second) = second {
         let on_bone = fitted(first, &engine(first, false), false)?;
@@ -417,7 +448,12 @@ fn place(shape: &Shape, gs: &StudioModel, lying: bool, grenade: bool) -> Option<
         let ours = &shape.parts[0];
         let grow = if grenade { length(&whole)? / length(ours)? } else { 1.0 };
         let middle = if grenade { axes(ours)?.middle } else { Vec3::ZERO };
-        return Some(Place { bone: first, on_bone: fitted(first, &whole, false)?, second: None, grow, middle });
+        let on_bone = match up(first).filter(|_| shape.flat) {
+            // The planted bomb faces who planted it, whose way its +X goes, as CS2's does.
+            Some(up) => lay(&whole, ours, up, weapons::file_name(&gs.name).eq_ignore_ascii_case(PLANTED).then(|| axis(first, Vec3::X)))?,
+            None => fitted(first, &whole, false)?,
+        };
+        return Some(Place { bone: first, on_bone, second: None, grow, middle });
     }
     // Two guns of CS2's on one bone of the engine's (a pair lying on the ground): each over
     // one half of the engine's vertices.
@@ -565,10 +601,9 @@ fn apart(a: &[Vec3], b: &[Vec3]) -> f32 {
 /// to lie over it (its points `engine`): its length, height and width along the engine's,
 /// their middles together, turned end for end and upside down whichever way the shapes overlap
 /// best ([`apart`]), then slid along its length to where they overlap best. `muzzles` (the
-/// engine's and CS2's, each in its own space) say which end is which; `top` (the up of the
-/// ground the engine shape lies on, and the point of CS2's on its upper side, when it has one)
-/// keeps that side up and rests it at the engine shape's lowest point.
-fn fit(engine: &[Vec3], cs2: &[Vec3], muzzles: Option<(Vec3, Vec3)>, top: Option<(Vec3, Option<Vec3>)>) -> Option<Mat4> {
+/// engine's and CS2's, each in its own space) say which end is which; `up` (that of the ground
+/// the engine shape lies on) rests it at the engine shape's lowest point.
+fn fit(engine: &[Vec3], cs2: &[Vec3], muzzles: Option<(Vec3, Vec3)>, up: Option<Vec3>) -> Option<Mat4> {
     let (theirs, ours) = (axes(engine)?, axes(cs2)?);
     let placed = |ends: f32, side: f32| {
         let length = theirs.frame.x_axis * ends;
@@ -580,13 +615,8 @@ fn fit(engine: &[Vec3], cs2: &[Vec3], muzzles: Option<(Vec3, Vec3)>, top: Option
     let mut best: Option<(f32, Mat4)> = None;
     for (ends, side) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
         let at = placed(ends, side);
-        // The muzzles at the same end, the upper side up.
+        // The muzzles at the same end.
         if muzzles.is_some_and(|(theirs_at, ours_at)| (theirs_at - theirs.middle).dot(theirs.frame.x_axis) * (at.transform_point3(ours_at) - theirs.middle).dot(theirs.frame.x_axis) < 0.0) {
-            continue;
-        }
-        if let Some((up, Some(top))) = top
-            && (at.transform_point3(top) - theirs.middle).dot(up) < 0.0
-        {
             continue;
         }
         let d = apart(engine, &moved(&at));
@@ -606,12 +636,41 @@ fn fit(engine: &[Vec3], cs2: &[Vec3], muzzles: Option<(Vec3, Vec3)>, top: Option
         }
     }
     // On the ground: its lowest point level with the engine shape's.
-    if let Some((up, _)) = top {
-        let floor = |points: &mut dyn Iterator<Item = Vec3>| points.fold(f32::MAX, |z, p| z.min(p.dot(up)));
-        let lift = floor(&mut engine.iter().copied()) - floor(&mut moved(&slid).into_iter());
-        slid = Mat4::from_translation(up * lift) * slid;
+    if let Some(up) = up {
+        slid = Mat4::from_translation(up * (extent(engine, up).0 - extent(&moved(&slid), up).0)) * slid;
     }
     Some(slid)
+}
+
+/// How far `points` reach along `axis`: the least and the most.
+fn extent(points: &[Vec3], axis: Vec3) -> (f32, f32) {
+    points.iter().map(|p| p.dot(axis)).fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d), hi.max(d)))
+}
+
+/// Where a CS2 shape that lies flat by itself ([`Shape::flat`]; its points `cs2`, in its model's
+/// space) goes in an engine shape's space to lie in its place (its points `engine`) on the
+/// ground whose up is `up`: its +Z up whichever way the engine's stands, its +X along
+/// `forward`, or else along the engine shape's length over the ground, end for end as they
+/// overlap best; over the engine shape's middle, its lowest point level with the engine's.
+fn lay(engine: &[Vec3], cs2: &[Vec3], up: Vec3, forward: Option<Vec3>) -> Option<Mat4> {
+    let theirs = axes(engine)?;
+    let over_ground = |v: Vec3| v.reject_from_normalized(up).try_normalize();
+    let placed = |forward: Vec3| {
+        let left = up.cross(forward);
+        let turn = Mat3::from_cols(forward, left, up);
+        let middle = |axis: Vec3, own: Vec3| {
+            let ((a, b), (c, d)) = (extent(engine, axis), extent(cs2, own));
+            axis * ((a + b) - (c + d)) * 0.5
+        };
+        let level = up * (extent(engine, up).0 - extent(cs2, Vec3::Z).0);
+        Mat4::from_translation(middle(forward, Vec3::X) + middle(left, Vec3::Y) + level) * Mat4::from_mat3(turn)
+    };
+    if let Some(forward) = forward.and_then(over_ground) {
+        return Some(placed(forward));
+    }
+    let length = over_ground(theirs.frame.x_axis).or_else(|| over_ground(theirs.frame.y_axis))?;
+    let apart = |at: &Mat4| apart(engine, &cs2.iter().map(|p| at.transform_point3(*p)).collect::<Vec<_>>());
+    [length, -length].map(placed).into_iter().min_by(|a, b| apart(a).total_cmp(&apart(b)))
 }
 
 #[cfg(test)]
@@ -675,29 +734,44 @@ mod tests {
         assert!(grip.distance(Vec3::new(7.0, 0.0, -6.0)) < 1.0, "grip at {grip:?}");
     }
 
+    /// A box of `size` about `middle`.
+    fn block(middle: Vec3, size: Vec3) -> Vec<Vec3> {
+        let steps = [-0.5, 0.0, 0.5];
+        steps.iter().flat_map(|x| steps.iter().flat_map(move |y| steps.map(|z| middle + size * Vec3::new(*x, *y, z)))).collect()
+    }
+
     #[test]
-    fn a_gun_on_the_ground_rests_level_with_the_engines_its_top_up() {
-        // A flat box (the bomb): thin along Z on the ground; CS2's thin along Y, its top at +Y
-        // or -Y.
-        let slab = |thin: Vec3, long: Vec3| -> Vec<Vec3> {
-            let wide = thin.cross(long);
-            let mut points = Vec::new();
-            for l in [-6.0, 0.0, 6.0] {
-                for w in [-3.0, 0.0, 3.0] {
-                    for t in [-1.0, 1.0] {
-                        points.push(long * l + wide * w + thin * t);
-                    }
-                }
+    fn a_gun_on_the_ground_rests_level_with_the_engines() {
+        let engine = block(Vec3::new(0.0, 0.0, 1.5), Vec3::new(12.0, 6.0, 2.0));
+        let cs2 = block(Vec3::ZERO, Vec3::new(12.0, 2.0, 6.0));
+        let at = fit(&engine, &cs2, None, Some(Vec3::Z)).expect("fitted");
+        let floor = cs2.iter().map(|p| at.transform_point3(*p).z).fold(f32::MAX, f32::min);
+        assert!((floor - 0.5).abs() < 1e-3, "floor at {floor}");
+    }
+
+    #[test]
+    fn the_bomb_lies_flat_its_screen_up_whichever_way_the_engines_stands() {
+        // CS2's bomb: 11 long, 8 wide, 4 thick, its screen at +X on top.
+        let cs2 = block(Vec3::new(-0.5, 0.0, 0.0), Vec3::new(11.0, 8.0, 4.0));
+        let screen = Vec3::new(2.3, 0.0, 2.0);
+        // The engine's planted bomb stands on its edge across the planter's way; its dropped one
+        // is a pack lying on its back.
+        let planted = block(Vec3::new(1.0, 2.0, 3.2), Vec3::new(5.3, 13.6, 6.4));
+        let dropped = block(Vec3::new(1.0, 2.0, 2.9), Vec3::new(10.4, 13.7, 5.8));
+        for (engine, forward) in [(&planted, Some(Vec3::X)), (&dropped, None)] {
+            let at = lay(engine, &cs2, Vec3::Z, forward).expect("laid");
+            assert!((at.transform_vector3(Vec3::Z) - Vec3::Z).length() < 1e-5, "its back on the ground");
+            let laid: Vec<Vec3> = cs2.iter().map(|p| at.transform_point3(*p)).collect();
+            assert!(extent(&laid, Vec3::Z).0.abs() < 1e-4, "level with the engine's lowest point");
+            for axis in [Vec3::X, Vec3::Y] {
+                let ((a, b), (c, d)) = (extent(engine, axis), extent(&laid, axis));
+                assert!((a + b - c - d).abs() < 1e-4, "over the engine's middle");
             }
-            points
-        };
-        let engine: Vec<Vec3> = slab(Vec3::Z, Vec3::X).into_iter().map(|p| p + Vec3::new(0.0, 0.0, 1.5)).collect();
-        let cs2 = slab(Vec3::Y, Vec3::X);
-        for top in [Vec3::new(2.0, 1.0, 0.0), Vec3::new(2.0, -1.0, 0.0)] {
-            let at = fit(&engine, &cs2, None, Some((Vec3::Z, Some(top)))).expect("fitted");
-            assert!(at.transform_point3(top).z > at.transform_point3(Vec3::new(2.0, 0.0, 0.0)).z, "{top:?} is up");
-            let floor = cs2.iter().map(|p| at.transform_point3(*p).z).fold(f32::MAX, f32::min);
-            assert!((floor - 0.5).abs() < 1e-3, "floor at {floor}");
+            let away = (at.transform_point3(screen) - at.transform_point3(Vec3::ZERO)).reject_from_normalized(Vec3::Z).normalize();
+            match forward {
+                Some(forward) => assert!(away.dot(forward) > 0.999, "the screen at the end away from the planter: {away}"),
+                None => assert!(away.dot(Vec3::Y).abs() > 0.999, "along the engine's length: {away}"),
+            }
         }
     }
 

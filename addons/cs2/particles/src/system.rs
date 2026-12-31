@@ -23,7 +23,8 @@ use cs2_assets::snapshot::Snapshot;
 use cs2_assets::{Vpk, read_resource};
 
 mod spritecard;
-pub use spritecard::{Batch, Texels, sprite_instance, trail_instance};
+pub(crate) use spritecard::view_constants;
+pub use spritecard::{Batch, Features, Texels, sprite_instance, trail_instance};
 
 /// The control points a system has.
 const CONTROL_POINTS: usize = 64;
@@ -52,14 +53,39 @@ mod field {
     pub const SCRATCH_VECTOR: i64 = 17;
     pub const SCRATCH_FLOAT: i64 = 18;
     pub const YAW: i64 = 12;
+    pub const PITCH: i64 = 20;
     pub const NORMAL: i64 = 21;
     pub const SCRATCH_FLOAT2: i64 = 26;
+    /// Another the systems keep numbers of their own in (an impact's chips: how fast they
+    /// tumble).
+    pub const SCRATCH_FLOAT3: i64 = 27;
     /// The frame a renderer animating by `ANIMATION_TYPE_MANUAL_FRAMES` shows.
     pub const MANUAL_FRAME: i64 = 38;
+    /// What the renderers hand their shader besides (`SPRITECARD_TEXTURE_PP_SCALE_SHADER_EXTRA_DATA1`
+    /// and `2`).
+    pub const EXTRA_DATA1: i64 = 39;
+    pub const EXTRA_DATA2: i64 = 40;
 }
 
 /// The float attributes a particle keeps, by slot.
-const FLOATS: [i64; 12] = [field::LIFETIME, field::RADIUS, field::ROLL, field::ROLL_SPEED, field::ALPHA, field::TRAIL_LENGTH, field::ALPHA_ALTERNATE, field::SCRATCH_FLOAT, field::SEQUENCE, field::YAW, field::SCRATCH_FLOAT2, field::MANUAL_FRAME];
+const FLOATS: [i64; 16] = [
+    field::LIFETIME,
+    field::RADIUS,
+    field::ROLL,
+    field::ROLL_SPEED,
+    field::ALPHA,
+    field::TRAIL_LENGTH,
+    field::ALPHA_ALTERNATE,
+    field::SCRATCH_FLOAT,
+    field::SEQUENCE,
+    field::YAW,
+    field::SCRATCH_FLOAT2,
+    field::MANUAL_FRAME,
+    field::PITCH,
+    field::SCRATCH_FLOAT3,
+    field::EXTRA_DATA1,
+    field::EXTRA_DATA2,
+];
 const LIFE: usize = 0;
 const RADIUS: usize = 1;
 const ROLL: usize = 2;
@@ -68,7 +94,11 @@ const ALPHA: usize = 4;
 const TRAIL: usize = 5;
 const ALPHA2: usize = 6;
 const SEQUENCE: usize = 8;
+const YAW: usize = 9;
 const MANUAL_FRAME: usize = 11;
+const PITCH: usize = 12;
+const EXTRA1: usize = 14;
+const EXTRA2: usize = 15;
 
 fn slot(field: i64) -> Option<usize> {
     FLOATS.iter().position(|&f| f == field)
@@ -116,6 +146,24 @@ fn vec3(v: &Value, key: &str, default: [f32; 3]) -> [f32; 3] {
 /// The control point a function's transform input names (`m_TransformInput`, `m_TransformStart`).
 fn transform_cp(v: &Value, key: &str) -> usize {
     v.get(key).map_or(0, |t| index(t, "m_nControlPoint", 0))
+}
+
+/// Likewise, none for an input that is off (`PT_TYPE_INVALID`: the world's origin and axes).
+fn transform_cp_or_none(v: &Value, key: &str) -> Option<usize> {
+    let off = v.get(key).is_some_and(|t| t.str("m_nType") == Some("PT_TYPE_INVALID"));
+    (!off).then(|| transform_cp(v, key))
+}
+
+/// The control point a function names by a reference (its number under
+/// `m_controlPointNameString`).
+fn named_cp(v: &Value, key: &str) -> usize {
+    v.get(key).map_or(0, |r| r.str("m_controlPointNameString").and_then(|s| s.parse().ok()).unwrap_or_else(|| index(r, "m_controlPointNameString", 0)))
+}
+
+/// A share of the way from `from` to `to`, held to 0..1; without a way between them, a step
+/// at it.
+fn share(x: f32, from: f32, to: f32) -> f32 {
+    if to != from { ((x - from) / (to - from)).clamp(0.0, 1.0) } else { f32::from(x >= from) }
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -364,8 +412,9 @@ enum Input {
     /// among the system's particles. Normalized, that place over the last's (version 12).
     Number,
     NumberNormalized,
-    /// One of its attributes.
+    /// One of its attributes, as it is or as it was made (`PF_TYPE_PARTICLE_INITIAL_FLOAT`).
     Attribute(i64),
+    Initial(i64),
     /// The system's age.
     CollectionAge,
     ChangeAge(usize),
@@ -391,12 +440,14 @@ enum Map {
 }
 
 /// `CParticleFloatInput`: what it reads and how that maps, the input wrapped into `0..` the
-/// remap's second input or the curve's domain's top when `looped` (`PF_INPUT_MODE_LOOPED`).
+/// remap's second input or the curve's domain's top when `looped` (`PF_INPUT_MODE_LOOPED`);
+/// a random draw is turned negative every other time with `flip` (`m_bHasRandomSignFlip`).
 #[derive(Debug, Clone)]
 struct Float {
     input: Input,
     map: Map,
     looped: bool,
+    flip: bool,
 }
 
 /// What an input reads besides the particle: the control points, the scene's time (by which
@@ -411,6 +462,8 @@ struct Cx<'a> {
     count: f32,
     init: bool,
     world: Option<&'a dyn Collide>,
+    /// The light where the system is, when it is told ([`WorldSystem::light`]).
+    light: Option<[f32; 3]>,
 }
 
 impl Cx<'_> {
@@ -426,8 +479,8 @@ impl Cx<'_> {
 
 /// What the world gives the systems running in it: where along the line from `from` to `to`
 /// (0..1) something solid first stands, if anything does, and the normal of its face there;
-/// whether the sky is open above a point (where rain falls).
-pub trait Collide {
+/// whether the sky is open above a point (where rain falls). Several threads ask it at once.
+pub trait Collide: Sync {
     fn hit(&self, from: [f32; 3], to: [f32; 3]) -> Option<(f32, [f32; 3])>;
     fn open_sky(&self, p: [f32; 3]) -> bool;
 
@@ -438,15 +491,15 @@ pub trait Collide {
 }
 
 /// Nothing to read: a definition's constants.
-const NO_CX: Cx<'static> = Cx { cps: &[], time: 0.0, age: 0.0, dt: 0.0, count: 1.0, init: false, world: None };
+const NO_CX: Cx<'static> = Cx { cps: &[], time: 0.0, age: 0.0, dt: 0.0, count: 1.0, init: false, world: None, light: None };
 
 impl Float {
     fn literal(v: f32) -> Float {
-        Float { input: Input::Literal(v), map: Map::Direct, looped: false }
+        Float { input: Input::Literal(v), map: Map::Direct, looped: false, flip: false }
     }
 
     fn uniform(min: f32, max: f32) -> Float {
-        Float { input: Input::Uniform(min, max), map: Map::Direct, looped: false }
+        Float { input: Input::Uniform(min, max), map: Map::Direct, looped: false, flip: false }
     }
 
     /// `key` of `v` (a number or a `CParticleFloatInput`), `default` without it.
@@ -456,7 +509,7 @@ impl Float {
             return Ok(Float::literal(n as f32));
         }
         // A random draw is the value: its map is the editor's leftover.
-        let random = |input| Ok(Float { input, map: Map::Direct, looped: false });
+        let random = |input| Ok(Float { input, map: Map::Direct, looped: false, flip: flag(x, "m_bHasRandomSignFlip", false) });
         let input = match x.str("m_nType") {
             Some("PF_TYPE_LITERAL") | None => return Ok(Float::literal(num(x, "m_flLiteralValue", default))),
             Some("PF_TYPE_RANDOM_UNIFORM") => return random(Input::Uniform(num(x, "m_flRandomMin", 0.0), num(x, "m_flRandomMax", 1.0))),
@@ -469,6 +522,7 @@ impl Float {
             Some("PF_TYPE_PARTICLE_NUMBER") => Input::Number,
             Some("PF_TYPE_PARTICLE_NUMBER_NORMALIZED") => Input::NumberNormalized,
             Some("PF_TYPE_PARTICLE_FLOAT") => Input::Attribute(x.int("m_nScalarAttribute").unwrap_or(field::RADIUS)),
+            Some("PF_TYPE_PARTICLE_INITIAL_FLOAT") => Input::Initial(x.int("m_nScalarAttribute").unwrap_or(field::RADIUS)),
             Some("PF_TYPE_COLLECTION_AGE") => Input::CollectionAge,
             Some("PF_TYPE_PARTICLE_SPEED") => Input::Speed,
             Some("PF_TYPE_PARTICLE_NOISE") => Input::Noise {
@@ -494,29 +548,42 @@ impl Float {
             Some("PF_MAP_TYPE_CURVE") => Map::Curve(x.get("m_Curve").map_or(Curve { points: Vec::new(), domain: [0.0, 0.0, 1.0, 0.0] }, Curve::parse)),
             Some(other) => return Err(format!("{key}: {other}")),
         };
-        Ok(Float { input, map, looped })
+        Ok(Float { input, map, looped, flip: false })
+    }
+
+    /// A function's strength (`m_flOpStrength`), when it has one.
+    fn strength(o: &Value) -> Result<Option<Float>, String> {
+        o.get("m_flOpStrength").map(|_| Float::parse(o, "m_flOpStrength", 1.0)).transpose()
     }
 
     /// Its value for particle `p`.
     fn eval(&self, cx: &Cx, p: &Particle, rng: &mut Rng) -> f32 {
-        let x = match self.input {
-            Input::Literal(v) => return v,
-            Input::Uniform(a, b) => return lerp(a, b, rng.unit()),
-            Input::Biased { min, max, bend } => return lerp(min, max, bend.apply(rng.unit())).clamp(min.min(max), max.max(min)),
-            Input::Component { cp, axis } => cx.cp(cp)[axis],
+        let turned = |v: f32, rng: &mut Rng| if self.flip && rng.unit() < 0.5 { -v } else { v };
+        let x = match &self.input {
+            Input::Literal(v) => return *v,
+            Input::Uniform(a, b) => {
+                let v = lerp(*a, *b, rng.unit());
+                return turned(v, rng);
+            }
+            Input::Biased { min, max, bend } => {
+                let v = lerp(*min, *max, bend.apply(rng.unit())).clamp(min.min(*max), max.max(*min));
+                return turned(v, rng);
+            }
+            Input::Component { cp, axis } => cx.cp(*cp)[*axis],
             Input::Age => p.age_norm(),
             Input::Seconds => p.age,
             Input::Detail(levels) => levels[DETAIL_LEVEL],
             Input::Number => (if cx.init { p.number } else { p.slot }) as f32,
             Input::NumberNormalized => p.slot as f32 / (cx.count - 1.0).max(1.0),
-            Input::Attribute(f) => p.get(f).unwrap_or(0.0),
+            Input::Attribute(f) => p.get(*f).unwrap_or(0.0),
+            Input::Initial(f) => slot(*f).map_or(0.0, |k| p.f0[k]),
             Input::CollectionAge => cx.age,
             Input::Speed => length(p.vel),
             Input::Noise { out, scale: k, rate, offset } => {
-                let at = add(scale(add(p.pos, scale(rate, cx.time)), k), [offset; 3]);
+                let at = add(scale(add(p.pos, scale(*rate, cx.time)), *k), [*offset; 3]);
                 lerp(out[0], out[1], noise(at) * 0.5 + 0.5)
             }
-            Input::ChangeAge(cp) => cx.cps.get(cp).map_or(f32::MAX, |c| cx.time - c.changed),
+            Input::ChangeAge(cp) => cx.cps.get(*cp).map_or(f32::MAX, |c| cx.time - c.changed),
         };
         match &self.map {
             Map::Direct => x,
@@ -549,6 +616,8 @@ enum Vector {
     Components(Box<[Float; 3]>),
     /// One of the particle's vector attributes.
     Attribute(i64),
+    /// The way it moves (`PVEC_TYPE_PARTICLE_VELOCITY`).
+    Velocity,
     /// Between two vectors by a float's place between two values
     /// (`PVEC_TYPE_FLOAT_INTERP_CLAMPED`, `…_OPEN`).
     Interp(Box<Interp>),
@@ -584,6 +653,7 @@ impl Vector {
             Some("PVEC_TYPE_CP_VALUE") => Vector::CpValue { cp: index(x, "m_nControlPoint", 0), scale: vec3(x, "m_vCPValueScale", [1.0; 3]) },
             Some("PVEC_TYPE_FLOAT_COMPONENTS") => Vector::Components(Box::new([Float::parse(x, "m_FloatComponentX", 0.0)?, Float::parse(x, "m_FloatComponentY", 0.0)?, Float::parse(x, "m_FloatComponentZ", 0.0)?])),
             Some("PVEC_TYPE_PARTICLE_VECTOR") => Vector::Attribute(x.int("m_nVectorAttribute").unwrap_or(field::COLOR)),
+            Some("PVEC_TYPE_PARTICLE_VELOCITY") => Vector::Velocity,
             Some("PVEC_TYPE_RANDOM_UNIFORM") => Vector::Uniform([vec3(x, "m_vRandomMin", [0.0; 3]), vec3(x, "m_vRandomMax", [0.0; 3])]),
             Some(kind @ ("PVEC_TYPE_FLOAT_INTERP_CLAMPED" | "PVEC_TYPE_FLOAT_INTERP_OPEN")) => Vector::Interp(Box::new(Interp {
                 input: Float::parse(x, "m_FloatInterp", 0.0)?,
@@ -618,6 +688,7 @@ impl Vector {
             }
             Vector::Components(c) => [c[0].eval(cx, p, rng), c[1].eval(cx, p, rng), c[2].eval(cx, p, rng)],
             Vector::Attribute(f) => p.get_vec(*f).unwrap_or([0.0; 3]),
+            Vector::Velocity => p.vel,
             Vector::Uniform([lo, hi]) => [0, 1, 2].map(|k| lerp(lo[k], hi[k], rng.unit())),
             Vector::Interp(i) => {
                 let x = i.input.eval(cx, p, rng);
@@ -660,6 +731,49 @@ const WORLD_AXES: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 
 impl Default for Cp {
     fn default() -> Self {
         Cp { pos: [0.0; 3], axes: WORLD_AXES, last: [0.0; 3], last_axes: WORLD_AXES, vel: [0.0; 3], changed: 0.0 }
+    }
+}
+
+/// A scene's or a system's control points. Few are ever placed, the first ones mostly: those
+/// from `placed` on are as they were made, and are neither stepped nor copied.
+#[derive(Debug, Clone)]
+struct Cps {
+    all: Vec<Cp>,
+    placed: usize,
+}
+
+impl Default for Cps {
+    fn default() -> Self {
+        Cps { all: vec![Cp::default(); CONTROL_POINTS], placed: 0 }
+    }
+}
+
+impl std::ops::Deref for Cps {
+    type Target = [Cp];
+
+    fn deref(&self) -> &[Cp] {
+        &self.all
+    }
+}
+
+impl Cps {
+    /// Control point `k`, to be placed.
+    fn get_mut(&mut self, k: usize) -> Option<&mut Cp> {
+        let c = self.all.get_mut(k)?;
+        self.placed = self.placed.max(k + 1);
+        Some(c)
+    }
+
+    /// Those that may have been placed.
+    fn placed_mut(&mut self) -> &mut [Cp] {
+        &mut self.all[..self.placed]
+    }
+
+    /// They are `from`'s from now on.
+    fn copy(&mut self, from: &Cps) {
+        let n = self.placed.max(from.placed);
+        self.all[..n].copy_from_slice(&from.all[..n]);
+        self.placed = from.placed;
     }
 }
 
@@ -783,11 +897,12 @@ impl PathPlace {
     }
 }
 
-/// A pre-emission operator: control points set each step, relative to another.
+/// A pre-emission operator: control points set each step, relative to another (none: in the
+/// world's own terms, a number an effect keeps in one).
 #[derive(Debug, Clone)]
 struct Place {
     cp: usize,
-    from: usize,
+    from: Option<usize>,
     pos: Vector,
 }
 
@@ -835,28 +950,56 @@ enum Emitter {
     Noise { range: [f32; 2], scale: f32, offset: f32, abs: bool, inverted: bool, start: f32, duration: Option<f32> },
     /// Keeps `count` × `scale` alive.
     Maintain { count: f32, scale: Float },
-    /// `count` once the system is `start` old, no more than `per_frame` a step. With
+    /// `count` once the system is `start` old, no more than `per_frame` a step, and of a step's
+    /// only the share its `strength` is. With
     /// `from_killed` (`m_flInitFromKilledParentParticles`, `0x180103820`), every step `count`
     /// × it for each of its parent's particles killed in that step. With a snapshot's control
     /// point (`m_nSnapshotControlPoint`, `0x180104690`): the snapshot's particles, each once
     /// the system is as old as its creation time (none without a snapshot there).
-    Instant { count: Float, start: f32, per_frame: Option<f32>, from_killed: f32, snapshot: Option<usize> },
+    Instant { count: Float, strength: Option<Float>, start: f32, per_frame: Option<f32>, from_killed: f32, snapshot: Option<usize> },
     /// `rate` a second from `start` on, for `duration` (for ever without one).
     Continuous { rate: Float, start: f32, duration: Option<f32> },
 }
 
+/// How much of a drawn colour is the light where the system is (`C_INIT_RandomColor`'s
+/// `m_flTintPerc`), and between what bounds that light [INFERENCE: as Source's initializer of
+/// the name, by the light as a colour's bytes hold it].
+#[derive(Debug, Clone, Copy)]
+struct Tint {
+    share: f32,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl Tint {
+    /// `None` without a share, for a light taken at another control point than the first (the
+    /// one told is the system's own), and for one not laid over plainly (`m_nTintBlendMode`).
+    fn parse(o: &Value) -> Option<Tint> {
+        let plain = index(o, "m_nTintCP", 0) == 0 && o.str("m_nTintBlendMode").is_none();
+        let share = num(o, "m_flTintPerc", 0.0);
+        let bound = |key, or| vec3(o, key, [or; 3]).map(|c| c / 255.0);
+        (plain && share > 0.0).then(|| Tint { share, min: bound("m_TintMin", 0.0), max: bound("m_TintMax", 255.0) })
+    }
+
+    fn apply(&self, color: [f32; 3], light: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|k| lerp(color[k], light[k].max(0.0).powf(1.0 / 2.2).min(self.max[k]).max(self.min[k]), self.share))
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Init {
-    /// The normal moved by a draw between `min` and `max` on each axis, then made a unit when
-    /// `normalize` (`C_INIT_NormalOffset`, `0x15a8b0`; in the world's axes: a control point's
-    /// own, `m_bLocalCoords`, are not taken).
-    NormalOffset { min: [f32; 3], max: [f32; 3], normalize: bool },
+    /// The normal moved by a draw between `min` and `max` on each axis (the world's, or
+    /// control point `cp`'s with one: `m_bLocalCoords`), then made a unit when `normalize`
+    /// (`C_INIT_NormalOffset`, `0x15a8b0`).
+    NormalOffset { cp: Option<usize>, min: [f32; 3], max: [f32; 3], normalize: bool },
     /// The particle's place in a grid around control point 0 (centred unless told), by its
     /// emission's number.
     Grid { counts: [Float; 3], spacing: [Float; 3], centred: bool },
-    Float { input: Float, field: i64, set: Set },
+    /// `C_INIT_InitFloat`: with a `strength`, that much of the way from what the attribute is
+    /// to what it would be set to (past it over 1; `0x18016f630`).
+    Float { input: Float, field: i64, set: Set, strength: Option<Float> },
     Vec { input: Vector, field: i64, normalize: bool, set: Set },
-    Color { min: [f32; 3], max: [f32; 3] },
+    Color { min: [f32; 3], max: [f32; 3], tint: Option<Tint> },
     /// The distance to a control point remapped (`C_INIT_DistanceToCPInit`).
     Distance { field: i64, remap: Remap, cp: usize, set: Set },
     /// A velocity drawn along control point `cp`'s axes between `min` and `max`, plus a speed
@@ -876,8 +1019,14 @@ enum Init {
     /// At `t` along a path (a draw over it by default) plus a draw up to `spread` each way
     /// (`C_INIT_CreateAlongPath`, `0x149b80`).
     AlongPath { path: PathParams, t: Float, spread: Float },
-    /// Moved by a draw between `min` and `max`, along control point `cp`'s axes with `local`.
-    Offset { cp: usize, min: Vector, max: Vector, local: bool },
+    /// Moved by a draw between `min` and `max`, along control point `cp`'s axes with `local`,
+    /// times its radius with `by_radius` (`m_bProportional`).
+    Offset { cp: usize, min: Vector, max: Vector, local: bool, by_radius: bool },
+    /// Sent to control point `cp`, `past` further along the way and to a point within a sphere
+    /// of `spread` about it, from `ahead` along the way, at a speed drawn in `speed`: its life
+    /// is the time it takes, its trail's length longer with `trail`
+    /// (`C_INIT_MoveBetweenPoints`: a tracer's).
+    MoveBetween { cp: usize, speed: [Float; 2], spread: Float, ahead: Float, past: Float, trail: bool },
     /// At control point `cp` plus a draw between `min` and `max`, along its axes with `local`
     /// (`C_INIT_CreateWithinBox`).
     Box { cp: usize, min: Vector, max: Vector, local: bool },
@@ -893,8 +1042,9 @@ enum Init {
     /// A velocity between `min` and `max` (along control point `cp`'s axes, the world's
     /// without one) by noise over the particle's place and the system's time, each component's
     /// noise made positive where `abs` says and turned over where `inv` says, added
-    /// (`C_INIT_InitialVelocityNoise`).
-    VelocityNoise { cp: Option<usize>, min: Vector, max: Vector, scale: Float, scale_loc: Float, abs: [f32; 3], inv: [f32; 3] },
+    /// (`C_INIT_InitialVelocityNoise`); the noise's time runs `offset` ahead [INFERENCE: as
+    /// Source 1's `m_flOffset`].
+    VelocityNoise { cp: Option<usize>, min: Vector, max: Vector, scale: Float, scale_loc: Float, offset: Float, abs: [f32; 3], inv: [f32; 3] },
     /// Its age set ahead, by noise, between `range`'s shares of its life (`C_INIT_AgeNoise`)
     /// [INFERENCE: the share of the life].
     AgeNoise { range: [f32; 2], scale: f32, scale_loc: f32 },
@@ -1001,9 +1151,9 @@ enum Op {
     /// The alpha up from nothing over a share of the life drawn in `times` (seconds without
     /// `proportional`), eased (`C_OP_FadeIn`, `0x1c4300`).
     FadeIn { times: [f32; 2], proportional: bool },
-    /// The alpha down to nothing over the end of the life likewise, eased with `ease`
-    /// (`C_OP_FadeOut`).
-    FadeOut { times: [f32; 2], proportional: bool, ease: bool },
+    /// The alpha down to nothing over the end of the life likewise, eased with `ease`, else
+    /// bent by `bias` (`C_OP_FadeOut`).
+    FadeOut { times: [f32; 2], proportional: bool, ease: bool, bias: f32 },
     /// The position (and the velocity) turning about an axis through a control point, `rate`
     /// degrees a second (`C_OP_MovementRotateParticleAroundAxis`).
     Revolve { axis: [f32; 3], rate: Float, cp: usize },
@@ -1021,10 +1171,10 @@ enum Op {
     /// (`C_OP_TwistAroundAxis`) [INFERENCE: across the axis, its strength not faded].
     Twist { cp: usize, axis: [f32; 3], amount: f32 },
     /// A force of noise across space: the curl of a field `freq` waves a unit wide, `scale`
-    /// strong (`C_OP_CurlNoiseForce`), or noise of four octaves (`C_OP_TurbulenceForce`)
-    /// [INFERENCE: the noise's own].
+    /// strong (`C_OP_CurlNoiseForce`), or noise of four octaves, `strength` of it
+    /// (`C_OP_TurbulenceForce`) [INFERENCE: the noise's own].
     Curl { freq: Vector, scale: Vector },
-    Turbulence { coords: [f32; 4], amounts: [[f32; 3]; 4] },
+    Turbulence { coords: [f32; 4], amounts: [[f32; 3]; 4], strength: Float },
     /// An attribute from its initial value to `output` over `times` of the life
     /// (`C_OP_LerpScalar`).
     Lerp { field: i64, output: Float, times: [f32; 2] },
@@ -1035,14 +1185,17 @@ enum Op {
     /// A force, scaled per particle (`C_OP_PerParticleForce`).
     Force { scale: Float, force: Vector },
     /// Moving (and turning, with `rot`) with control point `cp` as it moves, wholly until a
-    /// share of the life drawn in `start` and not at all past one drawn in `end`, nor when it
-    /// jumped further than `jump` (`C_OP_PositionLock`).
+    /// share of the life drawn in `start` (its whole life and past it with a start of 1,
+    /// `0x1801d8e30`) and not at all past one drawn in `end`, nor when it jumped further than
+    /// `jump` (`C_OP_PositionLock`).
     Lock { cp: usize, start: [f32; 2], end: [f32; 2], rot: bool, jump: f32 },
     /// An attribute rising `rate` a second over `times` of the life
     /// (`C_OP_RampScalarLinearSimple`).
     RampSimple { field: i64, rate: f32, times: [f32; 2] },
-    /// The roll turning `rate` degrees a second (`C_OP_Spin`).
-    Turn { rate: f32 },
+    /// The roll turning `rate` degrees a second, less and less between the system's ages
+    /// `fade_out` (`C_OP_Spin`; `m_flOpStartFadeOutTime`, `m_flOpEndFadeOutTime`; none
+    /// without an end).
+    Turn { rate: f32, fade_out: [f32; 2] },
     /// The yaw turning `rate` degrees a second (`C_OP_SpinYaw`) [INFERENCE: as `C_OP_Spin`
     /// on the yaw].
     TurnYaw { rate: f32 },
@@ -1050,6 +1203,37 @@ enum Op {
     /// drawn between `rates` (degrees a second) times `scale`, kept unit long when `normalize`
     /// (`C_OP_RotateVector`).
     RotateVector { field: i64, axes: [[f32; 3]; 2], rates: [f32; 2], normalize: bool, scale: Float },
+    /// An attribute from how much two directions go together (the cosine between them): what
+    /// `facing` names and control point `to`'s forward axis, `input` mapped onto `output`,
+    /// nothing outside `input` with `active` (`C_OP_RemapDotProductToScalar`: the flash of an
+    /// impact seen along the ricochet).
+    DotProduct { facing: Facing, to: usize, field: i64, input: [f32; 2], output: [f32; 2], active: bool, set: Set },
+    /// A vector attribute set to where control point `cp` is (`C_OP_SetCPtoVector`).
+    CpToVector { cp: usize, field: i64 },
+    /// Gone once it moves slower than this (`C_OP_VelocityDecay`: its step's movement squared
+    /// over the step's length, at or under `min` squared).
+    VelocityDecay { min: f32 },
+    /// Gone once its alpha is this or less (`C_OP_AlphaDecay`).
+    AlphaDecay { min: f32 },
+    /// A vector attribute from `start`, two control points' places and two vector attributes,
+    /// each `scales` times over, the sum `out` times (a unit when it is the normal)
+    /// (`C_OP_CalculateVectorAttribute`).
+    CalculateVector { start: [f32; 3], cps: [usize; 2], fields: [i64; 2], scales: [f32; 4], out: [f32; 3], field: i64 },
+    /// An angle turned `strength` of the way to the direction of `input` across the world's
+    /// ground, half a turn and `offset` on (`C_OP_OrientTo2dDirection`).
+    OrientTo2d { input: Vector, offset: f32, strength: f32, field: i64 },
+    /// A force going from the first of `forces` to the second over the ages `times`
+    /// (`C_OP_TimeVaryingForce`).
+    TimeForce { forces: [[f32; 3]; 2], times: [f32; 2] },
+    /// Its movement held back within `range` of control point `cp`, by its distance's share
+    /// of the range to the power `scale` (`C_OP_DampenToCP`).
+    DampenToCp { cp: usize, range: f32, scale: f32 },
+    /// A tracer's fades over its life, its last step ending where its life ends
+    /// (`C_OP_FadeAndKillForTracers`).
+    TracerFade { fade_in: [f32; 2], fade_out: [f32; 2], alpha: [f32; 2] },
+    /// A vector attribute turned toward the next particle (the one before, with `previous`),
+    /// `share` of the way (`C_OP_PointVectorAtNextParticle`).
+    TowardNext { field: i64, share: f32, previous: bool },
     /// An attribute from the speed, `input` mapped onto `output`, clamped (`C_OP_RemapSpeed`).
     RemapSpeed { field: i64, input: [f32; 2], output: [f32; 2], set: Set },
     /// `C_OP_RandomForce` (`0x10f4f0`): a push drawn anew each step, each axis its own between
@@ -1078,6 +1262,15 @@ enum Op {
     ChildCps { group: i64, first: usize, count: usize, source: Float },
     /// `C_OP_SetPerChildControlPoint` among the operators ([`Pre::PerChildCp`]).
     PerChildCp { group: i64, cp: usize, count: Option<usize>, source: Float },
+}
+
+/// What [`Op::DotProduct`] holds against a control point: another one's forward axis, the way
+/// the particle moves, or its normal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Facing {
+    Cp(usize),
+    Velocity,
+    Normal,
 }
 
 /// `ScalarExpressionType_t`.
@@ -1121,8 +1314,9 @@ enum Pre {
 enum Constraint {
     /// `C_OP_WorldTraceConstraint`: a particle moving into the world stops at it, bouncing back
     /// by `bounce` of its speed into it and sliding on by `slide` of its speed along it; slower
-    /// than `stop` it rests there [INFERENCE: the response, as Source 1's].
-    World { bounce: Float, slide: Float, stop: Float },
+    /// than `stop` it rests there [INFERENCE: the response, as Source 1's]; its normal then the
+    /// face's with `set_normal` (a chip lying flat where it fell).
+    World { bounce: Float, slide: Float, stop: Float, set_normal: bool },
     /// `C_OP_ConstrainDistance`: no nearer control point `cp` (plus `offset`) than `min`, no
     /// further than `max` [INFERENCE: put back along its line from there, as Source 1's].
     Distance { cp: usize, offset: [f32; 3], min: Float, max: Float },
@@ -1132,11 +1326,13 @@ enum Constraint {
 const REST_OFF: f32 = 0.25;
 
 /// A model a renderer draws at each particle (`C_OP_RenderModels`): the first of its list,
-/// turned by the particle's normal unless it ignores it.
+/// turned by the particle's normal unless it ignores it (its up axis along it with `up`,
+/// `m_bOrientZ`, else its forward).
 #[derive(Debug, Clone)]
 struct ModelRender {
     model: Arc<str>,
     ignore_normal: bool,
+    up: bool,
 }
 
 /// A model drawn at a particle: which, where, its axes (forward, left, up) and its scale (the
@@ -1187,6 +1383,12 @@ pub struct Def {
     color: [f32; 3],
     roll: f32,
     spin: f32,
+    /// Its particles' sheet sequence (`m_nConstantSequenceNumber`).
+    sequence: f32,
+    /// How far from the camera it is still drawn in the world (`m_flMaxDrawDistance`).
+    max_draw: f32,
+    /// What runs in its place once this many of it do (`m_hFallback`, `m_nFallbackMaxCount`).
+    fallback: Option<(String, usize)>,
     /// Particles made as it starts (`m_nInitialParticles`).
     initial: usize,
     pre_sim: f32,
@@ -1309,10 +1511,10 @@ impl Def {
                 "C_OP_SetControlPointPositions" => {
                     let from = index(o, "m_nHeadLocation", 0);
                     for k in 1..=4 {
-                        places.push(Place { cp: index(o, &format!("m_nCP{k}"), k), from, pos: Vector::Literal(vec3(o, &format!("m_vecCP{k}Pos"), [0.0; 3])) });
+                        places.push(Place { cp: index(o, &format!("m_nCP{k}"), k), from: Some(from), pos: Vector::Literal(vec3(o, &format!("m_vecCP{k}Pos"), [0.0; 3])) });
                     }
                 }
-                "C_OP_SetSingleControlPointPosition" => places.push(Place { cp: index(o, "m_nCP1", 1), from: transform_cp(o, "m_transformInput"), pos: Vector::parse(o, "m_vecCP1Pos", [0.0; 3]).map_err(at)? }),
+                "C_OP_SetSingleControlPointPosition" => places.push(Place { cp: index(o, "m_nCP1", 1), from: transform_cp_or_none(o, "m_transformInput"), pos: Vector::parse(o, "m_vecCP1Pos", [0.0; 3]).map_err(at)? }),
                 "C_OP_StopAfterCPDuration" => stops.push(Stop {
                     duration: Float::parse(o, "m_flDuration", 1.0).map_err(at)?,
                     destroy: flag(o, "m_bDestroyImmediately", false),
@@ -1352,6 +1554,7 @@ impl Def {
                 "C_OP_MaintainEmitter" if num(o, "m_flEmissionRate", 0.0) == 0.0 => Emitter::Maintain { count: num(o, "m_nParticlesToMaintain", 100.0), scale: float("m_flScale", 1.0)? },
                 "C_OP_InstantaneousEmitter" => Emitter::Instant {
                     count: float("m_nParticlesToEmit", 100.0)?,
+                    strength: Float::strength(o).map_err(at)?,
                     start: float("m_flStartTime", 0.0)?.constant(),
                     per_frame: o.int("m_nMaxEmittedPerFrame").filter(|&n| n > 0).map(|n| n as f32),
                     from_killed: num(o, "m_flInitFromKilledParentParticles", 0.0),
@@ -1385,12 +1588,17 @@ impl Def {
                     spacing: [float("m_nXSpacing", 1.0)?, float("m_nYSpacing", 1.0)?, float("m_nZSpacing", 1.0)?],
                     centred: flag(o, "m_bCenter", true),
                 },
-                "C_INIT_InitFloat" => Init::Float { input: float("m_InputValue", 0.0)?, field: field("m_nOutputField", field::RADIUS), set: set_method(o) },
+                "C_INIT_InitFloat" => Init::Float { input: float("m_InputValue", 0.0)?, field: field("m_nOutputField", field::RADIUS), set: set_method(o), strength: Float::strength(o).map_err(at)? },
                 "C_INIT_InitVec" => Init::Vec { input: vector("m_InputValue", [0.0; 3])?, field: field("m_nOutputField", field::COLOR), normalize: flag(o, "m_bNormalizedOutput", false), set: set_method(o) },
-                "C_INIT_NormalOffset" => Init::NormalOffset { min: vec3(o, "m_OffsetMin", [0.0; 3]), max: vec3(o, "m_OffsetMax", [0.0; 3]), normalize: flag(o, "m_bNormalize", false) },
-                "C_INIT_RandomColor" => Init::Color { min: vec3(o, "m_ColorMin", [255.0; 3]).map(|c| c / 255.0), max: vec3(o, "m_ColorMax", [255.0; 3]).map(|c| c / 255.0) },
+                "C_INIT_NormalOffset" => Init::NormalOffset {
+                    cp: flag(o, "m_bLocalCoords", false).then(|| index(o, "m_nControlPointNumber", 0)),
+                    min: vec3(o, "m_OffsetMin", [0.0; 3]),
+                    max: vec3(o, "m_OffsetMax", [0.0; 3]),
+                    normalize: flag(o, "m_bNormalize", false),
+                },
+                "C_INIT_RandomColor" => Init::Color { min: vec3(o, "m_ColorMin", [255.0; 3]).map(|c| c / 255.0), max: vec3(o, "m_ColorMax", [255.0; 3]).map(|c| c / 255.0), tint: Tint::parse(o) },
                 // Lit at its place [INFERENCE: by a full light: the colour drawn as is].
-                "C_INIT_ColorLitPerParticle" => Init::Color { min: vec3(o, "m_ColorMin", [255.0; 3]).map(|c| c / 255.0), max: vec3(o, "m_ColorMax", [255.0; 3]).map(|c| c / 255.0) },
+                "C_INIT_ColorLitPerParticle" => Init::Color { min: vec3(o, "m_ColorMin", [255.0; 3]).map(|c| c / 255.0), max: vec3(o, "m_ColorMax", [255.0; 3]).map(|c| c / 255.0), tint: None },
                 "C_INIT_DistanceToCPInit" => Init::Distance { field: field("m_nFieldOutput", field::RADIUS), remap: Remap::parse(o, num(o, "m_flRemapBias", 0.5)).map_err(at)?, cp: index(o, "m_nStartCP", 0), set: set_method(o) },
                 "C_INIT_VelocityRandom" => Init::Velocity {
                     cp: index(o, "m_nControlPointNumber", 0),
@@ -1422,7 +1630,21 @@ impl Def {
                     },
                     spread: float("m_fMaxDistance", 0.0)?,
                 },
-                "C_INIT_PositionOffset" => Init::Offset { cp: transform_cp(o, "m_TransformInput"), min: vector("m_OffsetMin", [0.0; 3])?, max: vector("m_OffsetMax", [0.0; 3])?, local: flag(o, "m_bLocalCoords", false) },
+                "C_INIT_PositionOffset" => Init::Offset {
+                    cp: transform_cp(o, "m_TransformInput"),
+                    min: vector("m_OffsetMin", [0.0; 3])?,
+                    max: vector("m_OffsetMax", [0.0; 3])?,
+                    local: flag(o, "m_bLocalCoords", false),
+                    by_radius: flag(o, "m_bProportional", false),
+                },
+                "C_INIT_MoveBetweenPoints" => Init::MoveBetween {
+                    cp: index(o, "m_nEndControlPointNumber", 1),
+                    speed: [float("m_flSpeedMin", 1.0)?, float("m_flSpeedMax", 1.0)?],
+                    spread: float("m_flEndSpread", 0.0)?,
+                    ahead: float("m_flStartOffset", 0.0)?,
+                    past: float("m_flEndOffset", 0.0)?,
+                    trail: flag(o, "m_bTrailBias", false),
+                },
                 "C_INIT_CreateWithinBox" => Init::Box { cp: index(o, "m_nControlPointNumber", 0), min: vector("m_vecMin", [0.0; 3])?, max: vector("m_vecMax", [0.0; 3])?, local: flag(o, "m_bLocalSpace", false) },
                 "C_INIT_GlobalScale" => Init::Scale {
                     scale: num(o, "m_flScale", 1.0),
@@ -1435,14 +1657,12 @@ impl Def {
                 "C_INIT_InheritVelocity" => Init::InheritVelocity { cp: index(o, "m_nControlPointNumber", 0), scale: num(o, "m_flVelocityScale", 1.0) },
                 "C_INIT_InitFloatCollection" => Init::Collection { input: float("m_InputValue", 0.0)?, field: field("m_nOutputField", field::RADIUS), slot: inits.len() },
                 "C_INIT_InitialVelocityNoise" => Init::VelocityNoise {
-                    cp: match o.get("m_TransformInput") {
-                        Some(t) if t.str("m_nType") == Some("PT_TYPE_INVALID") => None,
-                        t => Some(t.map_or(0, |t| index(t, "m_nControlPoint", 0))),
-                    },
+                    cp: transform_cp_or_none(o, "m_TransformInput"),
                     min: vector("m_vecOutputMin", [0.0; 3])?,
                     max: vector("m_vecOutputMax", [1.0; 3])?,
                     scale: float("m_flNoiseScale", 1.0)?,
                     scale_loc: float("m_flNoiseScaleLoc", 0.01)?,
+                    offset: float("m_flOffset", 0.0)?,
                     abs: vec3(o, "m_vecAbsVal", [0.0; 3]),
                     inv: vec3(o, "m_vecAbsValInv", [0.0; 3]),
                 },
@@ -1594,6 +1814,7 @@ impl Def {
                     times: [num(o, "m_flFadeOutTimeMin", 0.25), num(o, "m_flFadeOutTimeMax", 0.25)],
                     proportional: flag(o, "m_bProportional", true),
                     ease: flag(o, "m_bEaseInAndOut", true),
+                    bias: num(o, "m_flFadeBias", 0.5),
                 },
                 "C_OP_MovementRotateParticleAroundAxis" => Op::Revolve { axis: normalized(vec3(o, "m_vecRotAxis", [0.0, 0.0, 1.0])), rate: float("m_flRotRate", 180.0)?, cp: transform_cp(o, "m_TransformInput") },
                 "C_OP_Cull" => Op::Cull { share: num(o, "m_flCullPerc", 0.5), times: [num(o, "m_flCullStart", 0.0), num(o, "m_flCullEnd", 1.0)], exp: num(o, "m_flCullExp", 1.0) },
@@ -1601,6 +1822,7 @@ impl Def {
                 "C_OP_TurbulenceForce" => Op::Turbulence {
                     coords: [num(o, "m_flNoiseCoordScale0", 1.0), num(o, "m_flNoiseCoordScale1", 0.0), num(o, "m_flNoiseCoordScale2", 0.0), num(o, "m_flNoiseCoordScale3", 0.0)],
                     amounts: [vec3(o, "m_vecNoiseAmount0", [1.0; 3]), vec3(o, "m_vecNoiseAmount1", [0.5; 3]), vec3(o, "m_vecNoiseAmount2", [0.25; 3]), vec3(o, "m_vecNoiseAmount3", [0.125; 3])],
+                    strength: float("m_flOpStrength", 1.0)?,
                 },
                 "C_OP_LerpScalar" => Op::Lerp { field: field("m_nFieldOutput", field::RADIUS), output: float("m_flOutput", 0.0)?, times: [num(o, "m_flStartTime", 0.0), num(o, "m_flEndTime", 1.0)] },
                 "C_OP_LocalAccelerationForce" => Op::LocalAccel { cp: index(o, "m_nCP", 0), accel: Vector::parse(o, "m_vecAccel", [0.0; 3]).map_err(at)? },
@@ -1614,7 +1836,7 @@ impl Def {
                     jump: num(o, "m_flJumpThreshold", 512.0),
                 },
                 "C_OP_RampScalarLinearSimple" => Op::RampSimple { field: field("m_nField", field::RADIUS), rate: num(o, "m_Rate", 0.0), times: [num(o, "m_flStartTime", 0.0), num(o, "m_flEndTime", 1.0)] },
-                "C_OP_Spin" => Op::Turn { rate: num(o, "m_nSpinRateDegrees", 0.0) },
+                "C_OP_Spin" => Op::Turn { rate: num(o, "m_nSpinRateDegrees", 0.0), fade_out: [num(o, "m_flOpStartFadeOutTime", 0.0), num(o, "m_flOpEndFadeOutTime", 0.0)] },
                 "C_OP_SpinYaw" => Op::TurnYaw { rate: num(o, "m_nSpinRateDegrees", 0.0) },
                 // What keeps particles on the ground as they move: the one system running it
                 // (the bomb's ground ring) lives a step [INFERENCE: not run].
@@ -1627,6 +1849,54 @@ impl Def {
                     normalize: flag(o, "m_bNormalize", true),
                     scale: float("m_flScale", 1.0)?,
                 },
+                "C_OP_RemapDotProductToScalar" => {
+                    let output = field("m_nFieldOutput", field::RADIUS);
+                    // An alpha takes no more than its 0..1.
+                    let held = |v: f32| if matches!(output, field::ALPHA | field::ALPHA_ALTERNATE) { v.clamp(0.0, 1.0) } else { v };
+                    Op::DotProduct {
+                        facing: match (flag(o, "m_bUseParticleVelocity", false), flag(o, "m_bUseParticleNormal", false)) {
+                            (true, _) => Facing::Velocity,
+                            (_, true) => Facing::Normal,
+                            _ => Facing::Cp(index(o, "m_nInputCP1", 0)),
+                        },
+                        to: index(o, "m_nInputCP2", 0),
+                        field: output,
+                        input: [num(o, "m_flInputMin", 0.0), num(o, "m_flInputMax", 1.0)],
+                        output: [held(num(o, "m_flOutputMin", 0.0)), held(num(o, "m_flOutputMax", 1.0))],
+                        active: flag(o, "m_bActiveRange", false),
+                        set: set_method(o),
+                    }
+                }
+                "C_OP_SetCPtoVector" => Op::CpToVector { cp: index(o, "m_nCPInput", 0), field: field("m_nFieldOutput", field::POSITION) },
+                "C_OP_VelocityDecay" => Op::VelocityDecay { min: num(o, "m_flMinVelocity", 1.0) },
+                "C_OP_AlphaDecay" => Op::AlphaDecay { min: num(o, "m_flMinAlpha", 0.0) },
+                "C_OP_CalculateVectorAttribute" => Op::CalculateVector {
+                    start: vec3(o, "m_vStartValue", [0.0; 3]),
+                    cps: [named_cp(o, "m_nControlPointInput1"), named_cp(o, "m_nControlPointInput2")],
+                    fields: [field("m_nFieldInput1", field::POSITION), field("m_nFieldInput2", field::POSITION)],
+                    scales: [num(o, "m_flControlPointScale1", -1.0), num(o, "m_flControlPointScale2", 0.0), num(o, "m_flInputScale1", 1.0), num(o, "m_flInputScale2", 0.0)],
+                    out: vec3(o, "m_vFinalOutputScale", [1.0; 3]),
+                    field: field("m_nFieldOutput", field::NORMAL),
+                },
+                "C_OP_OrientTo2dDirection" => Op::OrientTo2d {
+                    // The way it moves by default (`PVEC_TYPE_PARTICLE_VELOCITY`).
+                    input: if o.get("m_vecInput").is_some() { Vector::parse(o, "m_vecInput", [0.0; 3]).map_err(at)? } else { Vector::Velocity },
+                    offset: num(o, "m_flRotOffset", 0.0),
+                    strength: num(o, "m_flSpinStrength", 1.0),
+                    field: field("m_nFieldOutput", field::ROLL),
+                },
+                "C_OP_TimeVaryingForce" => Op::TimeForce {
+                    forces: [vec3(o, "m_StartingForce", [0.0; 3]), vec3(o, "m_EndingForce", [0.0; 3])],
+                    times: [num(o, "m_flStartLerpTime", 0.0), num(o, "m_flEndLerpTime", 10.0)],
+                },
+                "C_OP_DampenToCP" => Op::DampenToCp { cp: index(o, "m_nControlPointNumber", 0), range: num(o, "m_flRange", 100.0), scale: num(o, "m_flScale", 1.0) },
+                "C_OP_FadeAndKillForTracers" => Op::TracerFade {
+                    fade_in: [num(o, "m_flStartFadeInTime", 0.0), num(o, "m_flEndFadeInTime", 0.5)],
+                    fade_out: [num(o, "m_flStartFadeOutTime", 0.5), num(o, "m_flEndFadeOutTime", 1.0)],
+                    alpha: [num(o, "m_flStartAlpha", 1.0), num(o, "m_flEndAlpha", 0.0)],
+                },
+                // Wholly toward it by default [INFERENCE: the constructor's value not read].
+                "C_OP_PointVectorAtNextParticle" => Op::TowardNext { field: field("m_nFieldOutput", field::NORMAL), share: float("m_flInterpolation", 1.0)?.constant(), previous: flag(o, "m_bPrevious", false) },
                 "C_OP_RemapSpeed" => Op::RemapSpeed {
                     field: field("m_nFieldOutput", field::RADIUS),
                     input: [num(o, "m_flInputMin", 0.0), num(o, "m_flInputMax", 1.0)],
@@ -1714,6 +1984,11 @@ impl Def {
         let mut models = Vec::new();
         let mut projected = Vec::new();
         for o in functions(&v, "m_Renderers") {
+            // One bending what is behind it (a ripple) reads the frame drawn so far, which these
+            // are not given: its texture alone would be a coloured square.
+            if flag(o, "m_bRefract", false) {
+                continue;
+            }
             let kind = match class(o).as_str() {
                 "C_OP_RenderSprites" => spritecard::Kind::Sprites,
                 "C_OP_RenderTrails" => spritecard::Kind::Trails,
@@ -1737,7 +2012,7 @@ impl Def {
                 }
                 "C_OP_RenderModels" => {
                     if let Some(model) = o.array("m_ModelList").iter().find_map(|m| m.str("m_model").filter(|m| !m.is_empty())) {
-                        models.push(ModelRender { model: model.into(), ignore_normal: flag(o, "m_bIgnoreNormal", false) });
+                        models.push(ModelRender { model: model.into(), ignore_normal: flag(o, "m_bIgnoreNormal", false), up: flag(o, "m_bOrientZ", false) });
                     }
                     continue;
                 }
@@ -1750,7 +2025,12 @@ impl Def {
         for o in functions(&v, "m_Constraints") {
             let float = |key: &str, d: f32| Float::parse(o, key, d).map_err(at);
             match class(o).as_str() {
-                "C_OP_WorldTraceConstraint" => constraints.push(Constraint::World { bounce: float("m_flBounceAmount", 0.0)?, slide: float("m_flSlideAmount", 0.0)?, stop: float("m_flStopSpeed", -1.0)? }),
+                "C_OP_WorldTraceConstraint" => constraints.push(Constraint::World {
+                    bounce: float("m_flBounceAmount", 0.0)?,
+                    slide: float("m_flSlideAmount", 0.0)?,
+                    stop: float("m_flStopSpeed", -1.0)?,
+                    set_normal: flag(o, "m_bSetNormal", false),
+                }),
                 "C_OP_ConstrainDistance" => constraints.push(Constraint::Distance {
                     cp: index(o, "m_nControlPointNumber", 0),
                     offset: vec3(o, "m_CenterOffset", [0.0; 3]),
@@ -1807,6 +2087,9 @@ impl Def {
             color,
             roll: num(&v, "m_flConstantRotation", 0.0),
             spin: num(&v, "m_flConstantRotationSpeed", 0.0),
+            sequence: num(&v, "m_nConstantSequenceNumber", 0.0),
+            max_draw: num(&v, "m_flMaxDrawDistance", f32::MAX),
+            fallback: v.str("m_hFallback").filter(|p| !p.is_empty()).map(|p| (p.to_owned(), index(&v, "m_nFallbackMaxCount", 0))).filter(|f| f.1 > 0),
             initial: index(&v, "m_nInitialParticles", 0),
             pre_sim: num(&v, "m_flPreSimulationTime", 0.0),
             places,
@@ -1922,7 +2205,7 @@ struct Instance {
     def: Arc<DefRef>,
     parent: Option<usize>,
     end: usize,
-    cps: Vec<Cp>,
+    cps: Cps,
     particles: Vec<Particle>,
     emitted: u32,
     started: bool,
@@ -1954,8 +2237,14 @@ struct Instance {
     /// Its particles killed in its last step, as they were (what the systems under it start
     /// from: [`Init::FromKilled`]).
     killed: Vec<Particle>,
+    /// It has nothing left to do ([`Instance::done`]) as of its last step; nor has any under
+    /// it, and it runs no more: an impact's dust outlives a dozen systems of its by seconds.
+    spent: bool,
+    over: bool,
     /// The snapshot bound to a control point: its own definition's, else its parent's.
     snapshot: Option<Bound>,
+    /// The light where it is, when it is told ([`WorldSystem::light`]).
+    light: Option<[f32; 3]>,
 }
 
 /// The hits a system's lifespan traces found (`C_INIT_LifespanFromVelocity`'s plane cache),
@@ -2039,10 +2328,13 @@ impl Camera {
 
 /// The systems a list of instances (parents before their children) runs on: a step of `dt` at
 /// `time`, the scene's control points `cps` and the world `world`.
-fn advance(instances: &mut [Instance], (cps, time, dt): (&[Cp], f32, f32), rng: &mut Rng, (world, viewer): (Option<&dyn Collide>, Option<Cp>)) {
+fn advance(instances: &mut [Instance], (cps, time, dt): (&Cps, f32, f32), rng: &mut Rng, (world, viewer): (Option<&dyn Collide>, Option<Cp>)) {
     for i in 0..instances.len() {
         let (before, rest) = instances.split_at_mut(i);
         let Some((inst, after)) = rest.split_first_mut() else { continue };
+        if inst.over {
+            continue;
+        }
         let parent = inst.parent.and_then(|p| before.get(p));
         if let Some(event) = inst.step(cps, parent, (time, dt), rng, (world, viewer)) {
             let under = inst.end.saturating_sub(i + 1);
@@ -2051,20 +2343,31 @@ fn advance(instances: &mut [Instance], (cps, time, dt): (&[Cp], f32, f32), rng: 
             }
         }
     }
+    for i in instances.iter_mut().filter(|i| !i.over) {
+        i.spent = i.done() && i.killed.is_empty();
+        i.over = i.spent;
+    }
+    // The last first: what runs under one keeps it running, and one that starts as its parent's
+    // particles die waits for them.
+    for i in (0..instances.len()).rev() {
+        let Some(p) = instances[i].parent else { continue };
+        instances[i].over &= instances[p].spent || !instances[i].waits_for_deaths();
+        instances[p].over &= instances[i].over;
+    }
 }
 
-/// What the instances' renderers draw seen by `camera` over a `w` × `h` box, bottom first.
-fn draws(instances: &[Instance], time: f32, camera: &Camera, (w, h): (f32, f32)) -> Vec<Batch> {
+/// What the instances' renderers draw seen by `camera`, bottom first.
+fn draws(instances: &[Instance], time: f32, camera: &Camera) -> Vec<Batch> {
     let mut out = Vec::new();
     let mut rng = Rng(7);
-    for inst in instances.iter().filter(|i| !i.ended) {
+    for inst in instances.iter().filter(|i| !i.ended && !i.particles.is_empty()) {
         let def = inst.def.get();
-        let cx = Cx { cps: &inst.cps, time, age: inst.age, dt: inst.step, count: inst.particles.len() as f32, init: false, world: None };
-        for card in &def.renders {
-            if !inst.particles.is_empty() {
-                out.push(card.batch(&inst.particles, &cx, camera, (w, h), &mut rng));
-            }
+        // Too far from the game's view [INFERENCE: by its first control point].
+        if camera.clip.is_some() && length(sub(inst.cps[0].pos, camera.origin)) > def.max_draw {
+            continue;
         }
+        let cx = Cx { cps: &inst.cps, time, age: inst.age, dt: inst.step, count: inst.particles.len() as f32, init: false, world: None, light: inst.light };
+        out.extend(def.renders.iter().filter_map(|card| card.batch(&inst.particles, &cx, camera, &mut rng)));
     }
     out
 }
@@ -2104,10 +2407,29 @@ pub fn load_def(vpk: &Arc<Vpk>, path: &str) -> Result<Arc<Def>, String> {
     Def::load(vpk, path, 0).map(Arc::new)
 }
 
+/// The system at `path` as [`load_def`] loads it, its own particles drawn by the renderers of
+/// the system at `drawn_by`.
+pub fn load_def_drawn_by(vpk: &Arc<Vpk>, path: &str, drawn_by: &str) -> Result<Arc<Def>, String> {
+    let renders = Def::load(vpk, drawn_by, MAX_DEPTH)?.renders;
+    Ok(Arc::new(Def { renders, ..Def::load(vpk, path, 0)? }))
+}
+
+impl Def {
+    /// What runs in its place, and from how many of it.
+    pub fn fallback(&self) -> Option<(&str, usize)> {
+        self.fallback.as_ref().map(|(path, most)| (path.as_str(), *most))
+    }
+
+    /// How far from the camera it is still drawn.
+    pub fn max_draw(&self) -> f32 {
+        self.max_draw
+    }
+}
+
 /// A system running in the game's world: its control points as the game places them (each
 /// keeping where it was a step ago), its time and its instances.
 pub struct WorldSystem {
-    cps: Vec<Cp>,
+    cps: Cps,
     time: f32,
     instances: Vec<Instance>,
     rng: Rng,
@@ -2123,7 +2445,7 @@ impl WorldSystem {
         let mut rng = Rng(seed | 1);
         let instances = instances_of(root, &mut rng);
         let config = root.configs.iter().find(|c| c.name == config).or_else(|| root.configs.iter().find(|c| c.name != "preview")).cloned();
-        WorldSystem { cps: vec![Cp::default(); CONTROL_POINTS], time: 0.0, instances, rng, config, viewer: None }
+        WorldSystem { cps: Cps::default(), time: 0.0, instances, rng, config, viewer: None }
     }
 
     /// What places its control points.
@@ -2149,18 +2471,27 @@ impl WorldSystem {
         self.viewer = Some(Cp { pos, axes, ..Cp::default() });
     }
 
+    /// The light its particles stand in: each renderer takes its share of it
+    /// (`m_flDiffuseAmount`) beside what glows by itself (`m_flSelfIllumAmount`), and a colour
+    /// drawn with a tint takes it; a full light, and no tint, without it being told.
+    pub fn light(&mut self, light: [f32; 3]) {
+        for i in &mut self.instances {
+            i.light = Some(light);
+        }
+    }
+
     /// A step of `dt` in `world`.
     pub fn step(&mut self, dt: f32, world: Option<&dyn Collide>) {
         if dt <= 0.0 {
             return;
         }
         let dt = dt.min(MAX_STEP);
-        for c in &mut self.cps {
+        for c in self.cps.placed_mut() {
             c.vel = scale(sub(c.pos, c.last), 1.0 / dt);
         }
         self.time += dt;
         advance(&mut self.instances, (&self.cps, self.time, dt), &mut self.rng, (world, self.viewer));
-        for c in &mut self.cps {
+        for c in self.cps.placed_mut() {
             (c.last, c.last_axes) = (c.pos, c.axes);
         }
     }
@@ -2171,17 +2502,7 @@ impl WorldSystem {
     /// One emitting as its parent's particles die is done when every system is (no particle
     /// left anywhere to die); one emitting a snapshot's when it has them all (or none bound).
     pub fn finished(&self) -> bool {
-        self.instances.iter().all(|i| {
-            let spent = i.started
-                && i.def.get().emitters.iter().zip(&i.emitting).all(|(e, &n)| match e {
-                    Emitter::Instant { from_killed, .. } if *from_killed > 0.0 => true,
-                    Emitter::Instant { snapshot: Some(cp), .. } => i.snapshot.as_ref().filter(|(at, _)| at == cp).is_none_or(|(_, snap)| n >= snap.count as f32),
-                    Emitter::Instant { .. } => n == 0.0,
-                    Emitter::Continuous { start, duration: Some(d), .. } | Emitter::Noise { start, duration: Some(d), .. } => i.age >= start + d,
-                    _ => false,
-                });
-            i.ended || ((i.stopped || spent) && i.particles.is_empty())
-        })
+        self.instances.iter().all(|i| i.over || i.done())
     }
 
     /// The particles its systems have, each's.
@@ -2189,9 +2510,9 @@ impl WorldSystem {
         self.instances.iter().map(|i| i.particles.len()).collect()
     }
 
-    /// What its renderers draw seen by `camera` over a `w` × `h` view, bottom first.
-    pub fn draws(&self, camera: &Camera, w: f32, h: f32) -> Vec<Batch> {
-        draws(&self.instances, self.time, camera, (w, h))
+    /// What its renderers draw seen by `camera`, bottom first.
+    pub fn draws(&self, camera: &Camera) -> Vec<Batch> {
+        draws(&self.instances, self.time, camera)
     }
 
     /// The materials its renderers throw onto the world at their particles.
@@ -2218,12 +2539,21 @@ impl WorldSystem {
         out
     }
 
+    /// Where its particles are.
+    pub fn places(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        self.instances.iter().flat_map(|i| i.particles.iter().map(|p| p.pos))
+    }
+
     /// The models its renderers draw at their particles.
     pub fn models(&self) -> Vec<ModelDraw> {
         let mut out = Vec::new();
         for i in &self.instances {
             for m in &i.def.get().models {
-                out.extend(i.particles.iter().map(|p| ModelDraw { model: Arc::clone(&m.model), pos: p.pos, axes: model_axes(p, m.ignore_normal), scale: p.f[RADIUS] }));
+                out.extend(i.particles.iter().map(|p| {
+                    let [f, l, u] = model_axes(p, m.ignore_normal);
+                    let axes = if m.up { [scale(u, -1.0), l, f] } else { [f, l, u] };
+                    ModelDraw { model: Arc::clone(&m.model), pos: p.pos, axes, scale: p.f[RADIUS] }
+                }));
             }
         }
         out
@@ -2249,7 +2579,7 @@ pub struct Setup<'a> {
 /// systems once loaded; the system code gave it and whether code started or stopped it (over
 /// its panel's `particleName` and `startActive`), and whether it ran on at the last frame.
 pub struct Scene {
-    cps: Vec<Cp>,
+    cps: Cps,
     time: f32,
     last: Option<f64>,
     /// `None` until first run; `Some(None)` when its system did not load.
@@ -2261,7 +2591,7 @@ pub struct Scene {
 
 impl Default for Scene {
     fn default() -> Self {
-        Scene { cps: vec![Cp::default(); CONTROL_POINTS], time: 0.0, last: None, systems: None, name: None, active: None, was_live: false }
+        Scene { cps: Cps::default(), time: 0.0, last: None, systems: None, name: None, active: None, was_live: false }
     }
 }
 
@@ -2280,7 +2610,7 @@ fn instances(root: &Arc<Def>, path: Vec<usize>, parent: Option<usize>, out: &mut
         def,
         parent,
         end: me + 1,
-        cps: vec![Cp::default(); CONTROL_POINTS],
+        cps: Cps::default(),
         particles: Vec::new(),
         emitted: 0,
         started: false,
@@ -2298,6 +2628,9 @@ fn instances(root: &Arc<Def>, path: Vec<usize>, parent: Option<usize>, out: &mut
         enabled: Vec::new(),
         once,
         killed: Vec::new(),
+        light: None,
+        spent: false,
+        over: false,
         snapshot,
     });
     for k in 0..children {
@@ -2376,14 +2709,38 @@ impl Scene {
         advance(instances, (&self.cps, self.time, dt), rng, (None, None));
     }
 
-    /// What its renderers draw into a `w` × `h` box, bottom first.
-    pub fn draws(&self, w: f32, h: f32) -> Vec<Batch> {
+    /// What its renderers draw, bottom first.
+    pub fn draws(&self) -> Vec<Batch> {
         let Some(Some(systems)) = self.systems.as_ref() else { return Vec::new() };
-        draws(&systems.instances, self.time, &systems.camera, (w, h))
+        draws(&systems.instances, self.time, &systems.camera)
+    }
+
+    /// Its camera's view over a `w` × `h` box as the shaders read it; `None` without its systems.
+    pub fn view(&self, w: f32, h: f32) -> Option<Arc<[u8]>> {
+        let systems = self.systems.as_ref()?.as_ref()?;
+        Some(view_constants(&systems.camera, w, h))
     }
 }
 
 impl Instance {
+    /// It is over by itself: ended, stopped or spent ([`WorldSystem::finished`]) with no
+    /// particles left.
+    fn done(&self) -> bool {
+        let emitted = |(e, &n): (&Emitter, &f32)| match e {
+            Emitter::Instant { from_killed, .. } if *from_killed > 0.0 => true,
+            Emitter::Instant { snapshot: Some(cp), .. } => self.snapshot.as_ref().filter(|(at, _)| at == cp).is_none_or(|(_, snap)| n >= snap.count as f32),
+            Emitter::Instant { .. } => n == 0.0,
+            Emitter::Continuous { start, duration: Some(d), .. } | Emitter::Noise { start, duration: Some(d), .. } => self.age >= start + d,
+            _ => false,
+        };
+        self.ended || (self.particles.is_empty() && (self.stopped || (self.started && self.def.get().emitters.iter().zip(&self.emitting).all(emitted))))
+    }
+
+    /// It emits as its parent's particles die.
+    fn waits_for_deaths(&self) -> bool {
+        self.def.get().emitters.iter().any(|e| matches!(e, Emitter::Instant { from_killed, .. } if *from_killed > 0.0))
+    }
+
     fn apply(&mut self, event: Event) {
         match event {
             Event::Stop { destroy, end_cap } => {
@@ -2404,7 +2761,7 @@ impl Instance {
 
     /// A step of `dt`: its control points, stops, emission and operators; what befell it, for
     /// the systems under it.
-    fn step(&mut self, scene: &[Cp], parent: Option<&Instance>, (time, dt): (f32, f32), rng: &mut Rng, (world, viewer): (Option<&dyn Collide>, Option<Cp>)) -> Option<Event> {
+    fn step(&mut self, scene: &Cps, parent: Option<&Instance>, (time, dt): (f32, f32), rng: &mut Rng, (world, viewer): (Option<&dyn Collide>, Option<Cp>)) -> Option<Event> {
         if self.ended {
             return None;
         }
@@ -2424,7 +2781,7 @@ impl Instance {
         if let Some(e) = self.end_cap.as_mut() {
             *e += dt;
         }
-        self.cps.clone_from_slice(parent.map_or(scene, |p| &p.cps));
+        self.cps.copy(parent.map_or(scene, |p| &p.cps));
         if let Some(p) = parent {
             let parents = |cp: usize| p.cps.get(cp).map(|c| c.pos);
             self.kept.retain(|&(cp, _, then)| parents(cp) == Some(then));
@@ -2445,8 +2802,8 @@ impl Instance {
         }
         let none = Particle::default();
         for place in &def.places {
-            let pos = place.pos.eval(&Cx { cps: &self.cps, time, age: self.age, dt, count, init: false, world }, &none, rng);
-            let from = self.cps.get(place.from).map_or([0.0; 3], |c| c.pos);
+            let pos = place.pos.eval(&Cx { cps: &self.cps, time, age: self.age, dt, count, init: false, world, light: self.light }, &none, rng);
+            let from = place.from.and_then(|k| self.cps.get(k)).map_or([0.0; 3], |c| c.pos);
             if let Some(c) = self.cps.get_mut(place.cp) {
                 c.pos = add(from, pos);
             }
@@ -2488,19 +2845,19 @@ impl Instance {
                     }
                 }
                 Pre::PerChildCp { group, cp, count, source } => {
-                    let from = source.eval(&Cx { cps: &self.cps, time, age: self.age, dt, count: self.particles.len() as f32, init: false, world }, &none, rng).max(0.0) as usize;
+                    let from = source.eval(&Cx { cps: &self.cps, time, age: self.age, dt, count: self.particles.len() as f32, init: false, world, light: self.light }, &none, rng).max(0.0) as usize;
                     let n = count.unwrap_or(self.particles.len());
                     self.handed_each.extend(self.particles.iter().skip(from).take(n).enumerate().map(|(i, p)| (*group, *cp, i, p.pos)));
                 }
                 Pre::EnableChildren { group, first, most } => {
-                    let most = most.eval(&Cx { cps: &self.cps, time, age: self.age, dt, count: self.particles.len() as f32, init: false, world }, &none, rng);
+                    let most = most.eval(&Cx { cps: &self.cps, time, age: self.age, dt, count: self.particles.len() as f32, init: false, world, light: self.light }, &none, rng);
                     let n = self.particles.len().saturating_sub(*first);
                     self.enabled.push((*group, if most >= 0.0 { n.min(most as usize) } else { n }));
                 }
             }
         }
         let mut event = None;
-        let cx = Cx { cps: &self.cps, time, age: self.age, dt, count, init: false, world };
+        let cx = Cx { cps: &self.cps, time, age: self.age, dt, count, init: false, world, light: self.light };
         // `0x282200`: past `duration` of the system's age (in the end cap too), emission stops.
         for stop in &def.stops {
             let duration = stop.duration.eval(&cx, &none, rng);
@@ -2523,7 +2880,7 @@ impl Instance {
             p.age += dt;
             p.prev = p.pos;
         }
-        let cx = Cx { cps: &self.cps, time, age: self.age, dt, count, init: false, world };
+        let cx = Cx { cps: &self.cps, time, age: self.age, dt, count, init: false, world, light: self.light };
         if !self.stopped {
             let mut emit = if self.started { 0 } else { def.initial };
             for (k, e) in def.emitters.iter().enumerate() {
@@ -2549,21 +2906,24 @@ impl Instance {
                         self.emitting[k] = n as f32;
                         emit += n - next;
                     }
-                    Emitter::Instant { count, start, per_frame, from_killed, .. } if *from_killed > 0.0 => {
+                    Emitter::Instant { count, strength, start, per_frame, from_killed, .. } if *from_killed > 0.0 => {
                         let killed = parent.map_or(0, |p| p.killed.len());
                         if killed > 0 && self.age >= *start {
                             let n = (killed as f32 * count.eval(&cx, &none, rng).max(0.0) * from_killed) as usize;
-                            emit += per_frame.map_or(n, |m| n.min(m as usize));
+                            let n = per_frame.map_or(n, |m| n.min(m as usize));
+                            emit += (n as f32 * strength.as_ref().map_or(1.0, |s| s.eval(&cx, &none, rng))).max(0.0) as usize;
                         }
                     }
-                    Emitter::Instant { count, start, per_frame, .. } => {
+                    // `0x180103820` counts whole particles; `0x180104690` then makes of a
+                    // frame's share as many as the emitter's strength is of it, whole ones too.
+                    Emitter::Instant { count, strength, start, per_frame, .. } => {
                         if self.emitting[k] < 0.0 && self.age >= *start {
-                            self.emitting[k] = count.eval(&cx, &none, rng).max(0.0).round();
+                            self.emitting[k] = count.eval(&cx, &none, rng).max(0.0).trunc();
                         }
                         if self.emitting[k] > 0.0 {
                             let n = per_frame.map_or(self.emitting[k], |m| self.emitting[k].min(m));
                             self.emitting[k] -= n;
-                            emit += n as usize;
+                            emit += (n * strength.as_ref().map_or(1.0, |s| s.eval(&cx, &none, rng))).max(0.0) as usize;
                         }
                     }
                     // `0x108d90`: the rate between the range's ends by a noise over the
@@ -2625,6 +2985,7 @@ impl Instance {
                         let n = n.unwrap_or(self.particles.len());
                         self.handed_each.extend(self.particles.iter().skip(from).take(n).enumerate().map(|(i, p)| (*group, *cp, i, p.pos)));
                     }
+                    Op::TowardNext { field, share, previous } => toward_next(&mut self.particles, *field, *share, *previous),
                     Op::ParentGone => {
                         if parent.is_some_and(|p| p.particles.is_empty()) {
                             self.particles.iter_mut().for_each(|p| p.dead = true);
@@ -2655,10 +3016,30 @@ impl Instance {
     }
 }
 
+/// `C_OP_PointVectorAtNextParticle`: each particle's vector attribute `field` turned `share` of
+/// the way to its next particle's direction (the one's before it with `previous`); the one at
+/// the end, with none there, takes its neighbour's.
+fn toward_next(particles: &mut [Particle], field: i64, share: f32, previous: bool) {
+    let n = particles.len();
+    let mut last = None;
+    for k in 0..n {
+        // From the end that has a neighbour ahead, so that the last can take the one's before.
+        let (here, there) = if previous { (n - 1 - k, (n - 1 - k).checked_sub(1)) } else { (k, Some(k + 1).filter(|&j| j < n)) };
+        let to = match there {
+            Some(j) => normalized(sub(particles[j].pos, particles[here].pos)),
+            None => last.unwrap_or(particles[here].normal),
+        };
+        last = Some(to);
+        let p = &mut particles[here];
+        let v = lerp3(p.get_vec(field).unwrap_or(to), to, share);
+        p.set_vec(field, v);
+    }
+}
+
 /// Constraint `c` on particle `p` moved this step.
 fn constrain(c: &Constraint, p: &mut Particle, cx: &Cx, rng: &mut Rng) {
-    let (bounce, slide, stop) = match c {
-        Constraint::World { bounce, slide, stop } => (bounce, slide, stop),
+    let (bounce, slide, stop, set_normal) = match c {
+        Constraint::World { bounce, slide, stop, set_normal } => (bounce, slide, stop, set_normal),
         Constraint::Distance { cp, offset, min, max } => {
             let center = add(cx.cp(*cp), *offset);
             let off = sub(p.pos, center);
@@ -2685,6 +3066,9 @@ fn constrain(c: &Constraint, p: &mut Particle, cx: &Cx, rng: &mut Rng) {
     let along = sub(p.vel, scale(n, into));
     let (bounce, slide, stop) = (bounce.eval(cx, p, rng), slide.eval(cx, p, rng), stop.eval(cx, p, rng));
     let vel = add(scale(along, slide), scale(n, -into.min(0.0) * bounce));
+    if *set_normal {
+        p.normal = n;
+    }
     p.pos = add(lerp3(p.prev, p.pos, f), scale(n, REST_OFF));
     if length(vel) < stop {
         (p.vel, p.stuck) = ([0.0; 3], true);
@@ -2695,7 +3079,8 @@ fn constrain(c: &Constraint, p: &mut Particle, cx: &Cx, rng: &mut Rng) {
 
 /// A model's axes at particle `p` (forward, left, up): forward along its normal (unless
 /// `ignore_normal`, or it has none: then turned by its yaw), up as near the world's as that
-/// allows, then rolled about forward by its roll [INFERENCE: `C_OP_RenderModels`' basis].
+/// allows (`C_OP_RenderModels`' `0x1802e0f30`: the normal its X), then rolled about forward by
+/// its roll [INFERENCE: the roll].
 fn model_axes(p: &Particle, ignore_normal: bool) -> [[f32; 3]; 3] {
     let n = normalized(p.normal);
     let forward = if ignore_normal || length(n) == 0.0 {
@@ -2768,6 +3153,9 @@ fn spawn(def: &Def, cx: &Cx, (number, slot): (u32, u32), (parent, counters, plan
     let cp0 = cx.cp(0);
     let mut p = Particle { pos: cp0, color: def.color, normal: [0.0, 0.0, 1.0], number, slot, seed: rng.next(), ..Particle::default() };
     (p.f[LIFE], p.f[RADIUS], p.f[ROLL], p.f[SPIN], p.f[ALPHA], p.f[TRAIL], p.f[ALPHA2]) = (def.life, def.radius, def.roll, def.spin, 1.0, 0.1, 1.0);
+    // The shader's extra data 1 without a function setting it [INFERENCE: the systems scale
+    // what it is at first].
+    (p.f[SEQUENCE], p.f[EXTRA1], p.f[EXTRA2]) = (def.sequence, 1.0, 1.0);
     p.made();
     for init in &def.inits {
         match init {
@@ -2781,9 +3169,14 @@ fn spawn(def: &Def, cx: &Cx, (number, slot): (u32, u32), (parent, counters, plan
                     p.pos[a] = cp0[a] + cell[a] as f32 * s[a] - centre;
                 }
             }
-            Init::Float { input, field, set } => {
+            Init::Float { input, field, set, strength } => {
                 let v = input.eval(cx, &p, rng);
+                let before = p.get(*field);
                 p.set(*field, v, *set);
+                if let (Some(s), Some(before), Some(after)) = (strength, before, p.get(*field)) {
+                    let s = s.eval(cx, &p, rng);
+                    p.set(*field, lerp(before, after, s), Set::Value);
+                }
             }
             Init::Vec { input, field, normalize, set } => {
                 let v = input.eval(cx, &p, rng);
@@ -2795,13 +3188,17 @@ fn spawn(def: &Def, cx: &Cx, (number, slot): (u32, u32), (parent, counters, plan
                 };
                 p.set_vec(*field, if *normalize { normalized(v) } else { v });
             }
-            Init::NormalOffset { min, max, normalize } => {
-                let moved = [0, 1, 2].map(|k| p.normal[k] + lerp(min[k], max[k], rng.unit()));
+            Init::NormalOffset { cp, min, max, normalize } => {
+                let off = [0, 1, 2].map(|k| lerp(min[k], max[k], rng.unit()));
+                let moved = add(p.normal, cp.map_or(off, |cp| cx.point(cp).to_world(off)));
                 p.normal = if *normalize && length(moved) > 0.0 { normalized(moved) } else { moved };
             }
-            Init::Color { min, max } => {
+            Init::Color { min, max, tint } => {
                 let t = rng.unit();
                 p.color = lerp3(*min, *max, t);
+                if let (Some(tint), Some(light)) = (tint, cx.light) {
+                    p.color = tint.apply(p.color, light);
+                }
             }
             Init::Distance { field, remap, cp, set } => {
                 let d = length(sub(p.pos, cx.cp(*cp)));
@@ -2870,9 +3267,9 @@ fn spawn(def: &Def, cx: &Cx, (number, slot): (u32, u32), (parent, counters, plan
                 };
                 p.set(*field, v, Set::Value);
             }
-            Init::VelocityNoise { cp, min, max, scale: s, scale_loc, abs, inv } => {
+            Init::VelocityNoise { cp, min, max, scale: s, scale_loc, offset, abs, inv } => {
                 let (s, sl) = (s.eval(cx, &p, rng), scale_loc.eval(cx, &p, rng));
-                let q = add(scale(p.pos, sl), [cx.time * s; 3]);
+                let q = add(scale(p.pos, sl), [(cx.time + offset.eval(cx, &p, rng)) * s; 3]);
                 let n = [noise(q), noise(add(q, [31.4, 0.0, 0.0])), noise(add(q, [0.0, 57.2, 0.0]))];
                 let t = [0, 1, 2].map(|k| match (abs[k] != 0.0, inv[k] != 0.0) {
                     (true, true) => 1.0 - n[k].abs(),
@@ -2990,10 +3387,22 @@ fn spawn(def: &Def, cx: &Cx, (number, slot): (u32, u32), (parent, counters, plan
                 let d = spread.eval(cx, &p, rng);
                 p.pos = add(PathParams::at(path.points(cx, rng), t), [0, 1, 2].map(|_| lerp(-d, d, rng.unit())));
             }
-            Init::Offset { cp, min, max, local } => {
+            Init::Offset { cp, min, max, local, by_radius } => {
                 let (lo, hi) = (min.eval(cx, &p, rng), max.eval(cx, &p, rng));
-                let off = [0, 1, 2].map(|k| lerp(lo[k], hi[k], rng.unit()));
+                let k = if *by_radius { p.f[RADIUS] } else { 1.0 };
+                let off = [0, 1, 2].map(|a| lerp(lo[a], hi[a], rng.unit()) * k);
                 p.pos = add(p.pos, if *local { cx.point(*cp).to_world(off) } else { off });
+            }
+            Init::MoveBetween { cp, speed, spread, ahead, past, trail } => {
+                let around = scale(normalized([rng.unit() - 0.5, rng.unit() - 0.5, rng.unit() - 0.5]), spread.eval(cx, &p, rng) * rng.unit().cbrt());
+                let way = sub(add(cx.cp(*cp), around), p.pos);
+                let dir = normalized(way);
+                let (ahead, past) = (ahead.eval(cx, &p, rng), past.eval(cx, &p, rng));
+                p.pos = add(p.pos, scale(dir, ahead));
+                let far = length(way) + past - ahead + if *trail { p.f[TRAIL] } else { 0.0 };
+                let s = lerp(speed[0].eval(cx, &p, rng), speed[1].eval(cx, &p, rng), rng.unit()).max(1e-3);
+                p.vel = scale(dir, s);
+                p.f[LIFE] = (far / s).max(0.0);
             }
             Init::Ring { cp, per_orbit, radius, thickness, speed, angles, even, xy_only } => {
                 let per = per_orbit.eval(cx, &p, rng);
@@ -3231,12 +3640,12 @@ fn operate(op: &Op, p: &mut Particle, cx: &Cx, (dt, end_cap): (f32, Option<f32>)
                 p.f[ALPHA] = p.f0[ALPHA];
             }
         }
-        Op::FadeOut { times, proportional, ease } => {
+        Op::FadeOut { times, proportional, ease, bias: b } => {
             let t = lerp(times[0], times[1], hashed(p.seed, 9));
             let (x, end) = if *proportional { (age, 1.0) } else { (p.age, p.f[LIFE]) };
             if t > 0.0 && x > end - t {
                 let k = ((x - (end - t)) / t).clamp(0.0, 1.0);
-                p.f[ALPHA] = p.f0[ALPHA] * (1.0 - if *ease { spline(k) } else { k });
+                p.f[ALPHA] = p.f0[ALPHA] * (1.0 - if *ease { spline(k) } else { bias(k, *b) });
             }
         }
         Op::Revolve { axis, rate, cp } => {
@@ -3274,7 +3683,8 @@ fn operate(op: &Op, p: &mut Particle, cx: &Cx, (dt, end_cap): (f32, Option<f32>)
             let c = curl([p.pos[0] * f[0], p.pos[1] * f[1], p.pos[2] * f[2]]);
             p.vel = add(p.vel, scale([c[0] * s[0], c[1] * s[1], c[2] * s[2]], dt));
         }
-        Op::Turbulence { coords, amounts } => {
+        Op::Turbulence { coords, amounts, strength } => {
+            let dt = dt * strength.eval(cx, p, rng);
             for (k, a) in coords.iter().zip(amounts) {
                 if *k != 0.0 {
                     let q = scale(p.pos, *k);
@@ -3361,7 +3771,63 @@ fn operate(op: &Op, p: &mut Particle, cx: &Cx, (dt, end_cap): (f32, Option<f32>)
             p.set(*field, v, *set);
         }
         // The system's own ([`Instance::step`]).
-        Op::ParentGone | Op::ChildCps { .. } | Op::PerChildCp { .. } => {}
+        Op::ParentGone | Op::ChildCps { .. } | Op::PerChildCp { .. } | Op::TowardNext { .. } => {}
+        Op::DotProduct { facing, to, field, input, output, active, set } => {
+            let from = match facing {
+                Facing::Cp(cp) => cx.point(*cp).axes[0],
+                Facing::Velocity => normalized(p.vel),
+                Facing::Normal => p.normal,
+            };
+            let d = dot(from, cx.point(*to).axes[0]);
+            if !*active || (input[0]..=input[1]).contains(&d) {
+                p.set(*field, lerp(output[0], output[1], share(d, input[0], input[1])), *set);
+            }
+        }
+        Op::CpToVector { cp, field } => p.set_vec(*field, cx.cp(*cp)),
+        Op::VelocityDecay { min } => p.dead |= dot(p.vel, p.vel) * dt <= min * min,
+        Op::AlphaDecay { min } => p.dead |= p.f[ALPHA] * p.f[ALPHA2] <= min + f32::EPSILON,
+        Op::CalculateVector { start, cps, fields, scales, out, field } => {
+            let of = |f: i64| p.get_vec(f).unwrap_or([0.0; 3]);
+            let parts = [cx.cp(cps[0]), cx.cp(cps[1]), of(fields[0]), of(fields[1])];
+            let sum = parts.iter().zip(scales).fold(*start, |sum, (v, k)| add(sum, scale(*v, *k)));
+            let v = [sum[0] * out[0], sum[1] * out[1], sum[2] * out[2]];
+            p.set_vec(*field, if *field == field::NORMAL { normalized(v) } else { v });
+        }
+        Op::OrientTo2d { input, offset, strength, field } => {
+            let v = input.eval(cx, p, rng);
+            if let Some(now) = p.get(*field)
+                && (v[0] != 0.0 || v[1] != 0.0)
+            {
+                p.set(*field, lerp(now, v[1].atan2(v[0]).to_degrees() + 180.0 + offset, *strength), Set::Value);
+            }
+        }
+        Op::TimeForce { forces, times } => p.vel = add(p.vel, scale(lerp3(forces[0], forces[1], share(p.age, times[0], times[1])), dt)),
+        Op::DampenToCp { cp, range, scale: power } => {
+            let far = length(sub(p.pos, cx.cp(*cp)));
+            if far < *range {
+                let k = (far / range).powf(*power);
+                p.pos = lerp3(p.prev, p.pos, k);
+                p.vel = scale(p.vel, k);
+            }
+        }
+        Op::TracerFade { fade_in, fade_out, alpha } => {
+            let life = p.f[LIFE];
+            if p.age >= life {
+                // Its last step goes only as far as its life did: it is seen at its end once.
+                let before = p.age - dt;
+                if before >= life {
+                    p.dead = true;
+                    return;
+                }
+                let k = (life - before) / dt;
+                p.pos = lerp3(p.prev, p.pos, k);
+                p.f[TRAIL] *= k;
+            } else if (fade_in[0]..fade_in[1]).contains(&age) {
+                p.f[ALPHA] = p.f0[ALPHA] * lerp(alpha[0], 1.0, spline(share(age, fade_in[0], fade_in[1])));
+            } else if (fade_out[0]..fade_out[1]).contains(&age) {
+                p.f[ALPHA] = p.f0[ALPHA] * lerp(1.0, alpha[1], spline(share(age, fade_out[0], fade_out[1])));
+            }
+        }
         Op::Lock { cp, start, end, rot, jump } => {
             // Made this step where the control point is now: nothing to follow yet.
             let c = cx.point(*cp);
@@ -3370,7 +3836,7 @@ fn operate(op: &Op, p: &mut Particle, cx: &Cx, (dt, end_cap): (f32, Option<f32>)
                 return;
             }
             let (s, e) = (lerp(start[0], start[1], hashed(p.seed, 10)), lerp(end[0], end[1], hashed(p.seed, 11)));
-            let k = if age < s {
+            let k = if age < s || start[0] >= 1.0 {
                 1.0
             } else if e > s {
                 1.0 - ((age - s) / (e - s)).clamp(0.0, 1.0)
@@ -3390,7 +3856,10 @@ fn operate(op: &Op, p: &mut Particle, cx: &Cx, (dt, end_cap): (f32, Option<f32>)
                 p.set(*field, v + rate * dt, Set::Value);
             }
         }
-        Op::Turn { rate } => p.f[ROLL] += rate * dt,
+        Op::Turn { rate, fade_out } => {
+            let faded = if fade_out[1] > 0.0 { share(cx.age, fade_out[0], fade_out[1]) } else { 0.0 };
+            p.f[ROLL] += rate * (1.0 - faded) * dt;
+        }
         Op::TurnYaw { rate } => {
             if let Some(k) = slot(field::YAW) {
                 p.f[k] += rate * dt;
@@ -3443,7 +3912,7 @@ mod tests {
     fn a_looped_input_starts_its_curve_over() {
         // The kill streaks' lines: their warp by the particle's number, every 50th starting over.
         let curve = Curve { points: vec![[0.0, 0.0, 0.02, 0.02], [50.0, 1.0, 0.02, 0.02]], domain: [0.0, 0.0, 50.0, 1.0] };
-        let f = Float { input: Input::Number, map: Map::Curve(curve), looped: true };
+        let f = Float { input: Input::Number, map: Map::Curve(curve), looped: true, flip: false };
         let p = |slot| Particle { slot, ..Particle::default() };
         let at = |n| f.eval(&NO_CX, &p(n), &mut Rng(1));
         assert!((at(60) - at(10)).abs() < 1e-5 && at(10) < at(40), "{} {} {}", at(10), at(40), at(60));
@@ -3491,9 +3960,9 @@ mod tests {
     fn a_ring_turned_a_quarter_by_its_roll_faces_the_camera() {
         // The kill streaks' rings (roll 90, pitch 90): in the XZ plane, which a camera on Y sees.
         let ring = Init::Ring { cp: 0, per_orbit: Float::literal(4.0), radius: Float::literal(10.0), thickness: Float::literal(0.0), speed: [Float::literal(0.0), Float::literal(0.0)], angles: [Float::literal(90.0), Float::literal(0.0), Float::literal(90.0)], even: true, xy_only: true };
-        let def = Def { max: 4, radius: 1.0, life: 1.0, color: [1.0; 3], roll: 0.0, spin: 0.0, initial: 0, pre_sim: 0.0, places: vec![], orients: vec![], choose: vec![], pre: vec![], group: 0, configs: vec![], stops: vec![], emitters: vec![], inits: vec![ring], ops: vec![], renders: vec![], constraints: vec![], models: vec![], projected: vec![], children: vec![], snapshot: None, ordered: false };
+        let def = Def { max: 4, inits: vec![ring], ..def(vec![], vec![], vec![], vec![]) };
         let cps = [Cp::default()];
-        let cx = Cx { cps: &cps, time: 0.0, age: 0.0, dt: 0.0, count: 4.0, init: true, world: None };
+        let cx = Cx { cps: &cps, time: 0.0, age: 0.0, dt: 0.0, count: 4.0, init: true, world: None, light: None };
         let mut counters = Counters::default();
         for n in 0..4 {
             let p = spawn(&def, &cx, (n, n), (None, &mut counters, &mut Planes::default(), None), &mut Rng(1));
@@ -3510,21 +3979,21 @@ mod tests {
         let leave = Init::FromNormal { speed: [10.0, 10.0] };
         let def = Def { inits: vec![out, faster, leave], ..def(vec![], vec![], vec![], vec![]) };
         let cps = [Cp::default()];
-        let cx = Cx { cps: &cps, time: 0.0, age: 0.0, dt: 0.0, count: 1.0, init: true, world: None };
+        let cx = Cx { cps: &cps, time: 0.0, age: 0.0, dt: 0.0, count: 1.0, init: true, world: None, light: None };
         let p = spawn(&def, &cx, (0, 0), (None, &mut Counters::default(), &mut Planes::default(), None), &mut Rng(1));
         assert_eq!(p.vel, [0.0, 300.0, 0.0]);
     }
 
     /// A definition with `ops` and `stops` and no renderers, under `children`.
     fn def(stops: Vec<Stop>, emitters: Vec<Emitter>, ops: Vec<(Op, When)>, children: Vec<Def>) -> Def {
-        Def { snapshot: None, max: 100, radius: 1.0, life: 10.0, color: [1.0; 3], roll: 0.0, spin: 0.0, initial: 0, pre_sim: 0.0, places: vec![], orients: vec![], choose: vec![], pre: vec![], group: 0, configs: vec![], stops, emitters, inits: vec![], ops, renders: vec![], constraints: vec![], models: vec![], projected: vec![], children, ordered: false }
+        Def { snapshot: None, max: 100, radius: 1.0, life: 10.0, color: [1.0; 3], roll: 0.0, spin: 0.0, sequence: 0.0, max_draw: f32::MAX, fallback: None, initial: 0, pre_sim: 0.0, places: vec![], orients: vec![], choose: vec![], pre: vec![], group: 0, configs: vec![], stops, emitters, inits: vec![], ops, renders: vec![], constraints: vec![], models: vec![], projected: vec![], children, ordered: false }
     }
 
     #[test]
     fn a_stop_with_its_end_cap_ends_the_children_and_runs_their_end_cap_functions() {
         // The kill blast's: emission stops at 0.5 s, the end cap's ramp then fades the child out.
         let fade = (Op::Ramp { field: field::ALPHA_ALTERNATE, rate: [-6.0, -6.0] }, When::EndCap);
-        let instant = || Emitter::Instant { count: Float::literal(2.0), start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
+        let instant = || Emitter::Instant { count: Float::literal(2.0), strength: None, start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
         let child = def(vec![], vec![instant()], vec![fade], vec![]);
         let stop = Stop { duration: Float::literal(0.5), destroy: false, end_cap: true, when: When::Always };
         let root = Arc::new(def(vec![stop], vec![instant()], vec![], vec![child]));
@@ -3546,16 +4015,16 @@ mod tests {
     #[test]
     fn a_system_emitting_from_killed_parents_starts_where_each_died_in_that_step_only() {
         // Blood's ground decal: a flying drop dies (its life over), a decal starts where it did.
-        let drop = || Emitter::Instant { count: Float::literal(1.0), start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
+        let drop = || Emitter::Instant { count: Float::literal(1.0), strength: None, start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
         let fly = (Op::Movement { drag: 0.0, gravity: [0.0, 0.0, 0.0] }, When::Always);
-        let mut child = def(vec![], vec![Emitter::Instant { count: Float::literal(1.0), start: 0.0, per_frame: None, from_killed: 1.0, snapshot: None }], vec![], vec![]);
+        let mut child = def(vec![], vec![Emitter::Instant { count: Float::literal(1.0), strength: None, start: 0.0, per_frame: None, from_killed: 1.0, snapshot: None }], vec![], vec![]);
         child.inits = vec![Init::FromKilled { field: field::POSITION }];
         let mut parent = def(vec![], vec![drop()], vec![fly, (Op::Decay, When::Always)], vec![child]);
         parent.life = 0.3;
         parent.inits = vec![Init::Velocity { cp: 0, min: Vector::Literal([100.0, 0.0, 0.0]), max: Vector::Literal([100.0, 0.0, 0.0]), speed: [Float::literal(0.0), Float::literal(0.0)] }];
         let mut list = Vec::new();
         instances(&Arc::new(parent), Vec::new(), None, &mut list);
-        let (cps, mut rng) = (vec![Cp::default(); CONTROL_POINTS], Rng(1));
+        let (cps, mut rng) = (Cps::default(), Rng(1));
         let mut died_at = None;
         for k in 1..=8 {
             let before = list[0].particles.first().map(|p| p.pos);
@@ -3568,6 +4037,24 @@ mod tests {
         assert_eq!(decals.len(), 1, "one decal, as the one drop died: {decals:?}");
         let (at, died) = (decals[0], died_at.unwrap_or_default());
         assert!((at[0] - died[0]).abs() < 1e-3 && at[0] > 20.0, "where it died, not where it started: {at:?} {died:?}");
+        assert!(list[0].spent && !list[1].over && !list[0].over, "the decal lies on, and keeps what is over it");
+    }
+
+    #[test]
+    fn a_system_with_nothing_left_runs_no_more_unless_one_under_it_does() {
+        let now = || Emitter::Instant { count: Float::literal(1.0), strength: None, start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
+        let life = |life: f32| Def { life, ..def(vec![], vec![now()], vec![(Op::Decay, When::Always)], vec![]) };
+        let mut list = Vec::new();
+        instances(&Arc::new(Def { children: vec![life(0.3), life(1.0)], ..life(0.1) }), Vec::new(), None, &mut list);
+        let (cps, mut rng) = (Cps::default(), Rng(1));
+        let mut over = Vec::new();
+        for k in 1..=16 {
+            advance(&mut list, (&cps, 0.1 * k as f32, 0.1), &mut rng, (None, None));
+            over.push(list.iter().map(|i| i.over).collect::<Vec<_>>());
+        }
+        let since = |i: usize| over.iter().position(|o| o[i]);
+        assert!(since(1) < since(2) && since(1).is_some(), "each on its own: {over:?}");
+        assert_eq!(since(0), since(2), "the one they are under with the last of them");
     }
 
     #[test]
@@ -3575,15 +4062,15 @@ mod tests {
         // An HE grenade's spark trails: a system of one particle (emitted half a second in)
         // lets as many of the systems under it run as it has particles, and hands them where
         // its particle is as their control point 1.
-        let later = Emitter::Instant { count: Float::literal(1.0), start: 0.5, per_frame: None, from_killed: 0.0, snapshot: None };
-        let now = || Emitter::Instant { count: Float::literal(1.0), start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
+        let later = Emitter::Instant { count: Float::literal(1.0), strength: None, start: 0.5, per_frame: None, from_killed: 0.0, snapshot: None };
+        let now = || Emitter::Instant { count: Float::literal(1.0), strength: None, start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
         let hand = (Op::ChildCps { group: 0, first: 1, count: 1, source: Float::literal(0.0) }, When::Always);
         let fly = (Op::Movement { drag: 0.0, gravity: [0.0, 0.0, 100.0] }, When::Always);
         let mut parent = def(vec![], vec![later], vec![fly, hand], vec![def(vec![], vec![now()], vec![], vec![])]);
         parent.pre = vec![Pre::EnableChildren { group: 0, first: 0, most: Float::literal(-1.0) }];
         let mut list = Vec::new();
         instances(&Arc::new(parent), Vec::new(), None, &mut list);
-        let (cps, mut rng) = (vec![Cp::default(); CONTROL_POINTS], Rng(1));
+        let (cps, mut rng) = (Cps::default(), Rng(1));
         advance(&mut list, (&cps, 0.25, 0.25), &mut rng, (None, None));
         assert!(list[1].particles.is_empty(), "no particle over it yet: the trail waits");
         for k in 2..5 {
@@ -3600,14 +4087,14 @@ mod tests {
         // point 1; the particle gone, the rope's end stays where it died (not the parent's own
         // control point 1, never placed: the map's origin, a rope across the map) till the
         // parent's own is placed.
-        let now = Emitter::Instant { count: Float::literal(1.0), start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
+        let now = || Emitter::Instant { count: Float::literal(1.0), strength: None, start: 0.0, per_frame: None, from_killed: 0.0, snapshot: None };
         let hand = (Op::PerChildCp { group: 0, cp: 1, count: None, source: Float::literal(0.0) }, When::Always);
         let fly = (Op::Movement { drag: 0.0, gravity: [0.0, 0.0, 100.0] }, When::Always);
-        let mut parent = def(vec![], vec![now], vec![fly, hand, (Op::Decay, When::Always)], vec![def(vec![], vec![], vec![], vec![])]);
+        let mut parent = def(vec![], vec![now()], vec![fly, hand, (Op::Decay, When::Always)], vec![def(vec![], vec![now()], vec![], vec![])]);
         parent.life = 0.6;
         let mut list = Vec::new();
         instances(&Arc::new(parent), Vec::new(), None, &mut list);
-        let (mut cps, mut rng) = (vec![Cp { pos: [500.0, 0.0, 0.0], ..Cp::default() }; CONTROL_POINTS], Rng(1));
+        let (mut cps, mut rng) = (Cps { all: vec![Cp { pos: [500.0, 0.0, 0.0], ..Cp::default() }; CONTROL_POINTS], placed: CONTROL_POINTS }, Rng(1));
         let mut seen = None;
         for k in 1..=5 {
             seen = list[0].particles.first().map(|p| p.pos).or(seen);
@@ -3617,7 +4104,7 @@ mod tests {
         // Handed as it last moved, in the step it died: on up its path from where it was seen.
         let (held, seen) = (list[1].cps[1].pos, seen.unwrap_or_default());
         assert!(seen[2] > 1.0 && held[0] == 500.0 && held[2] > seen[2], "held where it was last handed: {held:?}, last seen at {seen:?}");
-        cps[1].pos = [0.0, 300.0, 0.0];
+        cps.all[1].pos = [0.0, 300.0, 0.0];
         advance(&mut list, (&cps, 1.5, 0.25), &mut rng, (None, None));
         assert_eq!(list[1].cps[1].pos, [0.0, 300.0, 0.0], "the parent's own, once placed");
     }
@@ -3627,7 +4114,7 @@ mod tests {
         // An HE grenade's smoke blast: no nearer its control point than a radius that grows.
         let c = Constraint::Distance { cp: 0, offset: [0.0, 0.0, 10.0], min: Float::literal(50.0), max: Float::literal(80.0) };
         let cps = vec![Cp::default(); CONTROL_POINTS];
-        let cx = Cx { cps: &cps, time: 0.0, age: 0.0, dt: 0.1, count: 1.0, init: false, world: None };
+        let cx = Cx { cps: &cps, time: 0.0, age: 0.0, dt: 0.1, count: 1.0, init: false, world: None, light: None };
         let mut p = Particle { pos: [3.0, 0.0, 14.0], prev: [3.0, 0.0, 14.0], ..Particle::default() };
         constrain(&c, &mut p, &cx, &mut Rng(1));
         assert!((length(sub(p.pos, [0.0, 0.0, 10.0])) - 50.0).abs() < 1e-3 && (p.pos[0] - 30.0).abs() < 1e-3, "pushed out to the inner bound along its line: {:?}", p.pos);
@@ -3663,5 +4150,129 @@ mod tests {
         let cx = Cx { cps: &cps, ..NO_CX };
         operate(&lock, &mut p, &cx, (0.016, None), &mut Rng(1));
         assert!(length(sub(p.pos, [0.0, 10.0, 5.0])) < 1e-4, "{:?}", p.pos);
+    }
+
+    /// Operator `op` on `p` over `dt`, among control points `cps`.
+    fn run(op: &Op, p: &mut Particle, cps: &[Cp], dt: f32) {
+        operate(op, p, &Cx { cps, ..NO_CX }, (dt, None), &mut Rng(1));
+    }
+
+    /// A particle living `life` seconds.
+    fn living(life: f32) -> Particle {
+        let mut p = Particle::default();
+        (p.f[LIFE], p.f[RADIUS], p.f[ALPHA], p.f[ALPHA2], p.f[TRAIL]) = (life, 1.0, 1.0, 1.0, 1.0);
+        p.made();
+        p
+    }
+
+    #[test]
+    fn a_tracer_flies_from_its_start_to_its_end_and_no_further() {
+        // 1000 units at 10000 a second: a tenth of a second's life, run in steps of 0.03; made
+        // as its first step runs, it is past the end by its fourth and seen exactly there.
+        let send = Init::MoveBetween { cp: 1, speed: [Float::literal(10_000.0), Float::literal(10_000.0)], spread: Float::literal(0.0), ahead: Float::literal(0.0), past: Float::literal(0.0), trail: false };
+        let fade = Op::TracerFade { fade_in: [0.2, 0.4], fade_out: [0.95, 1.0], alpha: [0.0, 0.0] };
+        let def = Def { inits: vec![send], ..def(vec![], vec![], vec![], vec![]) };
+        let cps = [Cp::default(), Cp { pos: [0.0, 1000.0, 0.0], ..Cp::default() }];
+        let mut p = spawn(&def, &Cx { cps: &cps, init: true, ..NO_CX }, (0, 0), (None, &mut Counters::default(), &mut Planes::default(), None), &mut Rng(1));
+        assert_eq!((p.vel, p.f[LIFE]), ([0.0, 10_000.0, 0.0], 0.1));
+        let fly = Op::Movement { drag: 0.0, gravity: [0.0; 3] };
+        // Its age 0.03, 0.3 of its life: halfway into the fade in, eased to a half.
+        (p.pos, p.prev, p.age) = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.03);
+        run(&fly, &mut p, &cps, 0.03);
+        run(&fade, &mut p, &cps, 0.03);
+        assert!((p.pos[1] - 300.0).abs() < 1e-2 && (p.f[ALPHA] - 0.5).abs() < 1e-3, "{:?} {}", p.pos, p.f[ALPHA]);
+        (p.pos, p.prev, p.age) = ([0.0, 900.0, 0.0], [0.0, 900.0, 0.0], 0.12);
+        run(&fly, &mut p, &cps, 0.03);
+        run(&fade, &mut p, &cps, 0.03);
+        assert!(!p.dead && (p.pos[1] - 1000.0).abs() < 1e-1, "its last step ends at its end: {:?}", p.pos);
+        p.age = 0.15;
+        run(&fade, &mut p, &cps, 0.03);
+        assert!(p.dead, "and it is gone the step after");
+    }
+
+    #[test]
+    fn a_wisp_keeps_still_near_the_control_points_and_points_along_its_rope() {
+        // 25 from the control point with a range of 100 at the power ½: half of its movement.
+        let damp = Op::DampenToCp { cp: 0, range: 100.0, scale: 0.5 };
+        let mut p = Particle { pos: [25.0, 0.0, 0.0], prev: [15.0, 0.0, 0.0], vel: [100.0, 0.0, 0.0], ..living(1.0) };
+        run(&damp, &mut p, &[Cp::default()], 0.1);
+        assert_eq!((p.pos, p.vel), ([20.0, 0.0, 0.0], [50.0, 0.0, 0.0]));
+        let at = |pos| Particle { pos, normal: [0.0, 0.0, 1.0], ..living(1.0) };
+        let mut rope = [at([0.0, 0.0, 0.0]), at([10.0, 0.0, 0.0]), at([10.0, 5.0, 0.0])];
+        toward_next(&mut rope, field::NORMAL, 1.0, false);
+        assert_eq!(rope.map(|p| p.normal), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], "the last takes its neighbour's");
+    }
+
+    #[test]
+    fn particles_too_slow_or_too_faint_are_gone() {
+        // At 100 steps a second, 10 units a second is 10² × 0.01 = 1: gone; 11 goes on.
+        for (speed, dead) in [(10.0, true), (11.0, false)] {
+            let mut p = Particle { vel: [0.0, speed, 0.0], ..living(1.0) };
+            run(&Op::VelocityDecay { min: 1.0 }, &mut p, &[], 0.01);
+            assert_eq!(p.dead, dead, "at {speed}");
+        }
+        let mut p = living(1.0);
+        run(&Op::AlphaDecay { min: 0.0 }, &mut p, &[], 0.01);
+        assert!(!p.dead);
+        p.f[ALPHA2] = 0.0;
+        run(&Op::AlphaDecay { min: 0.0 }, &mut p, &[], 0.01);
+        assert!(p.dead, "either alpha at nothing");
+    }
+
+    #[test]
+    fn a_tinted_colour_takes_its_share_of_the_light_within_its_bounds() {
+        let tint = Tint { share: 0.5, min: [0.2; 3], max: [0.6; 3] };
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5);
+        assert!(near(tint.apply([1.0, 0.0, 0.0], [4.0, 0.0, 0.4f32.powf(2.2)]), [0.8, 0.1, 0.2]), "bright light, none, and one between the bounds");
+    }
+
+    #[test]
+    fn what_an_impact_reads_of_its_control_points() {
+        // Control point 1 faces up, control point 3 is the viewer 100 units along X.
+        let cps = [Cp::default(), Cp { axes: [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], ..Cp::default() }, Cp::default(), Cp { pos: [100.0, 0.0, 0.0], ..Cp::default() }];
+        // Its flash: a normal 60 degrees off control point 1's way is half along it, mapped from
+        // -1..1 onto 0..1 (the output's below 0 held): three quarters.
+        let normal = [0.75f32.sqrt(), 0.0, 0.5];
+        let mut p = Particle { normal, ..living(1.0) };
+        let flash = Op::DotProduct { facing: Facing::Normal, to: 1, field: field::ALPHA_ALTERNATE, input: [-1.0, 1.0], output: [0.0, 1.0], active: false, set: Set::Value };
+        run(&flash, &mut p, &cps, 0.01);
+        assert!((p.f[ALPHA2] - 0.75).abs() < 1e-6, "{}", p.f[ALPHA2]);
+        // Its smoke turned from the viewer: the way from control point 3 to the particle.
+        let away = Op::CalculateVector { start: [0.0; 3], cps: [3, 0], fields: [field::POSITION; 2], scales: [-1.0, 0.0, 1.0, 0.0], out: [1.0; 3], field: field::NORMAL };
+        p.pos = [100.0, 30.0, 0.0];
+        run(&away, &mut p, &cps, 0.01);
+        assert_eq!(p.normal, [0.0, 1.0, 0.0]);
+        run(&Op::CpToVector { cp: 3, field: field::SCRATCH_VECTOR }, &mut p, &cps, 0.01);
+        assert_eq!(p.scratch, [100.0, 0.0, 0.0]);
+        // A splash along its way: moving along Y (a quarter turn), and half a turn on.
+        p.vel = [0.0, 5.0, 3.0];
+        run(&Op::OrientTo2d { input: Vector::Velocity, offset: 0.0, strength: 1.0, field: field::ROLL }, &mut p, &cps, 0.01);
+        assert!((p.f[ROLL] - 270.0).abs() < 1e-3, "{}", p.f[ROLL]);
+        // A draught growing over four seconds, a quarter of it after one.
+        (p.vel, p.age) = ([0.0; 3], 1.0);
+        run(&Op::TimeForce { forces: [[0.0; 3], [80.0, 40.0, 0.0]], times: [0.0, 4.0] }, &mut p, &cps, 0.5);
+        assert_eq!(p.vel, [10.0, 5.0, 0.0]);
+    }
+
+    #[test]
+    fn a_strength_goes_that_far_from_what_was_there() {
+        // An impact's dust: a radius of 5 set to 3 at a strength of 1.5 goes past it, to 2; its
+        // offset then is by that radius, along control point 0's up (here the world's X).
+        let radius = Init::Float { input: Float::literal(3.0), field: field::RADIUS, set: Set::Value, strength: Some(Float::literal(1.5)) };
+        let half = || Vector::Literal([0.0, 0.0, 0.5]);
+        let out = Init::Offset { cp: 0, min: half(), max: half(), local: true, by_radius: true };
+        let def = Def { radius: 5.0, inits: vec![radius, out], ..def(vec![], vec![], vec![], vec![]) };
+        let cps = [Cp { axes: [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], ..Cp::default() }];
+        let p = spawn(&def, &Cx { cps: &cps, init: true, ..NO_CX }, (0, 0), (None, &mut Counters::default(), &mut Planes::default(), None), &mut Rng(1));
+        assert_eq!((p.f[RADIUS], p.pos), (2.0, [1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_particle_locked_for_its_whole_life_follows_past_it() {
+        // The voice icon's bubble lives a second and never decays: it follows its player on.
+        let lock = Op::Lock { cp: 0, start: [1.0; 2], end: [1.0; 2], rot: false, jump: 512.0 };
+        let mut p = Particle { age: 5.0, ..living(1.0) };
+        run(&lock, &mut p, &[Cp { pos: [3.0, 0.0, 0.0], ..Cp::default() }], 0.01);
+        assert_eq!(p.pos, [3.0, 0.0, 0.0]);
     }
 }

@@ -133,6 +133,8 @@ pub(crate) struct Driver {
     ended: Option<Action>,
     /// When the game's draw for the deploy playing started (`None`: not seen yet).
     deploy_at: Option<f64>,
+    /// The hand the gun is in is the left one ([`Driver::hold_in`]; `None`: not told yet).
+    left_handed: Option<bool>,
     /// The silencer is on (`weapon_is_silenced`), and what it will be once the silencer change
     /// playing gets to its clip's `WPN_SILENCER_ATTACH`/`WPN_SILENCER_DETACH`, where CS2 turns it
     /// (`WPN_SHOW_SILENCER` shows it in the hand around that).
@@ -230,6 +232,7 @@ impl Driver {
             reset: true,
             ended: None,
             deploy_at: None,
+            left_handed: None,
             silenced: true,
             silenced_after: None,
             seed: now.to_bits() as u32 | 1,
@@ -340,6 +343,23 @@ impl Driver {
                 self.speed_through = false;
             }
             Start::Nothing => {}
+        }
+    }
+
+    /// The gun is in the left hand or the right one from `now` on. Changing hands as the player
+    /// `asked`, CS2 holsters the gun and draws it again in the other (client.dll
+    /// `sub_1808E2540`): its deploy plays, at its own pace, a shot cutting it short — the game
+    /// knows nothing of it and lets the player shoot. What the game does with the gun just then
+    /// plays on in the other hand: a reload, a silencer's change, a bomb's planting, a grenade
+    /// held ready. Changed otherwise (the settings, a server's own `cl_righthand`), it is in the
+    /// other hand at once, as in 1.6.
+    pub(crate) fn hold_in(&mut self, left: bool, asked: bool, now: f64) {
+        let changed = self.left_handed.replace(left).is_some_and(|was| was != left);
+        let doing = matches!(self.action, Action::Reload | Action::SilencerAttach | Action::SilencerDetach | Action::C4Plant) || matches!(self.attack, Some(GRENADE_CHARGE | GRENADE_READY));
+        if changed && asked && !doing {
+            self.begin(Action::Deploy, None);
+            self.deploy_at = Some(now);
+            self.cancel_at = None;
         }
     }
 
@@ -579,6 +599,29 @@ mod tests {
         assert_eq!(d.action(), Action::Attack, "the game's idle does not cut the shot");
         d.events([("WPN_ACTION_COMPLETE", 1.0)].into_iter());
         assert_eq!(d.action(), Action::Idle);
+    }
+
+    #[test]
+    fn a_gun_changing_hands_is_drawn_again_unless_something_is_done_with_it() {
+        let mut d = Driver::new("weapon_ak47", "weapon_category_rifle", 30, false, 5.0);
+        d.hold_in(false, false, 5.0);
+        d.events([("WPN_ACTION_COMPLETE", 1.0)].into_iter());
+        d.hold_in(false, true, 6.0);
+        assert_eq!(d.action(), Action::Idle, "the hand it is in already");
+        d.hold_in(true, false, 6.5);
+        assert_eq!(d.action(), Action::Idle, "changed by a server: mirrored alone");
+        d.hold_in(false, true, 7.0);
+        assert_eq!(d.action(), Action::Deploy);
+        d.weapon_action(W::Fire, true, 7.1);
+        assert_eq!(d.action(), Action::Attack, "the game lets the player shoot");
+        d.weapon_action(W::Reload, true, 8.0);
+        d.hold_in(true, true, 8.1);
+        assert_eq!(d.action(), Action::Reload);
+        d.hold_in(true, true, 11.0);
+        assert_eq!(d.action(), Action::Reload, "nor once it is over");
+        d.weapon_action(W::PinPull, true, 12.0);
+        d.hold_in(false, true, 12.1);
+        assert_eq!(d.action(), Action::Attack);
     }
 
     #[test]

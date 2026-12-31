@@ -9,6 +9,7 @@ use glam::{Quat, Vec3};
 use crate::error::{Result, malformed};
 use crate::kv3::{self, Value};
 use crate::resource::Resource;
+use crate::sound::Curve;
 
 const WHAT: &str = "animation";
 
@@ -149,6 +150,25 @@ pub struct ClipSound {
     pub start: f32,
 }
 
+/// A material attribute event (`CNmMaterialAttributeEvent`): over a stretch of the clip, as
+/// fractions of it, an attribute the model's materials read (the bomb's `c4_digits`) has a value,
+/// by its curve over that stretch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipAttribute {
+    pub name: String,
+    pub start: f32,
+    pub duration: f32,
+    pub value: Curve,
+}
+
+impl ClipAttribute {
+    /// The attribute's value at `at` (a fraction of the clip); `None` out of the event's stretch.
+    pub fn at(&self, at: f32) -> Option<f32> {
+        let through = at - self.start;
+        (0.0..self.duration).contains(&through).then(|| self.value.eval(through / self.duration))
+    }
+}
+
 /// A particle event (`CNmParticleEvent` creating a system): the system, the control point
 /// configuration it starts in (`Create_CFG`; none: its own first), its tags (`muzzleflash`)
 /// and when it starts, as a fraction of the clip.
@@ -195,6 +215,8 @@ pub struct Clip {
     pub events: Vec<ClipEvent>,
     /// The sound events, by start.
     pub sounds: Vec<ClipSound>,
+    /// The material attribute events (each attribute's first number, all that the bomb's use).
+    pub attributes: Vec<ClipAttribute>,
     /// Additive: each bone's transform is an offset from the pose it is layered over.
     pub additive: bool,
     tracks: Vec<Track>,
@@ -261,6 +283,15 @@ impl Clip {
             .filter_map(|e| e.str("m_name").filter(|n| !n.is_empty()).map(|n| ClipSound { name: n.to_owned(), start: fraction(e, "m_flStartTime") }))
             .collect();
         sounds.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let attributes = v
+            .array("m_events")
+            .iter()
+            .filter(|e| e.str("_class") == Some("CNmMaterialAttributeEvent"))
+            .filter_map(|e| {
+                let name = e.str("m_attributeName").filter(|n| !n.is_empty())?.to_owned();
+                Some(ClipAttribute { name, start: fraction(e, "m_flStartTime"), duration: fraction(e, "m_flDuration"), value: Curve::from_spline(e.get("m_x")?)? })
+            })
+            .collect();
         Ok(Self {
             skeleton: v.str("m_skeleton").unwrap_or_default().to_owned(),
             frames,
@@ -268,6 +299,7 @@ impl Clip {
             sync,
             events,
             sounds,
+            attributes,
             additive: v.get("m_bIsAdditive").and_then(Value::as_bool).unwrap_or(false),
             tracks,
             data,

@@ -10,7 +10,10 @@
 use crate::avatar::SteamAvatar;
 use crate::controllers::Team;
 use crate::econ::Econ;
+use cs2_panorama::Button;
+use cs2_panorama::css::PanelState;
 use cs2_panorama::tree::Tree;
+use cs2_panorama::ui::TextTooltip;
 
 /// The row snippet `_GetPlayerRowForGameMode` picks (its casual row is not in the layout).
 const ROW: &str = "snippet_scoreboard-classic__row--comp";
@@ -24,6 +27,15 @@ const DEFUSER_IMAGE: &str = "panorama/images/icons/equipment/defuser.vsvg";
 /// How the game's own bots' rows are marked.
 const OURS_ROW: &str = "background-color: #52b4ff2e;";
 const OURS_NAME: &str = "color: #7fd0ff;";
+/// Click actions while the mouse is on the board: a row of a player who can be muted (`MUTE |
+/// table << 8 | player`), and the tables the rows are seen in (`TABLE | table`; a scrolled one
+/// cuts its rows).
+const MUTE: u32 = 0x5400_0000;
+const TABLE: u32 = 0x5410_0000;
+/// What a click on a row does, in CS2's words (the player card's), by whether its player is
+/// muted.
+const MUTE_TEXT: [&str; 2] = ["#SFUI_PlayerDetails_Mute", "#SFUI_PlayerDetails_Unmute"];
+
 /// The teams' logos without a clan's (client.dll's `/icons/ct_logo.svg`, `/icons/t_logo.svg`).
 const TEAM_LOGOS: [(&str, &str); 2] = [("CT", "panorama/images/icons/ct_logo.vsvg"), ("TERRORIST", "panorama/images/icons/t_logo.vsvg")];
 
@@ -41,11 +53,28 @@ pub struct Scoreboard {
     /// The time on the server since the level started (`s_gametime_time`, `M:SS`).
     pub game_time: String,
     pub timeline: Timeline,
+    /// The music kit the local player chose (its name); none for the default one.
+    pub music_kit: Option<String>,
     /// The cursor (layout units) while the mouse is on the scoreboard (CS2's
     /// `cl_scoreboard_mouse_enable_binding`, `+attack2`), and the wheel's notches turned (up
     /// positive) since it showed: the players' table under the cursor scrolls.
     pub mouse: Option<(f32, f32)>,
     pub wheel: i64,
+    /// The player whose row the cursor is on ([`row_at`]).
+    pub hover: Option<u8>,
+}
+
+/// Whether clickable panel `b` is the scoreboard's.
+pub fn is_row(b: &Button) -> bool {
+    (MUTE..TABLE + 3).contains(&b.action)
+}
+
+/// The player whose row is at `(x, y)` (screen pixels) among the clickable panels as last drawn:
+/// one who can be muted, seen in their table.
+pub fn row_at(buttons: &[Button], (x, y): (i32, i32)) -> Option<u8> {
+    let under = |b: &&Button| b.contains(x, y);
+    let table = buttons.iter().filter(under).find_map(|b| b.action.checked_sub(TABLE).filter(|&t| t < 3))?;
+    buttons.iter().filter(under).find_map(|b| u8::try_from(b.action.checked_sub(MUTE | table << 8)?).ok())
 }
 
 /// The rounds of the match (`GetTimeDataJSO`, `GetScoreDataJSO().rounddata`).
@@ -123,6 +152,15 @@ pub struct ScorePlayer {
     pub avatar: Option<SteamAvatar>,
     /// The share of the player's kills made with a headshot, in percent.
     pub headshots: Option<i32>,
+    /// A player whose voice can be muted (not the local one, not a bot).
+    pub voice: Option<Voice>,
+}
+
+/// The voice of a player: their number, and whether the local player muted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Voice {
+    pub player: u8,
+    pub muted: bool,
 }
 
 /// The status cell's image (`GetGameStat('status')`).
@@ -150,6 +188,8 @@ pub struct ScoreboardView {
     /// `id-sb-timeline__segments`, and the rounds made in it for the match's round count.
     segments: Option<usize>,
     rounds: Option<(u32, Vec<RoundPanels>)>,
+    /// What a click on the row under the mouse does.
+    tooltip: Option<TextTooltip>,
 }
 
 /// A round on the timeline (`m_elRounds`): its panel, the CT (top) and T (bottom) halves with
@@ -164,6 +204,8 @@ struct RoundPanels {
 /// A player's row and its stat cells (`m_oElStats`) with their label or image.
 struct Row {
     panel: usize,
+    /// `highlight-row`, which lights up under the mouse.
+    highlight: usize,
     cells: Vec<Cell>,
 }
 
@@ -194,6 +236,11 @@ impl ScoreboardView {
         if let Some(casters) = tree.find(board, "spec-button-group") {
             tree.set_hidden(casters, true);
         }
+        // The board's buttons the mouse brings up (all voices off, other players' content off)
+        // have nothing to do here.
+        if let Some(buttons) = tree.find(board, "id-sb-meta__button-panel") {
+            tree.set_hidden(buttons, true);
+        }
         // `_UpdateTeamInfo`: the team's logo behind its panels (`sb-team-logo-background--CT`).
         for (team, logo) in TEAM_LOGOS {
             for panel in with_class(tree, board, &format!("sb-team-logo-background--{team}")) {
@@ -205,12 +252,14 @@ impl ScoreboardView {
         let title = tree.find(board, "id-sb-meta__labels__mode-map");
         let music_kit = ["id-sb-meta__musickit", "id-sb-meta__musickit-image", "id-sb-meta__musickit-name"].map(|id| tree.find(board, id));
         let segments = tree.find(board, "id-sb-timeline__segments");
-        Some(ScoreboardView { board, wheeled: 0, tables, rows: Vec::new(), title, music_kit, econ, segments, rounds: None })
+        let tooltips = tree.create(root, "CSGOTooltipManager", None, &[], "width: 100%; height: 100%;");
+        let tooltip = TextTooltip::new(tree, tooltips);
+        Some(ScoreboardView { board, wheeled: 0, tables, rows: Vec::new(), title, music_kit, econ, segments, rounds: None, tooltip })
     }
 
     /// `board` into the panels under `root`, with text from `localize`; whether anything
-    /// changed.
-    pub fn apply(&mut self, tree: &mut Tree, root: usize, board: &Scoreboard, localize: &dyn Fn(&str) -> Option<String>) -> bool {
+    /// changed. While the mouse is on it, its clickable rows go in `buttons` ([`row_at`]).
+    pub fn apply(&mut self, tree: &mut Tree, root: usize, board: &Scoreboard, localize: &dyn Fn(&str) -> Option<String>, buttons: &mut Vec<(usize, u32)>) -> bool {
         let mut changed = tree.set_hidden(root, !board.visible);
         if !board.visible {
             self.wheeled = 0;
@@ -246,16 +295,22 @@ impl ScoreboardView {
         changed |= tree.set_var("hltv_viewers", "");
         changed |= tree.set_var("s_gametime_time", board.game_time.as_str());
         changed |= self.apply_timeline(tree, &board.timeline);
-        // The `musickit` stat of the local player (none for a bot): the default kit.
-        let kit = self.econ.music_kit.as_ref().filter(|_| board.players.iter().any(|p| p.local && !p.bot));
+        // The `musickit` stat of the local player (none for a bot): the kit chosen, else the
+        // default one.
+        let kit = self.econ.music_kit(board.music_kit.as_deref()).filter(|_| board.players.iter().any(|p| p.local && !p.bot));
         if let [Some(panel), image, name] = self.music_kit {
             changed |= tree.set_class(panel, "hidden", kit.is_none());
             if let Some((token, src)) = kit {
                 if let Some(image) = image {
-                    changed |= tree.set_src(image, Some(src.as_str()));
+                    changed |= tree.set_src(image, Some(src));
                 }
                 if let Some(name) = name {
-                    changed |= tree.set_text(name, token);
+                    // (One kit's own token has no text in any language.)
+                    let own = board.music_kit.as_ref().filter(|_| localize(token.trim_start_matches('#')).is_none());
+                    changed |= match own {
+                        Some(own) => tree.set_literal(name, own),
+                        None => tree.set_text(name, token),
+                    };
                 }
             }
         }
@@ -267,27 +322,47 @@ impl ScoreboardView {
             let Some(row) = self.new_row(tree, root) else { break };
             self.rows.push(row);
         }
-        let mut last: [Option<usize>; 3] = [None; 3];
+        if board.mouse.is_some() {
+            buttons.extend(self.tables.iter().zip(TABLE..).filter_map(|(t, action)| Some(((*t)?, action))));
+        }
+        // Each table's rows in the players' order, after the unused ones it holds.
+        let slot_of = |player: &ScorePlayer| match player.team {
+            Some(Team::Ct) => 0,
+            Some(Team::Terrorist) => 1,
+            _ => 2,
+        };
+        for (slot, table) in self.tables.iter().enumerate() {
+            if let Some(table) = *table {
+                changed |= tree.place_last(table, self.rows.iter().zip(&order).filter(|(_, p)| slot_of(p) == slot).map(|(row, _)| row.panel));
+            }
+        }
+        let mut hovered = None;
         for (k, row) in self.rows.iter().enumerate() {
             let Some(player) = order.get(k) else {
                 changed |= tree.set_hidden(row.panel, true);
                 continue;
             };
-            let slot = match player.team {
-                Some(Team::Ct) => 0,
-                Some(Team::Terrorist) => 1,
-                _ => 2,
-            };
-            let Some(table) = self.tables[slot] else {
-                changed |= tree.set_hidden(row.panel, true);
+            let slot = slot_of(player);
+            changed |= tree.set_hidden(row.panel, self.tables[slot].is_none());
+            if self.tables[slot].is_none() {
                 continue;
-            };
-            changed |= tree.set_hidden(row.panel, false);
-            changed |= tree.reparent(row.panel, table, last[slot]);
-            last[slot] = Some(row.panel);
+            }
             let steam = player.avatar.as_ref().map(SteamAvatar::path);
             let avatar = steam.as_deref().or_else(|| self.econ.avatar(player.agent.as_deref(), player.team));
             changed |= fill_row(tree, row, player, ["CT", "TERRORIST", "Spectator"][slot], localize, avatar);
+            // A row a click mutes lights up under the mouse and says what the click does.
+            let voice = player.voice.filter(|_| board.mouse.is_some());
+            let hover = voice.filter(|v| board.hover == Some(v.player));
+            changed |= tree.set_state(row.highlight, PanelState::Hover, hover.is_some());
+            if let Some(v) = voice {
+                buttons.push((row.highlight, MUTE | (slot as u32) << 8 | u32::from(v.player)));
+            }
+            if let Some(v) = hover {
+                hovered = Some((row.highlight, MUTE_TEXT[usize::from(v.muted)]));
+            }
+        }
+        if let Some(tooltip) = self.tooltip {
+            changed |= tooltip.show(tree, hovered);
         }
         changed
     }
@@ -336,11 +411,6 @@ impl ScoreboardView {
         let mut wins = [0u32; 2];
         for (k, r) in rounds.iter().enumerate() {
             let rnd = k as u32 + 1;
-            for (_, result, _) in &r.halves {
-                if let Some(result) = *result {
-                    changed |= tree.set_src(result, None);
-                }
-            }
             if let Some(tick) = r.tick {
                 changed |= tree.set_class(tick, "hilite", rnd <= played + 1);
             }
@@ -352,8 +422,8 @@ impl ScoreboardView {
                 let can = t.wins_to_clinch > 0;
                 let shows = [can && rnd == top && top <= bot, can && rnd == bot && bot <= top];
                 for (half, show) in r.halves.iter().zip(shows) {
-                    if let (Some(image), true) = (half.1, show) {
-                        changed |= tree.set_src(image, Some(TROPHY_IMAGE));
+                    if let Some(image) = half.1 {
+                        changed |= tree.set_src(image, show.then_some(TROPHY_IMAGE));
                     }
                     for &c in &half.2 {
                         changed |= tree.set_class(c, "hidden", true);
@@ -418,7 +488,8 @@ impl ScoreboardView {
         if let Some(honor) = tree.find(panel, "jsHonorIcon") {
             tree.set_hidden(honor, true);
         }
-        Some(Row { panel, cells })
+        let highlight = tree.find_class(panel, "highlight-row").unwrap_or(panel);
+        Some(Row { panel, highlight, cells })
     }
 }
 
@@ -533,6 +604,8 @@ fn fill_row(tree: &mut Tree, row: &Row, p: &ScorePlayer, team: &str, localize: &
     changed |= tree.set_class(row.panel, "sb-row--localplayer", p.local);
     changed |= tree.set_class(row.panel, "sb-player-status-dead", p.status == Status::Dead);
     changed |= tree.set_class(row.panel, "bot", p.bot);
+    // `m_isMuted`: CS2's mark over the avatar, the cells washed red.
+    changed |= tree.set_class(row.panel, "muted", p.voice.is_some_and(|v| v.muted));
     // Ours: the row tinted, the name coloured [INFERENCE: CS2 marks no such players].
     changed |= tree.set_style(row.panel, if p.ours { OURS_ROW } else { "" });
     for cell in &row.cells {
@@ -608,4 +681,20 @@ fn with_class(tree: &Tree, root: usize, class: &str) -> Vec<usize> {
         stack.extend(tree.panels[i].children.iter().rev());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_scrolled_out_of_its_table_is_not_under_the_mouse() {
+        let button = |y, h, action| Button { x: 0, y, w: 100, h, action };
+        // The first table cuts its second row, which the layout puts over the second table's.
+        let drawn = [button(0, 20, TABLE), button(20, 40, TABLE | 1), button(0, 20, MUTE | 7), button(20, 20, MUTE | 8), button(20, 20, MUTE | 1 << 8 | 9)];
+        assert_eq!(row_at(&drawn, (5, 5)), Some(7));
+        assert_eq!(row_at(&drawn, (5, 25)), Some(9), "the row seen there");
+        assert_eq!(row_at(&drawn, (5, 45)), None, "no row in the table");
+        assert_eq!(row_at(&drawn[2..], (5, 5)), None, "no table");
+    }
 }

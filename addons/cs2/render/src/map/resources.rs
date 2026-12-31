@@ -13,7 +13,11 @@ pub(super) struct Uploader<'a> {
     pub(super) bc: bool,
 }
 
-impl Uploader<'_> {
+impl<'a> Uploader<'a> {
+    pub(super) fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue, vpk: &'a Vpk) -> Uploader<'a> {
+        Uploader { device, queue, vpk, textures: Textures::new(device), bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) }
+    }
+
     /// `t` as a material samples it (a resource at the size materials are read at).
     pub(super) fn material(&mut self, t: &Texture) -> wgpu::TextureView {
         match t {
@@ -59,10 +63,13 @@ impl Uploader<'_> {
         let (format, pixel) = match image.format {
             ImageFormat::Rgba8 { srgb: true } => (wgpu::TextureFormat::Rgba8UnormSrgb, 4),
             ImageFormat::Rgba8 { srgb: false } => (wgpu::TextureFormat::Rgba8Unorm, 4),
+            ImageFormat::Rg8 => (wgpu::TextureFormat::Rg8Unorm, 2),
             ImageFormat::Rgba16Float => (wgpu::TextureFormat::Rgba16Float, 8),
         };
+        // (Baked light may be drawn anew under other light styles: `styles`.)
+        let drawn = if image.format == ImageFormat::Rgba16Float { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
         let volume = image.depth > 1;
-        let levels = if image.mips && !volume && pixel == 4 { mip_chain(image) } else { vec![image.data.clone()] };
+        let levels = if image.mips && !volume && image.format != ImageFormat::Rgba16Float { mip_chain(image, pixel as usize) } else { vec![image.data.clone()] };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("cs2 map image"),
             size: wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: image.depth.max(1) },
@@ -70,7 +77,7 @@ impl Uploader<'_> {
             sample_count: 1,
             dimension: if volume { wgpu::TextureDimension::D3 } else { wgpu::TextureDimension::D2 },
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | drawn,
             view_formats: &[],
         });
         for (level, data) in levels.iter().enumerate() {
@@ -86,9 +93,9 @@ impl Uploader<'_> {
     }
 }
 
-/// An RGBA8 image's levels down to 1×1, each the average of the level above's 2×2 (in linear
-/// light for sRGB colour).
-pub(super) fn mip_chain(image: &Image) -> Vec<Vec<u8>> {
+/// The levels of an image of `channels` bytes a texel down to 1×1, each the average of the level
+/// above's 2×2 (in linear light for sRGB colour).
+pub(super) fn mip_chain(image: &Image, channels: usize) -> Vec<Vec<u8>> {
     let srgb = image.format == ImageFormat::Rgba8 { srgb: true };
     let to_linear: Vec<f32> = (0..=255u32).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
     let decode = |v: u8, channel: usize| if srgb && channel < 3 { to_linear[usize::from(v)] } else { f32::from(v) / 255.0 };
@@ -98,13 +105,13 @@ pub(super) fn mip_chain(image: &Image) -> Vec<Vec<u8>> {
     while w > 1 || h > 1 {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let Some(above) = levels.last() else { break };
-        let mut next = vec![0u8; nw * nh * 4];
+        let mut next = vec![0u8; nw * nh * channels];
         for y in 0..nh {
             for x in 0..nw {
-                for c in 0..4 {
-                    let at = |sx: usize, sy: usize| above.get(((sy.min(h - 1) * w) + sx.min(w - 1)) * 4 + c).copied().unwrap_or(0);
+                for c in 0..channels {
+                    let at = |sx: usize, sy: usize| above.get(((sy.min(h - 1) * w) + sx.min(w - 1)) * channels + c).copied().unwrap_or(0);
                     let sum = decode(at(2 * x, 2 * y), c) + decode(at(2 * x + 1, 2 * y), c) + decode(at(2 * x, 2 * y + 1), c) + decode(at(2 * x + 1, 2 * y + 1), c);
-                    next[(y * nw + x) * 4 + c] = encode(sum / 4.0, c);
+                    next[(y * nw + x) * channels + c] = encode(sum / 4.0, c);
                 }
             }
         }
@@ -173,6 +180,8 @@ impl Layouts {
                 texture(13, d2),
                 wgpu::BindGroupLayoutEntry { binding: 14, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: d3, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 15, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                uniform(16),
+                uniform(17),
             ],
         });
         let generic = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -352,7 +361,7 @@ pub(super) enum Variant {
 /// bias; alpha to coverage where the targets have samples to cover, in its colour passes).
 pub(super) fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, Targets { color, depth, samples }: Targets, pass: Pass, variant: Variant, state: RenderState) -> wgpu::RenderPipeline {
     const VERTEX: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x2, 5 => Unorm8x4, 11 => Float32x2, 12 => Unorm8x4];
-    const INSTANCE: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Uint32];
+    const INSTANCE: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Uint32, 13 => Float32, 14 => Float32];
     // The water's output replaces what is behind it, its depth written [INFERENCE: its pixel
     // program's output alpha is 1, its render state the default's]; a rope blends over the frame
     // after its depth prepass.
@@ -420,6 +429,11 @@ pub(super) struct FrameGroups {
     pub(super) particle_fog: crate::particle_scene::ViewFog,
     /// The light probe volumes for CS2's own programs ([`crate::particle_scene::Probes`]).
     pub(super) probes: crate::particle_scene::Probes,
+    /// The engine's dynamic lights and its [`LightCurve`] ([`Map::set_light_curve`]).
+    pub(super) dynamic: wgpu::Buffer,
+    pub(super) curve: wgpu::Buffer,
+    /// The baked light the shaders read, for its light styles to be drawn into ([`Relight`]).
+    pub(super) irradiance: wgpu::TextureView,
 }
 
 pub(super) fn frame_group(uploader: &mut Uploader, layouts: &Layouts, l: &Lighting) -> FrameGroups {
@@ -483,8 +497,10 @@ pub(super) fn frame_group(uploader: &mut Uploader, layouts: &Layouts, l: &Lighti
     let device = uploader.device;
     let volumes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 map volumes"), contents: bytemuck::cast_slice(&rows), usage: wgpu::BufferUsages::STORAGE });
     let env_maps = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 map environment maps"), contents: bytemuck::cast_slice(&env_rows), usage: wgpu::BufferUsages::STORAGE });
-    let uniform_buffer = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size_of::<FrameUniform>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    let (frame, mirror_frame) = (uniform_buffer("cs2 map frame"), uniform_buffer("cs2 map mirrored frame"));
+    let uniform_buffer = |label: &str, size: u64| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let frame_size = size_of::<FrameUniform>() as u64;
+    let (frame, mirror_frame) = (uniform_buffer("cs2 map frame", frame_size), uniform_buffer("cs2 map mirrored frame", frame_size));
+    let (dynamic, curve) = (uniform_buffer("cs2 map dynamic lights", dlights::DYNAMIC_SIZE), uniform_buffer("cs2 map light curve", size_of::<dlights::CurveUniform>() as u64));
     let clamp = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("cs2 map clamp"),
         mag_filter: wgpu::FilterMode::Linear,
@@ -532,6 +548,8 @@ pub(super) fn frame_group(uploader: &mut Uploader, layouts: &Layouts, l: &Lighti
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&water_waves) },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&foliage_noise) },
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::Sampler(&trilinear_wrap) },
+                wgpu::BindGroupEntry { binding: 16, resource: dynamic.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: curve.as_entire_binding() },
             ],
         })
     };
@@ -549,7 +567,7 @@ pub(super) fn frame_group(uploader: &mut Uploader, layouts: &Layouts, l: &Lighti
         sun_dir,
         sun_color,
         ambient: l.ambient,
-        counts: [l.lightmap_scale[0], l.lightmap_scale[1], count as f32, 0.0],
+        counts: [l.lightmap_scale[0], l.lightmap_scale[1], count as f32, 1.0],
         fog: l.fog.as_ref().map_or([[0.0; 4]; 4], |f| fog_constants(f, fog_mips)),
         mirror: [0.0; 4],
         screen: [0.0; 4],
@@ -567,7 +585,7 @@ pub(super) fn frame_group(uploader: &mut Uploader, layouts: &Layouts, l: &Lighti
     };
     let particle_fog = crate::particle_scene::ViewFog { gradient: l.gradient_fog.as_ref().map(gradient_fog_constants), cube: l.fog.as_ref().map(|f| fog_constants(f, fog_mips)) };
     let probe_table = crate::particle_scene::Probes::new(l.probes.as_ref().map_or(&[][..], |p| &p.volumes), atlas_size, probes.clone(), probe_shadows.clone());
-    FrameGroups { main: (main, frame), mirror: (mirror, mirror_frame), reflection: (reflection, reflection_depth), lut, uniform, fog_sky: fog_view.clone(), particle_fog, probes: probe_table }
+    FrameGroups { main: (main, frame), mirror: (mirror, mirror_frame), reflection: (reflection, reflection_depth), lut, uniform, fog_sky: fog_view.clone(), particle_fog, probes: probe_table, dynamic, curve, irradiance }
 }
 
 /// The frame's post-processing constants as materialsystem2 builds them from `post`
@@ -659,6 +677,18 @@ pub(super) fn fog_constants(f: &Fog, mips: u32) -> [[f32; 4]; 4] {
         [f.start * f.start, limit[0], limit[1], f.max_opacity],
         [f.brightness, 1.0, 0.0, 0.0],
     ]
+}
+
+/// [`fog_constants`], its sky `share` as bright.
+pub(super) fn fog_under(mut rows: [[f32; 4]; 4], share: f32) -> [[f32; 4]; 4] {
+    rows[3][0] *= share;
+    rows
+}
+
+/// [`gradient_fog_constants`], its colour `share` as bright.
+pub(super) fn gradient_fog_under(mut rows: [[f32; 4]; 4], share: f32) -> [[f32; 4]; 4] {
+    rows[2][..3].iter_mut().for_each(|c| *c *= share);
+    rows
 }
 
 /// A probe volume's row (`map.wgsl`'s `Volume`), its atlas `atlas` texels (six slices deep).

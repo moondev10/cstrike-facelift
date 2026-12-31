@@ -1,11 +1,12 @@
 //! The original's options that CS2's settings lack (its multiplayer, keyboard, mouse, audio,
 //! voice and video pages and `user.scr`'s advanced options), as rows of CS2's own controls in
-//! its tabs' sections, labelled with the original's text. Left out: the spray image (the
-//! original converts it into `tempdecal.wad`), the voice mixer's transmit volume and boost, the
-//! content lock, the player model and colours (Counter-Strike has none), the original's
-//! crosshair and radar type (CS2's draw in their place).
+//! its tabs' sections, labelled with the original's text. Left out: the voice mixer's transmit
+//! volume and boost, the content lock, the player model and colours (Counter-Strike has none),
+//! the original's crosshair and radar type (CS2's draw in their place).
 
 use cs2_panorama::layout::Node;
+
+use crate::spray;
 
 /// A row's control.
 pub enum Kind {
@@ -17,6 +18,10 @@ pub enum Kind {
     Text(&'static str),
     /// A command's key binding.
     Bind(&'static str),
+    /// The spray's list and its picture ([`crate::spray`]).
+    Spray,
+    /// A line of text on the rows before it (its label).
+    Note,
 }
 
 pub struct Row {
@@ -27,6 +32,19 @@ pub struct Row {
 }
 
 pub(crate) const YES_NO: &[(&str, &str)] = &[("#GameUI_Yes", "1"), ("#GameUI_No", "0")];
+
+/// The original's colours of a spray's logo, as `cl_logocolor` names them.
+pub(crate) const LOGO_COLORS: &[(&str, &str)] = &[
+    ("#Valve_Orange", "#Valve_Orange"),
+    ("#Valve_Yellow", "#Valve_Yellow"),
+    ("#Valve_Blue", "#Valve_Blue"),
+    ("#Valve_Ltblue", "#Valve_Ltblue"),
+    ("#Valve_Green", "#Valve_Green"),
+    ("#Valve_Red", "#Valve_Red"),
+    ("#Valve_Brown", "#Valve_Brown"),
+    ("#Valve_Ltgray", "#Valve_Ltgray"),
+    ("#Valve_Dkgray", "#Valve_Dkgray"),
+];
 
 const fn bind(section: &'static str, label: &'static str, command: &'static str) -> Row {
     Row { section, label, kind: Kind::Bind(command) }
@@ -62,7 +80,10 @@ pub const ROWS: &[Row] = &[
     bind("SettingsMovementBinds", "#Cstrike_Mouse_Look", "+mlook"),
     bind("SettingsMovementBinds", "#Cstrike_Keyboard_Look", "+klook"),
     bind("SettingsWeaponBinds", "#Cstrike_Nightvision", "nightvision"),
-    bind("SettingsWeaponBinds", "#Valve_Flashlight", "impulse 100"),
+    // (With the layer on, `impulse 100` alone inspects the gun, and is CS2's own row's; the word
+    // after it, which the game does not read, lets it through: a flashlight with the layer or
+    // without.)
+    bind("SettingsWeaponBinds", "#Valve_Flashlight", "impulse 100 flashlight"),
     bind("SettingsUiBinds", "#Cstrike_Buy_Primary_Ammo", "buyammo1"),
     bind("SettingsUiBinds", "#Cstrike_Buy_Secondary_Ammo", "buyammo2"),
     bind("SettingsUiBinds", "#Cstrike_Buy_Equip_Menu", "buyequip"),
@@ -84,25 +105,12 @@ pub const ROWS: &[Row] = &[
     Row { section: "SettingsVoiceSettings", label: "#GameUI_VoiceReceiveVolume", kind: Kind::Slider("voice_scale", 0.0, 1.0, 2) },
     // The multiplayer page and its advanced options (`user.scr`).
     Row { section: "SettingsGameSettings", label: "#GameUI_PlayerName", kind: Kind::Text("name") },
-    Row {
-        section: "SettingsGameSettings",
-        // The original's colour box sits under its spray image's label.
-        label: "#GameUI_SpraypaintImage",
-        kind: Kind::Choice(
-            "cl_logocolor",
-            &[
-                ("#Valve_Orange", "#Valve_Orange"),
-                ("#Valve_Yellow", "#Valve_Yellow"),
-                ("#Valve_Blue", "#Valve_Blue"),
-                ("#Valve_Ltblue", "#Valve_Ltblue"),
-                ("#Valve_Green", "#Valve_Green"),
-                ("#Valve_Red", "#Valve_Red"),
-                ("#Valve_Brown", "#Valve_Brown"),
-                ("#Valve_Ltgray", "#Valve_Ltgray"),
-                ("#Valve_Dkgray", "#Valve_Dkgray"),
-            ],
-        ),
-    },
+    // The spray; its colour is the logos' or the graffiti's, one of the two showing (the
+    // original's colour box has no label of its own: CS2's).
+    Row { section: "SettingsGameSettings", label: "#GameUI_SpraypaintImage", kind: Kind::Spray },
+    Row { section: "SettingsGameSettings", label: "#Attrib_SprayTintID", kind: Kind::Choice(spray::LOGO_COLOR, LOGO_COLORS) },
+    Row { section: "SettingsGameSettings", label: "#Attrib_SprayTintID", kind: Kind::Choice(spray::TINT.0, spray::TINTS) },
+    Row { section: "SettingsGameSettings", label: "#CS2Port_Spray_Note", kind: Kind::Note },
     Row { section: "SettingsGameSettings", label: "#Cstrike_Corpse_Stay", kind: Kind::Slider("cl_corpsestay", 0.0, 600.0, 0) },
     Row { section: "SettingsGameSettings", label: "#Valve_Multiplayer_Decal_Limit", kind: Kind::Slider("mp_decals", 0.0, 4096.0, 0) },
     Row { section: "SettingsGameSettings", label: "#Cstrike_Max_Shells", kind: Kind::Text("max_shells") },
@@ -121,6 +129,9 @@ pub(crate) fn node(kind: &str, attrs: &[(&str, &str)], children: Vec<Node>) -> N
     Node { kind: kind.to_owned(), attrs: attrs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(), children }
 }
 
+/// The spray's picture: on the grey of a wall, for its dark lines to show.
+const PICTURE: &str = "width: 80px; height: 80px; margin: 4px 12px 4px 0px; vertical-align: center; background-color: #8a8d90;";
+
 /// `row`'s panels as CS2's layouts have them (before their controls' layouts load), and the
 /// separator after it.
 pub fn nodes(row: &Row) -> [Node; 2] {
@@ -133,6 +144,12 @@ pub fn nodes(row: &Row) -> [Node; 2] {
         }
         Kind::Text(cvar) => node("Panel", &[("class", "SettingsMenuDropdownContainer")], vec![title(), node("TextEntry", &[("class", "SettingsTextEntry"), ("convar", cvar), ("maxchars", "31")], Vec::new())]),
         Kind::Bind(command) => node("CSGOSettingsKeyBinder", &[("text", row.label), ("bind", command), ("legacy", "1")], Vec::new()),
+        Kind::Spray => node(
+            "Panel",
+            &[("class", "SettingsMenuDropdownContainer")],
+            vec![title(), node("Image", &[("id", spray::PICTURE), ("scaling", "stretch-to-fit-preserve-aspect"), ("style", PICTURE)], Vec::new()), node("DropDown", &[("id", spray::LIST), ("class", "PopupButton White")], Vec::new())],
+        ),
+        Kind::Note => node("Label", &[("text", row.label), ("class", crate::settings::NOTE), ("style", "width: 100%; padding-top: 8px; padding-bottom: 16px;")], Vec::new()),
     };
     [control, node("Panel", &[("class", "horizontal-separator")], Vec::new())]
 }

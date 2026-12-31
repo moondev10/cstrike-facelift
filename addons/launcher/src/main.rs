@@ -8,9 +8,9 @@
 //! beside it (the player's name, the Steam login, the game's folder, the settings) and, left of
 //! it, what is under way (CS2's shaders translated before a start in the CS2 look: [`shaders`];
 //! the upscaler's files downloaded) or wrong. The settings (where Half-Life and Counter-Strike 2
-//! are, the CS2 look and the texture upscaler, more launch options) open in a window over it
+//! are, more launch options, the game's plugins ([`plugins`])) open in a window over it
 //! all. The game runs without the launcher as well; it only fills in its command line and
-//! environment. Nothing updates by itself.
+//! environment and keeps the list of the plugins that may run. Nothing updates by itself.
 
 #![windows_subsystem = "windows"]
 
@@ -19,6 +19,7 @@ mod download;
 mod friends;
 mod maps;
 mod motion;
+mod plugins;
 mod servers;
 mod shaders;
 mod update;
@@ -32,7 +33,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use addon_names::{cs2, upscale};
 use config::Config;
+use cs_plugin_file::settings::{Kind as SettingKind, Setting};
+use plugins::Said;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2, emath::easing, pos2, vec2};
 
 const SIZE: Vec2 = vec2(1280.0, 720.0);
@@ -86,8 +90,8 @@ const START: Vec2 = vec2(236.0, 56.0);
 const START_FROM: Vec2 = vec2(241.0, 88.0);
 const MENU_FROM: Vec2 = vec2(87.0, 88.0);
 const MENU_RADIUS: f32 = 27.0;
-/// The settings window's size.
-const SETTINGS: Vec2 = vec2(800.0, 520.0);
+/// The settings window's size: the plugins' list shows whole.
+const SETTINGS: Vec2 = vec2(800.0, 660.0);
 
 fn main() -> eframe::Result {
     let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
@@ -126,6 +130,7 @@ fn main() -> eframe::Result {
             let steam_friends = profile.as_ref().and_then(|_| friends::Friends::new(&dll));
             let config_name = config::game_name(&config.half_life).unwrap_or_default();
             Ok(Box::new(Launcher {
+                plugins: plugins::Plugins::read(&dir),
                 dir,
                 config,
                 missing,
@@ -233,10 +238,10 @@ const LISTS: [(List, &str); 3] = [(List::Servers, "Servers"), (List::Friends, "F
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Games,
-    Graphics,
+    Plugins,
 }
 
-const TABS: [(Tab, &str); 2] = [(Tab::Games, "Games"), (Tab::Graphics, "Graphics")];
+const TABS: [(Tab, &str); 2] = [(Tab::Games, "Games"), (Tab::Plugins, "Plugins")];
 
 /// A slide of the slide show: the server it joins (none: the slide shown before there are
 /// servers), its name, a line on it, its map.
@@ -259,6 +264,8 @@ struct Launcher {
     /// The launcher's folder, which the game is in.
     dir: PathBuf,
     config: Config,
+    /// The game's plugins, as they were when the settings last opened, and which may run.
+    plugins: plugins::Plugins,
     /// The upscaler's downloads not in place and their sizes in megabytes (each file checked
     /// against its digest: at start and after a download).
     missing: Vec<(&'static str, u64)>,
@@ -316,13 +323,18 @@ impl Launcher {
         if self.launching.is_some() || self.after_shaders.is_some() {
             return;
         }
-        if self.config.cs2_look && config::cs2_found(&self.config.cs2) {
+        if self.cs2_look() {
             let repaint = self.repaint.clone();
             self.shaders = Some(shaders::start(self.dir.clone(), self.config.environment(), move || repaint.request_repaint()));
             self.after_shaders = Some(server.map(str::to_owned));
             return;
         }
         self.launch(server);
+    }
+
+    /// The game has CS2's look: its plugin runs, and CS2 is there.
+    fn cs2_look(&self) -> bool {
+        self.plugins.runs(cs2::ID) && config::cs2_found(&self.config.cs2)
     }
 
     /// The settings saved, the game started (straight to `server` when given); the launch
@@ -360,6 +372,21 @@ impl Launcher {
     fn save(&mut self) {
         if let Err(e) = std::fs::write(self.dir.join(config::FILE), self.config.text()) {
             self.error = Some(format!("{}: {e}", config::FILE));
+        }
+    }
+
+    /// The settings opened, at their page `tab` when given, over the plugins as they are now.
+    fn open_settings(&mut self, tab: Option<Tab>) {
+        self.plugins = plugins::Plugins::read(&self.dir);
+        self.tab = tab.unwrap_or(self.tab);
+        self.menu = false;
+        self.settings = true;
+    }
+
+    /// The player's word on the plugin in `file`.
+    fn set_plugin(&mut self, file: &str, on: bool) {
+        if let Err(e) = self.plugins.set(file, on) {
+            self.error = Some(format!("The plugins' list: {e}"));
         }
     }
 
@@ -418,9 +445,9 @@ impl Launcher {
 
     /// The look the game starts in, in two lines.
     fn looks(&self) -> (&'static str, &'static str) {
-        let cs2 = self.config.cs2_look && config::cs2_found(&self.config.cs2);
+        let cs2 = self.cs2_look();
         let look = if cs2 { "Counter-Strike 2 look" } else { "Classic look" };
-        let textures = match (self.config.upscale, cs2 && self.config.relief) {
+        let textures = match (self.plugins.runs(upscale::ID), cs2) {
             (true, true) => "AI textures and relief",
             (true, false) => "AI textures",
             (false, _) => "Original textures",
@@ -454,8 +481,7 @@ impl Launcher {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         if corner_button(ui, "settings", spot(2.0), Glyph::Gear).on_hover_text("Settings").clicked() {
-            self.menu = false;
-            self.settings = true;
+            self.open_settings(None);
         }
     }
 
@@ -800,26 +826,26 @@ impl Launcher {
         if !self.can_play() && !self.preparing() {
             lines.push(("Set the Half-Life folder in the settings to play.", BAD));
         }
-        let files = self.config.upscale && !self.missing.is_empty();
-        let count = lines.len() + usize::from(files);
+        let files = self.plugins.runs(upscale::ID) && !self.missing.is_empty();
+        let waiting = self.plugins.found.iter().filter(|f| matches!(self.plugins.said(f), Said::New | Said::Changed)).count();
+        let count = lines.len() + usize::from(files) + usize::from(waiting > 0);
         let mut y = at.y - 10.0 * (count as f32 - 1.0);
         for (text, color) in lines {
             let galley = elided(&painter, text, FontId::proportional(13.5), color, 440.0);
             painter.galley(pos2(at.x - galley.size().x, y - galley.size().y / 2.0), galley, color);
             y += 20.0;
         }
+        if waiting > 0 {
+            let words = if waiting == 1 { "A new plugin is off until you let it run".to_owned() } else { format!("{waiting} new plugins are off until you let them run") };
+            if status_link(ui, "plugins link", pos2(at.x, y), &words, "See").clicked() {
+                self.open_settings(Some(Tab::Plugins));
+            }
+            y += 20.0;
+        }
         if files {
             let mb: u64 = self.missing.iter().map(|(_, mb)| mb).sum();
-            let link = painter.layout_no_wrap(format!("Download {mb} MB"), font("semibold", 13.5), ACCENT);
-            let link_at = Rect::from_min_size(pos2(at.x - link.size().x, y - link.size().y / 2.0), link.size());
             let names = self.missing.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n");
-            let response = ui.interact(link_at, Id::new("files link"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(names);
-            if response.hovered() {
-                painter.hline(link_at.x_range(), link_at.bottom(), Stroke::new(1.0, ACCENT));
-            }
-            painter.galley(link_at.min, link, ACCENT);
-            painter.text(pos2(link_at.left() - 10.0, y), Align2::RIGHT_CENTER, "AI textures need their files", FontId::proportional(13.5), MUTED);
-            if response.clicked() {
+            if status_link(ui, "files link", pos2(at.x, y), "AI textures need their files", &format!("Download {mb} MB")).on_hover_text(names).clicked() {
                 self.start_download();
             }
         }
@@ -870,19 +896,23 @@ impl Launcher {
             self.menu = false;
         }
         if settings {
-            self.menu = false;
-            self.settings = true;
+            self.open_settings(None);
         }
     }
 
     /// The settings, a window over the page shown `t` of the way in: their pages down its left
-    /// (the games' folders and more launch options, the graphics), the page picked on its right.
+    /// (the games' folders and more launch options, the plugins), the page picked on its right.
     /// Nothing under it answers; closed, they are saved.
     fn settings_window(&mut self, ui: &mut egui::Ui, full: Rect, window: &eframe::Frame, t: f32) {
         ui.interact(full, Id::new("settings backdrop"), Sense::click());
         ui.painter().rect_filled(full, 0, Color32::from_black_alpha((150.0 * t) as u8));
         let modal = Rect::from_center_size(full.center() + vec2(0.0, 14.0 * (1.0 - t)), SETTINGS);
-        let (mut close, mut pick) = (false, None);
+        let (mut close, mut pick, mut pick_builds, mut fetch) = (false, None, false, false);
+        let downloading = self.downloading();
+        // The plugins switched: their files, on or off.
+        let mut switched: Vec<(String, bool)> = Vec::new();
+        // Their settings set: whose, which, to what.
+        let mut set: Vec<(String, String, String)> = Vec::new();
         ui.scope(|ui| {
             ui.multiply_opacity(t);
             if !self.settings {
@@ -928,16 +958,53 @@ impl Launcher {
                         });
                         card(ui, "Launch options", |ui| {
                             ui.add(egui::TextEdit::singleline(&mut self.config.extra).hint_text("-windowed -w 1920 -h 1080").desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+                            ui.add_space(4.0);
+                            switch(ui, &mut self.config.no_layers, true, "Keep other programs' overlays out", "A safer start, but no RivaTuner, Steam overlay or OBS game capture (window capture works)");
                         });
                     }
-                    Tab::Graphics => {
-                        let cs2 = config::cs2_found(&self.config.cs2);
-                        card(ui, "Look", |ui| {
-                            switch(ui, &mut self.config.cs2_look, cs2, "CS2 look", "Models, HUD, menus and world from Counter-Strike 2");
-                            switch(ui, &mut self.config.upscale, true, "AI textures", "The map's textures redrawn four times sharper by a neural network");
-                            switch(ui, &mut self.config.relief, self.config.upscale, "AI relief", "Depth on the walls, seen by another network (CS2 look)");
+                    Tab::Plugins => {
+                        card(ui, "Plugins", |ui| {
+                            if self.plugins.found.is_empty() {
+                                ui.label(RichText::new("None in the plugins folder").color(MUTED));
+                            }
+                            let said: Vec<Said> = self.plugins.found.iter().map(|f| self.plugins.said(f)).collect();
+                            for (f, said) in self.plugins.found.iter_mut().zip(said) {
+                                switched.extend(plugin_row(ui, f, said).map(|on| (f.file.clone(), on)));
+                                if f.plugin.as_ref().is_ok_and(|m| m.id == upscale::ID) {
+                                    fetch = upscaler_files(ui, downloading, &self.missing, self.error.as_deref());
+                                }
+                                if said == Said::On
+                                    && let Some((cvar, value)) = plugin_settings(ui, f)
+                                    && let Ok(m) = &f.plugin
+                                {
+                                    set.push((m.id.clone(), cvar, value));
+                                }
+                            }
                             ui.separator();
-                            self.upscaler_files(ui);
+                            ui.horizontal(|ui| {
+                                if pill_button(ui, "Open folder").clicked() {
+                                    let dir = self.dir.join(cs_plugin_file::DIR);
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    open(&dir);
+                                }
+                                ui.label(RichText::new("A plugin is code that runs as the game itself: let run only what you trust").small().color(MUTED));
+                            });
+                        });
+                        card(ui, "Writing plugins", |ui| {
+                            switch(ui, &mut self.config.dev_plugins, true, "Dev mode", "Every plugin not switched off runs, and a new build takes the old one's place in the running game");
+                            ui.add_enabled_ui(self.config.dev_plugins, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Build folder");
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        pick_builds = pill_button(ui, "Browse…").clicked();
+                                        if !self.config.dev_dir.is_empty() && !Path::new(&self.config.dev_dir).is_dir() {
+                                            ui.label(RichText::new("not found").color(BAD));
+                                        }
+                                    });
+                                });
+                                let hint = "Your crate's target\\release; empty: the plugins folder alone";
+                                ui.add(egui::TextEdit::singleline(&mut self.config.dev_dir).hint_text(hint).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+                            });
                         });
                     }
                 });
@@ -945,6 +1012,20 @@ impl Launcher {
         });
         if let Some(half_life) = pick {
             self.pick_folder(ui.ctx(), window, half_life);
+        }
+        for (file, on) in switched {
+            self.set_plugin(&file, on);
+        }
+        for (id, cvar, value) in set {
+            if let Err(e) = self.plugins.set_value(&id, &cvar, &value) {
+                self.error = Some(format!("The plugin's setting is not kept: {e}"));
+            }
+        }
+        if fetch {
+            self.start_download();
+        }
+        if pick_builds && let Some(dir) = rfd::FileDialog::new().set_title("Where are your plugins built?").set_parent(window).pick_folder() {
+            self.config.dev_dir = dir.display().to_string();
         }
         if close {
             self.close_settings();
@@ -1115,31 +1196,20 @@ impl Launcher {
             }
         }
     }
+}
 
-    /// The upscaler's files: there, being fetched, or a button to fetch them.
-    fn upscaler_files(&mut self, ui: &mut egui::Ui) {
-        if let Some((what, part)) = self.downloading() {
-            ui.label(RichText::new(format!("Downloading {what}…")).color(MUTED));
-            ui.add(egui::ProgressBar::new(part).show_percentage().fill(ACCENT.linear_multiply(0.6)));
-            return;
-        }
-        if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(BAD));
-        }
-        let mut fetch = false;
-        ui.horizontal(|ui| {
-            if self.missing.is_empty() {
-                ui.label(RichText::new("AI files ready").color(GOOD));
-                return;
-            }
-            let mb: u64 = self.missing.iter().map(|(_, mb)| mb).sum();
-            ui.label(RichText::new("AI files are missing").color(MUTED));
-            fetch = pill_button(ui, &format!("Download {mb} MB")).on_hover_text(self.missing.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n")).clicked();
-        });
-        if fetch {
-            self.start_download();
-        }
+/// `words` ending at `at` with a link after them, underlined under the pointer.
+fn status_link(ui: &mut egui::Ui, id: &str, at: Pos2, words: &str, link: &str) -> egui::Response {
+    let painter = ui.painter().clone();
+    let link = painter.layout_no_wrap(link.to_owned(), font("semibold", 13.5), ACCENT);
+    let link_at = Rect::from_min_size(pos2(at.x - link.size().x, at.y - link.size().y / 2.0), link.size());
+    let response = ui.interact(link_at, Id::new(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        painter.hline(link_at.x_range(), link_at.bottom(), Stroke::new(1.0, ACCENT));
     }
+    painter.galley(link_at.min, link, ACCENT);
+    painter.text(pos2(link_at.left() - 10.0, at.y), Align2::RIGHT_CENTER, words, FontId::proportional(13.5), MUTED);
+    response
 }
 
 /// `what` (a page, a folder) opened by the system: a page in the default browser.
@@ -1418,6 +1488,127 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, name: &str, about: &s
             });
         });
     });
+}
+
+/// A plugin's file: its switch, what it says of itself, and what there is to say of it; what it
+/// was switched to.
+fn plugin_row(ui: &mut egui::Ui, f: &plugins::Found, said: Said) -> Option<bool> {
+    let mut on = said == Said::On;
+    let was = on;
+    let (name, version, about) = match &f.plugin {
+        Ok(m) => (m.name.as_str(), m.version.as_str(), m.about.as_str()),
+        Err(_) => (f.file.as_str(), "", ""),
+    };
+    let (word, color) = match said {
+        Said::On | Said::Off => (String::new(), MUTED),
+        Said::New => ("New: it runs once you switch it on".to_owned(), ACCENT),
+        Said::Changed => ("Its file is not the one you let run: switch it on if you know why".to_owned(), ACCENT),
+        Said::CannotRun => (f.plugin.as_ref().err().map(|e| format!("It {e}")).unwrap_or_default(), BAD),
+    };
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(said != Said::CannotRun, |ui| toggle(ui, &mut on));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.label(RichText::new(version).small().color(MUTED));
+            });
+            for (text, color) in [(about, MUTED), (word.as_str(), color)] {
+                if !text.is_empty() {
+                    ui.label(RichText::new(text).small().color(color));
+                }
+            }
+        })
+        .response
+        .on_hover_text(&f.file);
+    });
+    (on != was).then_some(on)
+}
+
+/// The upscaler's files, under its row: there, being fetched (what, how far), or a button to
+/// fetch the `missing` ones; whether it was pressed.
+fn upscaler_files(ui: &mut egui::Ui, downloading: Option<(&str, f32)>, missing: &[(&str, u64)], error: Option<&str>) -> bool {
+    let mut fetch = false;
+    ui.indent("upscaler files", |ui| {
+        if let Some((what, part)) = downloading {
+            ui.label(RichText::new(format!("Downloading {what}…")).small().color(MUTED));
+            ui.add(egui::ProgressBar::new(part).show_percentage().fill(ACCENT.linear_multiply(0.6)));
+            return;
+        }
+        if let Some(e) = error {
+            ui.label(RichText::new(e).small().color(BAD));
+        }
+        if missing.is_empty() {
+            ui.label(RichText::new("AI files ready").small().color(GOOD));
+            return;
+        }
+        ui.horizontal(|ui| {
+            let mb: u64 = missing.iter().map(|(_, mb)| mb).sum();
+            let names = missing.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n");
+            ui.label(RichText::new("AI files are missing").small().color(MUTED));
+            fetch = pill_button(ui, &format!("Download {mb} MB")).on_hover_text(names).clicked();
+        });
+    });
+    fetch
+}
+
+/// The settings of a plugin that ran, folded away under its row: the cvar just set and its value.
+fn plugin_settings(ui: &mut egui::Ui, f: &mut plugins::Found) -> Option<(String, String)> {
+    if f.settings.is_empty() {
+        return None;
+    }
+    let mut set = None;
+    ui.indent(&f.file, |ui| {
+        egui::CollapsingHeader::new(RichText::new("Settings").small().color(MUTED)).id_salt(&f.file).show(ui, |ui| {
+            for (setting, value) in &mut f.settings {
+                // (A slider is kept when it is let go.)
+                let settled = ui.horizontal(|ui| setting_control(ui, setting, value)).inner;
+                if settled {
+                    set = Some((setting.cvar.clone(), value.clone()));
+                }
+            }
+        });
+    });
+    set
+}
+
+/// A setting's label and control at `value`: whether it was set to another.
+fn setting_control(ui: &mut egui::Ui, setting: &Setting, value: &mut String) -> bool {
+    let number = value.trim().parse::<f32>().unwrap_or(0.0);
+    match &setting.kind {
+        SettingKind::Switch => {
+            let mut on = number != 0.0;
+            let changed = toggle(ui, &mut on).changed();
+            ui.label(&setting.label);
+            if changed {
+                *value = u8::from(on).to_string();
+            }
+            changed
+        }
+        SettingKind::Slider { from, to, step } => {
+            ui.label(&setting.label);
+            let mut at = number;
+            let slider = ui.add(egui::Slider::new(&mut at, *from..=*to).step_by(f64::from(*step)));
+            if slider.changed() {
+                *value = setting.slid(at);
+            }
+            slider.drag_stopped() || (slider.changed() && !slider.dragged())
+        }
+        SettingKind::Choice(options) => {
+            ui.label(&setting.label);
+            let was = number as usize;
+            let mut at = was;
+            egui::ComboBox::from_id_salt(&setting.cvar).show_index(ui, &mut at, options.len(), |k| options.get(k).cloned().unwrap_or_default());
+            if at != was {
+                *value = at.to_string();
+            }
+            at != was
+        }
+        SettingKind::Text => {
+            ui.label(&setting.label);
+            ui.add(egui::TextEdit::singleline(value).char_limit(127)).changed()
+        }
+    }
 }
 
 /// egui's toggle switch (its demo's): a pill whose knob slides to the accent when on.

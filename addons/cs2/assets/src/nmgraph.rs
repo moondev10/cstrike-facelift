@@ -24,6 +24,7 @@ pub enum ParameterType {
     Bool,
     Float,
     Id,
+    Vector,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +212,13 @@ pub enum Node {
     /// `CNmIDBasedSelectorNode`, `CNmIDBasedClipSelectorNode`: the option whose ID the
     /// parameter holds, else the fallback (invalid options skipped when `ignore_invalid`).
     IdSelector { options: Vec<usize>, ids: Vec<Id>, parameter: usize, fallback: NodeIdx, ignore_invalid: bool },
+    /// `CNmIDToFloatNode`: the value beside the ID the input holds, else the default.
+    IdToFloat { input: usize, ids: Vec<Id>, values: Vec<f32>, default: f32 },
+    /// `CNmChainLookatNode`: the child's pose with the chain of bones down to the effector (as
+    /// many as there are shares) turned so that the effector's `forward` axis looks at the target,
+    /// a place in the character's own space, each bone by its share; eased in and out over
+    /// `blend_time` as `enabled` turns.
+    ChainLookat { child: usize, effector: Id, forward: [f32; 3], target: usize, enabled: NodeIdx, blend_time: f32, shares: Vec<f32> },
     /// `CNmReferencePoseNode`: the skeleton's reference pose.
     ReferencePose,
     /// A node of another kind (named), or one that is not a pose or value this runtime needs.
@@ -260,6 +268,10 @@ fn float(v: &Value, key: &str) -> f32 {
     v.float(key).unwrap_or(0.0) as f32
 }
 
+fn vector(v: &Value, key: &str) -> [f32; 3] {
+    <[f32; 3]>::try_from(v.floats(key)).unwrap_or_default()
+}
+
 fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -291,6 +303,7 @@ fn node(v: &Value) -> Result<Node> {
         "CNmControlParameterBoolNode" => Node::Parameter(ParameterType::Bool),
         "CNmControlParameterFloatNode" => Node::Parameter(ParameterType::Float),
         "CNmControlParameterIDNode" => Node::Parameter(ParameterType::Id),
+        "CNmControlParameterVectorNode" => Node::Parameter(ParameterType::Vector),
         "CNmConstIDNode" => Node::ConstId(id(v, "m_value")),
         "CNmConstFloatNode" => Node::ConstFloat(float(v, "m_flValue")),
         "CNmAndNode" => Node::And(indices(v, "m_conditionNodeIndices")),
@@ -501,6 +514,17 @@ fn node(v: &Value) -> Result<Node> {
             fallback: idx(v, "m_nFallbackNodeIdx"),
             ignore_invalid: flag(v, "m_bIgnoreInvalidOptions"),
         },
+        "CNmIDToFloatNode" => Node::IdToFloat { input: req("m_nInputValueNodeIdx")?, ids: ids(v, "m_IDs"), values: v.floats("m_values"), default: float(v, "m_defaultValue") },
+        // (A target in the world's space would need the character's place in it.)
+        "CNmChainLookatNode" if !flag(v, "m_bIsTargetInWorldSpace") => Node::ChainLookat {
+            child: req("m_nChildNodeIdx")?,
+            effector: id(v, "m_endEffectorBoneID"),
+            forward: vector(v, "m_endEffectorForwardAxis"),
+            target: req("m_nLookatTargetNodeIdx")?,
+            enabled: idx(v, "m_nEnabledNodeIdx"),
+            blend_time: float(v, "m_flBlendTimeSeconds"),
+            shares: v.floats("m_chainWeights"),
+        },
         "CNmReferencePoseNode" => Node::ReferencePose,
         "CNmConstTargetNode" => Node::ConstTarget(v.get("m_value").filter(|t| flag(t, "m_bIsBoneTarget") && flag(t, "m_bIsSet")).map(|t| id(t, "m_boneID"))),
         other => Node::Unsupported(other.to_owned()),
@@ -590,5 +614,35 @@ mod tests {
         assert_eq!((*target_sync_id, *easing, *duration_override), (Some(1), Easing::InOutQuad, None));
         assert_eq!(g.nodes[4], Node::Unsupported("CNmFootIKNode".into()));
         assert_eq!((g.resource(Some(0)), g.resource(Some(1)), g.resource(None)), (None, Some("a.vnmclip"), None));
+    }
+
+    #[test]
+    fn graph_reads_a_look_at_a_target_and_a_number_by_id() {
+        let looks = |world: bool| {
+            node(&obj(&[
+                ("_class", s("CNmChainLookatNode::CDefinition")),
+                ("m_nChildNodeIdx", Value::Int(4)),
+                ("m_endEffectorBoneID", s("head")),
+                ("m_endEffectorForwardAxis", Value::Array(vec![Value::Float(1.0), Value::Float(0.0), Value::Float(0.0)])),
+                ("m_nLookatTargetNodeIdx", Value::Int(7)),
+                ("m_nEnabledNodeIdx", Value::Int(-1)),
+                ("m_flBlendTimeSeconds", Value::Float(0.25)),
+                ("m_chainWeights", Value::Array(vec![Value::Float(0.25), Value::Float(0.75)])),
+                ("m_bIsTargetInWorldSpace", Value::Bool(world)),
+            ]))
+        };
+        let expected = Node::ChainLookat { child: 4, effector: "head".into(), forward: [1.0, 0.0, 0.0], target: 7, enabled: None, blend_time: 0.25, shares: vec![0.25, 0.75] };
+        assert_eq!(looks(false).expect("look"), expected);
+        // One that looks at a place in the world is not played: the pose has none.
+        assert_eq!(looks(true).expect("look"), Node::Unsupported("CNmChainLookatNode".into()));
+        let stage = node(&obj(&[
+            ("_class", s("CNmIDToFloatNode::CDefinition")),
+            ("m_nInputValueNodeIdx", Value::Int(5)),
+            ("m_defaultValue", Value::Float(0.0)),
+            ("m_IDs", Value::Array(vec![s("lifestage_chick"), s("lifestage_adult")])),
+            ("m_values", Value::Array(vec![Value::Float(1.0), Value::Float(3.0)])),
+        ]));
+        assert_eq!(stage.expect("number"), Node::IdToFloat { input: 5, ids: vec!["lifestage_chick".into(), "lifestage_adult".into()], values: vec![1.0, 3.0], default: 0.0 });
+        assert_eq!(node(&obj(&[("_class", s("CNmControlParameterVectorNode::CDefinition"))])).expect("parameter"), Node::Parameter(ParameterType::Vector));
     }
 }

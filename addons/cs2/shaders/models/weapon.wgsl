@@ -8,16 +8,34 @@
 // its ambient as the irradiance) and a CS2 environment cubemap scaled by it. Stickers follow
 // csgo_weapon's F_STICKERS pass (`apply_sticker`).
 struct Material {
-    // g_vMetalnessRemapRange (x, y), g_flMetalnessTransitionBias, 0.
+    // g_vMetalnessRemapRange (x, y), g_flMetalnessTransitionBias, g_flAlphaTestReference.
     metal: vec4<f32>,
     tint: vec4<f32>,
     // g_flPearlescentScale, bIridescence, g_flIridescentScale, g_flIridescentStrength.
     pearl: vec4<f32>,
     // g_flIridescentHueShift.
     iridescence: vec4<f32>,
+    // g_vSelfIllumTintScaled, g_flSelfIllumAlbedoFactor (0 without S_SELF_ILLUM).
+    glow: vec4<f32>,
+    // g_fDetailBlendFactor (0 without a detail texture), g_bMaskDetailTextureByTintMask,
+    // g_nDetailBlendMode (1: in the colour's place, else darkening it).
+    detail: vec4<f32>,
+    // g_vDetailTexCoordXform, g_vDetailTexCoordOffset.
+    detail_xform: vec4<f32>,
+    detail_offset: vec4<f32>,
+    // 1 in x: the glow is as bright as the frame has the bomb's light.
+    shown: vec4<f32>,
 };
 
 @group(1) @binding(5) var<uniform> material: Material;
+// g_tSelfIllumMask (sRGB).
+@group(1) @binding(6) var self_illum_tex: texture_2d<f32>;
+// g_tDetail (sRGB) and g_tTintMask, for a material with a detail texture.
+@group(1) @binding(7) var detail_tex: texture_2d<f32>;
+@group(1) @binding(8) var tint_mask_tex: texture_2d<f32>;
+
+// S_ALPHA_TEST, in a program of its own.
+override alpha_test: bool = false;
 // A sticker slot (csgo_weapon's `…Sticker<N>` parameters, the sticker material's `…Sticker0`).
 struct StickerSlot {
     // g_vSticker<N>Offset (x, y), g_vSticker<N>Scale.x, g_flSticker<N>Rotation (turns).
@@ -317,7 +335,22 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     let packed = textureSample(metal_tex, tex_sampler, uv);
     let normal_sample = textureSample(normal_tex, tex_sampler, uv);
     var s: Surface;
-    s.albedo = textureSample(color_tex, tex_sampler, uv).rgb * material.tint.rgb;
+    let texel = textureSample(color_tex, tex_sampler, uv);
+    if alpha_test && texel.a - material.metal.w - 0.001 < 0.0 {
+        discard;
+    }
+    s.albedo = texel.rgb * material.tint.rgb;
+    var glow = vec3<f32>(0.0);
+    if any(material.glow.rgb > vec3<f32>(0.0)) {
+        glow = textureSample(self_illum_tex, tex_sampler, uv).rgb * material.glow.rgb * select(1.0, frame.around[2].w, material.shown.x > 0.0);
+        glow = mix(glow, glow * s.albedo, vec3<f32>(material.glow.w));
+    }
+    if material.detail.x > 0.0 {
+        let at = vec2<f32>(dot(uv, material.detail_xform.xy), dot(uv, material.detail_xform.zw)) + material.detail_offset.xy + vec2<f32>(0.0, frame.around[1].w);
+        let detail = textureSample(detail_tex, tex_sampler, at).rgb;
+        let shows = material.detail.x * select(1.0, textureSample(tint_mask_tex, tex_sampler, uv).r, material.detail.y > 0.0);
+        s.albedo = mix(s.albedo, select(s.albedo * detail, detail, material.detail.z > 0.5), vec3<f32>(shows));
+    }
     s.roughness = packed.r;
     s.metalness = mix(material.metal.x, material.metal.y, packed.g);
     s.normal = decode_normal(normal_sample.rg);
@@ -463,6 +496,7 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         let nbump = normalize(n_final * abs(det) - (r1 * dbx + cross(n_final, dpx) * dby) * sign(det));
         let n10 = normalize(vec3<f32>(fn2, 1.0));
         scatter = max(0.0, ice * cov2 * 0.5);
+        glow *= 1.0 - ice;
         diffuse = mix(diffuse * mix(1.0, mix(0.8, 0.55, rough_hi), wetness), vec3<f32>(0.8, 0.86, 0.92), vec3<f32>(ice));
         f0 = mix(f0, vec3<f32>(0.02), vec3<f32>(ice * 0.6));
         n = normalize(mix(nbump, normalize(tangent * n10.x + b * n10.y + nbump * n10.z), vec3<f32>(fc * (1.0 - rough_hi * 0.9))));
@@ -562,5 +596,7 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     out += env * (ess + fms) * occlusion;
     // Glitter and self-illuminated stickers, lit by the view model's light.
     out += s.emissive * (irradiance + sun_color);
+    // What lights itself (S_SELF_ILLUM), whatever light it stands in.
+    out += glow;
     return vec4<f32>(out, frame.light_color.a);
 }

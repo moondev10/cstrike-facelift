@@ -6,20 +6,26 @@
 //! brightness the textures are brought to), else of its own sun, the CS2 sky like its own and
 //! CS2's usual post-processing.
 
+mod ahead;
 mod bake;
 mod lamps;
 mod materials;
 mod skybox;
+mod styles;
 mod sun;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use cs2_render::map::{self, Baking, Bloom, Curve, Desc, DrawCall, Fog, Image, ImageFormat, Instance, Kind, Lighting, Map, Material, Params, Placed, Post, Shader, Sun, Texture, Vertex};
-use glam::{Mat4, Vec2, Vec3};
+use cs2_render::map::{self, Baking, Bloom, Curve, Desc, DrawCall, DynamicLight, Fog, Image, ImageFormat, Instance, Kind, LightCurve, Lighting, Map, Material, Params, Placed, Post, Shader, Sun, Texture, Values, Vertex};
+use glam::{IVec3, Mat4, Vec2, Vec3, Vec4};
 use gs_assets::{MapAssets, RgbaImage};
 use gs_formats::miptex::MipTex;
+use gs_pmove::Physent;
+use gs_pmove::trace::{player_trace, trace_flags};
+use gs_render::animation::{Animation, Shown};
 use gs_render::camera::{NORMAL_STYLE, NUM_LIGHTSTYLES};
+use gs_render::gamma::GammaTables;
 use gs_render::lightmap::Lightmaps;
 use gs_render::world::{Batch, SurfaceKind, WorldMesh, entity_bottom};
 use gs_render::{BrushInstance, LayerDraw, RenderMode, Renderer, View};
@@ -27,6 +33,7 @@ use gs_world::World;
 
 pub use self::lamps::Lamp;
 pub use self::skybox::{AUTO as SKY_DEFAULT, OPTIONS as SKY_OPTIONS};
+use self::styles::{ARRIVING, Luxel, Probe, Styles};
 
 /// A map without a CS2 counterpart, lit as CS2's de_dust2 [measured there]: its sun as bright
 /// as de_dust2's (2.5) for as much light as de_dust2's sun adds to its own lightmaps (their
@@ -63,10 +70,23 @@ fn raised(faces: [Vec3; 6], floor: Vec3) -> [Vec3; 6] {
         faces.map(|f| f * (luminance(floor) / brightest))
     }
 }
-/// CS2's usual post-processing (de_dust2's and de_train's `.vpost`: nearly linear to its white
-/// point; de_dust2's bloom, screened, its five levels even and untinted).
+/// `light` among `lights`, one with another there of its hue about as large at about its place:
+/// the engine sums the levels they light a luxel to, so one of all their colour between them is
+/// as good. (The night vision makes a light every frame, each alive a tenth of a second: some
+/// thirty for every pixel in their reach.)
+fn join(lights: &mut Vec<DynamicLight>, light: DynamicLight) {
+    const NEAR: f32 = 32.0;
+    const ALIKE: f32 = 0.1;
+    let alike = |l: &&mut DynamicLight| l.color.cross(light.color) == Vec3::ZERO && l.least == light.least && (l.radius - light.radius).abs() <= ALIKE * light.radius && l.origin.distance(light.origin) <= NEAR;
+    let Some(l) = lights.iter_mut().find(alike) else { return lights.push(light) };
+    let color = l.color + light.color;
+    let share = light.color.element_sum() / color.element_sum().max(1.0);
+    *l = DynamicLight { origin: l.origin.lerp(light.origin, share), radius: l.radius + (light.radius - l.radius) * share, color, least: l.least };
+}
+
+/// CS2's usual filmic curve (de_dust2's and de_train's `.vpost`: nearly linear to its white
+/// point).
 const CURVE: Curve = Curve { shoulder: 0.0, linear: 0.0009, angle: 0.0009, toe: 1.0, toe_num: 1.0, toe_denom: 1.0, white: 1.648_926 };
-const BLOOM: Bloom = Bloom { screen: 0.184, add: 0.0, blur: 0.0, threshold: 1.974, width: 2.364, skybox: 0.9994, weights: [0.2; 5], tints: [[1.0; 3]; 5] };
 /// 1.6's textures as CS2's albedos ([`calibration`]): brought to the luminance of the CS2
 /// counterpart's world's mean colour, or else of CS2 de_dust2's world's (0.43) [measured]; but
 /// the bright texels of the brightest faces no brighter than 0.6 [measured: it brings
@@ -108,11 +128,56 @@ const SHADOW_TEXELS: u64 = 2048 * 256 * 64;
 /// grid of about this spacing], and the rays each probe's direction takes in.
 const PROBE_SPACING: f32 = 64.0;
 const PROBE_RAYS: usize = 128;
+/// How large a cell is that has a probe of its own where a model sees none of the grid's.
+const PROBE_NEAR: f32 = 16.0;
 
-/// A scene's solid (the world's point hull) by itself: its traces, free of the rest of the
-/// scene (any thread may ask it).
+/// The engine's point hull (its traces' `usehull`), and the classname of the walls that stand
+/// solid where the map has them for as long as it is played.
+const POINT_HULL: i32 = 2;
+const FUNC_WALL: &str = "func_wall";
+/// `SOLID_BSP`.
+const SOLID_BSP: i32 = 4;
+
+/// A brush entity standing solid in a scene, and the box it is within.
+#[derive(Debug, Clone)]
+pub struct SolidBrush {
+    entity: Physent,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl SolidBrush {
+    /// `entity` in `world`; `None` for what is no brush entity or stops nothing.
+    fn new(world: &World, entity: &Physent) -> Option<SolidBrush> {
+        let model = world.models.get(entity.model.filter(|&m| m > 0 && entity.solid != 0)?)?;
+        let (mins, maxs) = (Vec3::from(model.mins), Vec3::from(model.maxs));
+        // Turned, it stays as near its origin as its farthest corner.
+        let reach = Vec3::splat(mins.abs().max(maxs.abs()).length());
+        let (lo, hi) = if entity.angles == [0.0; 3] { (mins, maxs) } else { (-reach, reach) };
+        let at = Vec3::from(entity.origin);
+        Some(SolidBrush { entity: entity.clone(), lo: at + lo, hi: at + hi })
+    }
+
+    /// Something of the box from `lo` to `hi` may be in it.
+    pub fn meets(&self, lo: Vec3, hi: Vec3) -> bool {
+        self.lo.cmple(hi).all() && self.hi.cmpge(lo).all()
+    }
+}
+
+/// The brush entities solid in `world`: `shown`, and those of its walls ([`FUNC_WALL`]) the
+/// server does not show now.
+fn standing(world: &World, shown: &[Physent], walls: &[Physent]) -> Arc<[SolidBrush]> {
+    let unseen = walls.iter().filter(|w| shown.iter().all(|s| s.model != w.model));
+    shown.iter().chain(unseen).filter_map(|e| SolidBrush::new(world, e)).collect()
+}
+
+/// What is solid in a scene by itself, as the engine's traces take it (their point hull): the
+/// world and the brush entities given; free of the rest of the scene (any thread may ask it).
 #[derive(Clone, Copy)]
-pub struct Solids<'a>(Option<gs_world::Hull<'a>>);
+pub struct Solids<'a> {
+    world: &'a World,
+    brushes: &'a [SolidBrush],
+}
 
 impl Solids<'_> {
     /// [`Scene::trace`].
@@ -122,13 +187,45 @@ impl Solids<'_> {
 
     /// [`Scene::hit`].
     pub fn hit(&self, from: [f32; 3], to: [f32; 3]) -> Option<(f32, [f32; 3])> {
-        let tr = self.0?.trace(from, to, to, gs_world::Variant::Pm);
-        (tr.fraction < 1.0 && !tr.allsolid).then_some((tr.fraction, tr.plane_normal))
+        let world = self.world.hull(0, 0).map(|hull| hull.trace(from, to, to, gs_world::Variant::Pm)).filter(|t| t.fraction < 1.0 && !t.allsolid).map(|t| (t.fraction, t.plane_normal));
+        let brushes = self.about(from, to).map(|b| self.against(b, from, to)).filter(|t| t.fraction < 1.0 && !t.startsolid).map(|t| (t.fraction, t.plane_normal));
+        brushes.chain(world).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// [`Scene::in_solid`].
     pub fn in_solid(&self, p: [f32; 3]) -> bool {
-        self.0.is_some_and(|hull| hull.trace(p, p, p, gs_world::Variant::Pm).startsolid)
+        self.world.hull(0, 0).is_some_and(|hull| hull.trace(p, p, p, gs_world::Variant::Pm).startsolid) || self.about(p, p).any(|b| self.against(b, p, p).startsolid)
+    }
+
+    /// The brush entities the line from `from` to `to` comes by.
+    fn about(&self, from: [f32; 3], to: [f32; 3]) -> impl Iterator<Item = &SolidBrush> {
+        let (a, b) = (Vec3::from(from), Vec3::from(to));
+        let (lo, hi) = (a.min(b), a.max(b));
+        self.brushes.iter().filter(move |s| s.meets(lo, hi))
+    }
+
+    /// The line from `from` to `to` against `brush` alone.
+    fn against(&self, brush: &SolidBrush, from: [f32; 3], to: [f32; 3]) -> gs_pmove::PmTrace {
+        player_trace(self.world, std::slice::from_ref(&brush.entity), POINT_HULL, from, to, trace_flags::NORMAL, -1)
+    }
+
+    /// How far over `p`, in the world's water, the water's top is, `most` at the most; `None`
+    /// out of it.
+    pub fn water_over(&self, p: [f32; 3], most: f32) -> Option<f32> {
+        let hull = self.world.hull(0, 0)?;
+        let wet = |up: f32| hull.point_contents(hull.first, [p[0], p[1], p[2] + up], true) == gs_world::contents::WATER;
+        if !wet(0.0) {
+            return None;
+        }
+        if wet(most) {
+            return Some(most);
+        }
+        let (mut under, mut over) = (0.0, most);
+        while over - under > 0.5 {
+            let middle = (under + over) * 0.5;
+            if wet(middle) { under = middle } else { over = middle }
+        }
+        Some(over)
     }
 }
 
@@ -144,7 +241,35 @@ pub struct Scene {
     /// The map's own 1.6 sky as a cube, for the original's choice.
     original_sky: Option<Image>,
     light: Arc<SceneLight>,
+    /// What bakes the light's probes off the frame ([`Scene::bake_off_frame`]).
+    ahead: Option<ahead::Ahead>,
+    /// The brush entities solid in it ([`Scene::set_solids`]), what they were made of: those the
+    /// server showed, and the map's walls ([`FUNC_WALL`]).
+    brushes: Arc<[SolidBrush]>,
+    shown: Vec<Physent>,
+    walls: Vec<Physent>,
+    /// What the engine shows for the light summed on a luxel, and its dynamic lights this frame
+    /// ([`Scene::set_dynamic_lights`]); `None` for a map without baked light, which the engine
+    /// draws fully bright and adds none to.
+    curve: Option<LightCurve>,
+    dlights: Vec<DynamicLight>,
+    /// The light styles' values the scene is lit under ([`Scene::set_light_styles`]).
+    light_styles: [i32; NUM_LIGHTSTYLES],
     retexturer: Retexturer,
+    living: Living,
+    /// [`WorldMesh::lifts`]: as the engine draws the decals over its brush entities.
+    lifts: Vec<f32>,
+}
+
+/// What of the scene's textures changes with the time: the materials its animated ones turn
+/// through, and the scrolling ones' way.
+struct Living {
+    animation: Animation,
+    /// What the draws whose material changes show ([`DrawCall::turns`]' indices).
+    turning: Vec<Shown>,
+    /// The world's `rendercolor`, which its own scrolling faces move by: its last water's fog
+    /// colour.
+    world_color: [u8; 3],
 }
 
 /// A map texture's material in the scene ([`Retexturer`]): its index, the texture's name and
@@ -156,21 +281,37 @@ struct Retexture {
     wet: bool,
 }
 
-/// What makes the scene's materials anew from other images of the map's textures, on any thread
-/// ([`Scene::replace_material`] puts them in).
+/// What makes the scene's materials anew from other images of the map's textures while it is
+/// drawn, on any thread.
 #[derive(Clone)]
 pub struct Retexturer {
     /// Each map texture's material, `None` for one the scene does not draw.
     textures: Arc<Vec<Option<Retexture>>>,
     calibration: Calibration,
+    map: map::Replacer,
 }
 
 impl Retexturer {
+    /// The scene is gone: nothing is left to draw anew.
+    pub fn over(&self) -> bool {
+        self.map.over()
+    }
+
+    /// The scene draws the map's `index`th texture from `image` from now on, with `relief`'s
+    /// normals ([`Retexturer::material`]).
+    pub fn replace(&self, queue: &wgpu::Queue, index: usize, image: &RgbaImage, relief: Option<&RgbaImage>) {
+        let Some((index, material)) = self.material(index, image, relief) else { return };
+        match cs2_assets::package() {
+            Ok(vpk) => self.map.replace(queue, &vpk, index, &material),
+            Err(e) => log::warn!("CS2 scene: {e}"),
+        }
+    }
+
     /// The material of the map's `index`th texture drawn from `image` (of any size, in its own
     /// colours, a clear texel alpha 0) as its own is made: with `relief`'s normals (X right, Y
     /// down the texture, `·0.5 + 0.5` bytes; of the image's size), else its brightness' slope as
     /// steep on the wall. Its index among the scene's materials and the material.
-    pub fn material(&self, index: usize, image: &RgbaImage, relief: Option<&RgbaImage>) -> Option<(usize, Material)> {
+    fn material(&self, index: usize, image: &RgbaImage, relief: Option<&RgbaImage>) -> Option<(usize, Material)> {
         let r = self.textures.get(index)?.as_ref()?;
         if image.width == 0 || image.height == 0 || image.pixels.len() as u64 != u64::from(image.width) * u64::from(image.height) * 4 {
             return None;
@@ -206,17 +347,52 @@ pub struct SceneLight {
     /// light).
     sent: Vec<Vec3>,
     /// The light arriving at each texel (the bake's irradiance): a model among those surfaces
-    /// takes no less (as the old world lit a model by the lightmap under it).
-    arriving: Vec<Vec3>,
+    /// takes no less (as the old world lit a model by the lightmap under it); its w the share of
+    /// it that no lamp gives ([`map::relit`]'s).
+    arriving: Vec<Vec4>,
     sky_light: Vec3,
     atlas_width: u32,
     atlas_height: u32,
     faces: Vec<Option<FaceLuxels>>,
     sun: Option<(Vec3, Vec3)>,
-    /// The light probes baked so far, by grid corner ([`PROBE_SPACING`] apart).
-    probes: Mutex<HashMap<[i32; 3], [Vec3; 6]>>,
+    /// The light probes baked so far.
+    probes: Mutex<HashMap<Place, Kept>>,
     /// The lamps as they light the scene: a probe takes each one it sees directly.
     lamps: Vec<Lamp>,
+    /// How the light on the faces goes with the light styles, and their values now.
+    styles: Styles,
+    now: RwLock<Moment>,
+}
+
+/// The light styles' values at a moment of the scene, and which of them it is (each change makes
+/// the next).
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    values: Values,
+    nth: u32,
+}
+
+/// Where a light probe stands: at a corner of their grid ([`PROBE_SPACING`] apart), or, in one of
+/// its finer cells ([`PROBE_NEAR`]), where a model first came that sees none of those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Corner(IVec3),
+    Near(IVec3),
+}
+
+/// A light probe and its sides' light ([`SceneLight::under`]) at the last moment it was asked
+/// under: worked out again only when the styles change.
+struct Kept {
+    probe: Probe,
+    sides: Sides,
+    nth: u32,
+}
+
+/// A probe's light per axis direction: as it arrives there, and as a model there is lit by it.
+#[derive(Clone, Copy)]
+struct Sides {
+    air: [Vec3; 6],
+    model: [Vec3; 6],
 }
 
 /// Where a lit face's luxels lie: its plane, its texture axes, and its lightmap's corner (in
@@ -252,6 +428,12 @@ impl FaceLuxels {
         Some((self.texel.1 + j) as usize * width as usize + (self.texel.0 + i) as usize)
     }
 
+    /// Which of its luxels (it is face `f`) atlas texel `texel` is.
+    fn luxel(&self, f: usize, texel: usize, width: u32) -> Luxel {
+        let (x, y) = (texel % width as usize - self.texel.0 as usize, texel / width as usize - self.texel.1 as usize);
+        Luxel { face: f, size: (self.size.0 * self.size.1) as usize, index: y * self.size.0 as usize + x }
+    }
+
     /// The atlas UV (of an atlas `width` by `height` luxels) of `p` on the face, as the face's
     /// vertices have theirs (`Lightmaps::coords`).
     fn uv(&self, p: Vec3, (width, height): (u32, u32)) -> [f32; 2] {
@@ -261,6 +443,14 @@ impl FaceLuxels {
             (coord(1) - self.mins[1] as f32 + self.texel.1 as f32 * 16.0 + 8.0) / (height as f32 * 16.0),
         ]
     }
+}
+
+/// What a ray from a light probe meets: the sky, a face without a lightmap, or a lit face's
+/// luxel and its texel in the atlas.
+enum Met {
+    Sky,
+    Unlit,
+    Luxel(Luxel, usize),
 }
 
 /// What picks a CS2 sky for a map ([`skybox::choose`]): its name, its own sky's name, whether
@@ -332,17 +522,32 @@ impl Scene {
         let baked = bake(&albedo, sun);
         log::info!("CS2 scene {}: light baked in {} ms ({}×{} luxels' atlas, the sun's shadow {} texels a luxel), mean light {}, colours {calibration:?}", assets.name, started.elapsed().as_millis(), lightmaps.width, lightmaps.height, baked.shadow_scale, baked.radiance);
         let (width, height) = (lightmaps.width, lightmaps.height);
-        let irradiance = Image { width, height, depth: 1, format: ImageFormat::Rgba16Float, data: baked.irradiance.iter().flat_map(|c| [c.x, c.y, c.z, 1.0].map(half).into_iter().flat_map(u16::to_le_bytes)).collect(), mips: false };
+        // (The alpha: what of it stays whatever the lamps do, `cs2_render::map::Styled`.)
+        let arriving: Vec<Vec4> = baked.irradiance.iter().zip(&baked.open).map(|(c, open)| c.extend(*open)).collect();
+        let irradiance = Image { width, height, depth: 1, format: ImageFormat::Rgba16Float, data: arriving.iter().flat_map(|c| c.to_array().map(half).into_iter().flat_map(u16::to_le_bytes)).collect(), mips: false };
         let baked_shadows = Image { width: width * baked.shadow_scale, height: height * baked.shadow_scale, depth: 1, format: ImageFormat::Rgba8 { srgb: false }, data: baked.shadow.concat(), mips: false };
         // The counterpart's per-pixel lights, shadowed by this map's faces in the bake's channels.
         let lights = lights.into_iter().zip(&baked.channels).map(|(l, &shadow_channel)| map::Light { shadow_channel, ..l }).collect();
         let lighting = Lighting { irradiance: Some(Texture::Image(irradiance)), shadows: Some(Texture::Image(baked_shadows)), sun: lighting.sun.map(|s| Sun { shadow_channel: Some(0), ..s }), lights, light_names: Vec::new(), ..lighting };
         let sky = lighting.sky.clone();
         let scene_sun = lighting.sun.map(|s| (s.towards, s.color));
-        let (sent, sky_light, lit_lamps, arriving) = (baked.sent, baking.sky, baked.lamps, baked.irradiance);
-        let (desc, textures) = describe(assets, &mesh, lighting, calibration);
-        let map = Map::new(device, queue, cs2_goldsrc::targets(renderer), &vpk, desc, shadows);
+        let (sent, sky_light, lit_lamps) = (baked.sent, baking.sky, baked.lamps);
+        let (desc, textures, turning) = describe(assets, &mesh, lighting, calibration);
+        let living = Living { turning, world_color: mesh.water_fog(&assets.textures).map_or([0; 3], |(c, _)| c), animation: mesh.animation };
+        let mut map = Map::new(device, queue, cs2_goldsrc::targets(renderer), &vpk, desc, shadows);
         map.load_decals(queue, &vpk);
+        // (The colours stand under the scene's own light, whose tint `calibration` took off them.)
+        let white = if light.min_element() > 0.0 { light / luminance(light) } else { Vec3::ONE };
+        let curve = light_curve(renderer.gamma(), white * units);
+        let step = level_step(renderer.gamma()) * NORMAL_STYLE as f32;
+        let styles = Styles::new(&assets.bsp, &lightmaps, curve.clone(), step, compiled.map_or(Vec3::splat(SUN_IN_DUST2_LIGHTMAPS), |(_, adds)| adds), lit_lamps.iter().map(|l| l.style));
+        let curve = (!assets.bsp.lighting.is_empty()).then_some(curve);
+        if let Some(curve) = &curve {
+            map.set_light_curve(queue, curve.clone());
+        }
+        if let Some(styled) = styles.styled(&lightmaps) {
+            map.set_styled(queue, &styled);
+        }
         let light = Arc::new(SceneLight {
             spatial,
             head: assets.bsp.models.first().map_or(0, |m| m.head_nodes[0]),
@@ -355,9 +560,18 @@ impl Scene {
             sun: scene_sun,
             probes: Mutex::new(HashMap::new()),
             lamps: lit_lamps,
+            styles,
+            now: RwLock::new(Moment { values: Values::NORMAL, nth: 0 }),
         });
-        let retexturer = Retexturer { textures: Arc::new(textures), calibration };
-        Some(Scene { map, sky, sky_of, sky_choice: skybox::AUTO.to_owned(), original_sky: assets.sky.as_ref().map(|s| original_cube(&s.faces)), light, retexturer })
+        let walls: Vec<Physent> = assets
+            .entities
+            .iter()
+            .filter(|e| e.classname() == FUNC_WALL)
+            .filter_map(|e| Some(Physent { model: Some(e.get("model")?.strip_prefix('*')?.parse().ok()?), origin: e.vec3("origin").unwrap_or_default(), solid: SOLID_BSP, ..Physent::default() }))
+            .collect();
+        let brushes = standing(&light.spatial, &[], &walls);
+        let retexturer = Retexturer { textures: Arc::new(textures), calibration, map: map.replacer() };
+        Some(Scene { map, sky, sky_of, sky_choice: skybox::AUTO.to_owned(), original_sky: assets.sky.as_ref().map(|s| original_cube(&s.faces)), light, ahead: None, brushes, shown: Vec::new(), walls, curve, dlights: Vec::new(), light_styles: [NORMAL_STYLE; NUM_LIGHTSTYLES], retexturer, living, lifts: mesh.lifts })
     }
 
     /// What makes its materials anew from other images of the map's textures.
@@ -365,17 +579,33 @@ impl Scene {
         self.retexturer.clone()
     }
 
-    /// Material `index` ([`Retexturer::material`]'s) drawn as `material` from now on.
-    pub fn replace_material(&self, queue: &wgpu::Queue, index: usize, material: &Material) {
-        match cs2_assets::package() {
-            Ok(vpk) => self.map.replace_material(queue, &vpk, index, material),
-            Err(e) => log::warn!("CS2 scene: {e}"),
-        }
-    }
-
     /// The world and what lights a model in it, for another thread.
     pub fn light(&self) -> Arc<SceneLight> {
         Arc::clone(&self.light)
+    }
+
+    /// From now on what a model's light takes of the world is baked beside the frame
+    /// ([`ahead`]): for a scene shown frame after frame. A model where nothing is baked yet has
+    /// the light of the floor under it meanwhile.
+    pub fn bake_off_frame(&mut self) {
+        self.ahead = ahead::Ahead::new(&self.light);
+    }
+
+    /// The brush entities solid in the scene now, for another thread ([`SceneLight::solids`]).
+    pub fn brushes(&self) -> Arc<[SolidBrush]> {
+        Arc::clone(&self.brushes)
+    }
+
+    /// What the game's traces go by this frame (pmove's physents): the brush entities solid
+    /// among them are in the scene too from now on, and the map's walls, seen by the server's
+    /// player or not.
+    pub fn set_solids(&mut self, physents: &[Physent]) {
+        let solid = |p: &&Physent| p.solid != 0 && p.model.is_some_and(|m| m > 0);
+        if physents.iter().filter(solid).eq(&self.shown) {
+            return;
+        }
+        self.shown = physents.iter().filter(solid).cloned().collect();
+        self.brushes = standing(&self.light.spatial, &self.shown, &self.walls);
     }
 
     /// The sky `choice` picks ([`SKY_OPTIONS`]: the map's own CS2 sky by default, the original's
@@ -395,16 +625,57 @@ impl Scene {
         self.map.set_sky(device, queue, material.as_deref(), cube);
     }
 
-    /// The scene seen from `view` in a frame of `size`, with those of the brush entities the
-    /// engine is about to draw (`brushes`) it draws ([`draws_brush`]), each where it is,
-    /// see-through by its render mode and amount.
-    pub fn draws(&self, view: &View, size: (u32, u32), brushes: &[BrushInstance]) -> Draws {
+    /// The light styles' values from now on (`View::light_styles`, `d_lightstylevalue`): the
+    /// faces and the lamps lit under a changed one, and what asks for a model's light, follow it.
+    pub fn set_light_styles(&mut self, styles: &[i32; NUM_LIGHTSTYLES]) {
+        let styles = self.light.styles.used(styles);
+        // (A map without baked light is fully bright whatever they are.)
+        if self.curve.is_none() || styles == self.light_styles {
+            return;
+        }
+        self.light_styles = styles;
+        let values = self.light.styles.values(&styles);
+        self.map.set_light_styles(&values);
+        let mut now = self.light.now.write().unwrap_or_else(PoisonError::into_inner);
+        *now = Moment { values, nth: now.nth + 1 };
+    }
+
+    /// The engine's dynamic lights alive this frame: they light the scene and what asks for a
+    /// model's light in it ([`Scene::model_light`]) from now on.
+    pub fn set_dynamic_lights(&mut self, lights: &[gs_render::DynamicLight]) {
+        self.dlights.clear();
+        if self.curve.is_some() {
+            for l in lights {
+                join(&mut self.dlights, DynamicLight { origin: l.origin, radius: l.radius, color: Vec3::from(l.color.map(f32::from)), least: l.minlight });
+            }
+        }
+        self.map.set_dynamic_lights(&self.dlights);
+    }
+
+    /// The scene seen from `view` in a frame of `size` at `time`, with those of the brush entities
+    /// the engine is about to draw (`brushes`) it draws ([`draws_brush`]), each where it is,
+    /// see-through by its render mode and amount. Its water, wind, decals' ages and living
+    /// textures go by `time`, the clock [`Scene::place_decal`] takes too: one that runs evenly
+    /// (`cl.time`, pulled toward the server's, would jerk them).
+    pub fn draws(&self, view: &View, size: (u32, u32), time: f64, brushes: &[BrushInstance]) -> Draws {
+        let Living { animation, turning, world_color } = &self.living;
+        let world = animation.scrolls().then(|| Placed { instance: 0, transform: Mat4::IDENTITY, opacity: 1.0, scroll: animation.scroll(*world_color, time), lift: 0.0, alternate: false });
         let placed: Vec<Placed> = brushes
             .iter()
-            .filter(|b| draws_brush(b))
-            .map(|b| Placed { instance: b.model as u32, transform: b.transform(), opacity: if b.rendermode == RenderMode::Normal { 1.0 } else { b.blend } })
+            // (Not a temporary entity of the world's model, which would move the world itself.)
+            .filter(|b| b.model > 0 && draws_brush(b))
+            .map(|b| Placed {
+                instance: b.model as u32,
+                transform: b.transform(),
+                opacity: if b.rendermode == RenderMode::Normal { 1.0 } else { b.blend },
+                scroll: animation.scroll(b.color, time),
+                lift: self.lifts.get(b.model).copied().unwrap_or(0.0),
+                alternate: b.frame != 0.0,
+            })
+            .chain(world)
             .collect();
-        let draws = self.map.draw(&cs2_goldsrc::camera(view, size), &placed);
+        let material = |s: &Shown| self.retexturer.textures.get(animation.texture(*s, time) as usize).and_then(Option::as_ref).map_or(0, |r| r.material);
+        let draws = self.map.draw(&cs2_goldsrc::camera(view, size, time), &placed, turning.iter().map(material).collect());
         Draws { surfaces: cs2_goldsrc::layer(draws.opaque), decals: cs2_goldsrc::layer(draws.decals), blended: cs2_goldsrc::layer(draws.blended) }
     }
 
@@ -430,8 +701,8 @@ impl Scene {
         self.map.clear_decals();
     }
 
-    /// How far along the line from `from` to `to` (0..1) the world's solid first starts, if it
-    /// does (its point hull).
+    /// How far along the line from `from` to `to` (0..1) something solid first starts, if it
+    /// does ([`Solids`]).
     pub fn trace(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
         self.hit(from, to).map(|(f, _)| f)
     }
@@ -441,14 +712,14 @@ impl Scene {
         self.solids().hit(from, to)
     }
 
-    /// `p` is inside the world's solid (its point hull).
+    /// `p` is inside something solid ([`Solids`]).
     pub fn in_solid(&self, p: [f32; 3]) -> bool {
         self.solids().in_solid(p)
     }
 
-    /// The world's solid alone, for what asks it from several threads.
+    /// What is solid in the scene alone, for what asks it from several threads.
     pub fn solids(&self) -> Solids<'_> {
-        Solids(self.light.spatial.hull(0, 0))
+        self.light.solids(&self.brushes)
     }
 
     /// The frame's shadows, lights and post-processing constants the scene fills.
@@ -459,26 +730,169 @@ impl Scene {
     /// Nothing but the sky over `p`: straight up, the first surface met is the sky's (or none:
     /// over the sky's faces already).
     pub fn open_sky(&self, p: [f32; 3]) -> bool {
-        const UP: f32 = 16384.0;
-        let l = &*self.light;
-        l.spatial.surface_at(l.head, p, [p[0], p[1], p[2] + UP]).is_none_or(|f| l.spatial.face_is_sky(f))
+        self.light.open_sky(p)
     }
 
-    /// [`SceneLight::model_light`].
+    /// [`SceneLight::model_light`], with the frame's dynamic lights.
     pub fn model_light(&self, at: [f32; 3]) -> cs2_render::models::Light {
-        self.light.model_light(at)
+        let light = match &self.ahead {
+            Some(ahead) => ahead.light(&self.light, at).or_else(|| self.light.floor_light(at)),
+            None => None,
+        };
+        self.dynamic(light.unwrap_or_else(|| self.light.model_light(at)), at)
+    }
+
+    /// The light out in the open, which CS2's world particles are lit by wherever they are: the
+    /// sky's and the sun's.
+    pub fn open_light(&self) -> cs2_render::models::Light {
+        let sun = self.light.sun.map_or(Vec3::ZERO, |(_, c)| c * self.light.now().values.sun);
+        cs2_render::models::Light::even(self.light.sky_light.to_array(), sun.to_array(), self.light.sun.map_or([0.0, 0.0, -1.0], |(towards, _)| (-towards).to_array()))
+    }
+
+    /// The light just over the surface at `at`, whose normal is `normal`, without a probe baked
+    /// for it: what arrives at the surface, from everywhere around (the luxel there; under `at`
+    /// where no lit surface of the world is there: a brush entity's), and the sun's where the
+    /// sun reaches it. `None` where no luxel tells.
+    pub fn surface_light(&self, at: [f32; 3], normal: [f32; 3]) -> Option<cs2_render::models::Light> {
+        let light = self.light.surface_light(Vec3::from(at), Vec3::from(normal))?;
+        Some(self.dynamic(light, at))
+    }
+
+    /// `light` at `at` with the frame's dynamic lights.
+    fn dynamic(&self, light: cs2_render::models::Light, at: [f32; 3]) -> cs2_render::models::Light {
+        match &self.curve {
+            Some(curve) if !self.dlights.is_empty() => curve.lit(&light, Vec3::from(at), &self.dlights),
+            _ => light,
+        }
     }
 }
 
 impl SceneLight {
+    /// [`Scene::open_sky`].
+    pub fn open_sky(&self, p: [f32; 3]) -> bool {
+        const UP: f32 = 16384.0;
+        self.spatial.surface_at(self.head, p, [p[0], p[1], p[2] + UP]).is_none_or(|f| self.spatial.face_is_sky(f))
+    }
+
+    /// The world and `brushes` ([`Scene::brushes`]) as what is solid in the scene
+    /// ([`Scene::solids`]).
+    pub fn solids<'a>(&'a self, brushes: &'a [SolidBrush]) -> Solids<'a> {
+        Solids { world: &self.spatial, brushes }
+    }
+
+    /// [`Scene::surface_light`] without the frame's dynamic lights.
+    fn surface_light(&self, at: Vec3, n: Vec3) -> Option<cs2_render::models::Light> {
+        const FAR: f32 = 16384.0;
+        /// How far off the surface it is looked at from, and how far into it.
+        const OFF: f32 = 1.0;
+        let p = at + n * OFF;
+        let own = self.spatial.surface_at(self.head, p.to_array(), (p - n * 2.0 * OFF).to_array()).is_some();
+        let Met::Luxel(luxel, texel) = self.met(p, if own { -n } else { Vec3::NEG_Z }) else { return None };
+        let mut probe = Probe::default();
+        probe.add_luxel(&self.styles, ARRIVING, luxel, *self.arriving.get(texel)?);
+        let values = self.now().values;
+        let (_, around) = probe.under(&self.styles, &values);
+        let sun = self.sun.filter(|(towards, _)| self.spatial.surface_at(self.head, p.to_array(), (p + *towards * FAR).to_array()).is_none_or(|f| self.spatial.face_is_sky(f)));
+        Some(cs2_render::models::Light::even(around.to_array(), sun.map_or([0.0; 3], |(_, c)| (c * values.sun).to_array()), sun.map_or([0.0, 0.0, -1.0], |(towards, _)| (-towards).to_array())))
+    }
+
+    /// The light of a model at `at` by the floor under it alone: from everywhere as much as its
+    /// probes' brightest side is at least ([`MODEL_FLOOR`]), and the sun's. `None` where no lit
+    /// surface is under it.
+    fn floor_light(&self, at: [f32; 3]) -> Option<cs2_render::models::Light> {
+        let light = self.surface_light(Vec3::from(at), Vec3::Z)?;
+        Some(cs2_render::models::Light { around: light.around.map(|side| side.map(|c| c * MODEL_FLOOR)), ..light })
+    }
+
     /// The light a model at `at` stands in, as CS2's probes and sun light its models: per axis
     /// direction the light arriving over the half of the sky about it (the light the surfaces
     /// its rays meet send off, the sky's where they escape; cosine-weighted), and the sun's where
     /// it reaches `at`; in the scene's light, its post-processing the model shader's.
     pub fn model_light(&self, at: [f32; 3]) -> cs2_render::models::Light {
+        self.model_light_at(at, &self.now())
+    }
+
+    /// The light styles' values now, for lights asked for over a while to be all of one moment
+    /// ([`SceneLight::model_light_at`]).
+    pub fn now(&self) -> Moment {
+        *self.now.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`SceneLight::model_light`] at `moment`.
+    pub fn model_light_at(&self, at: [f32; 3], moment: &Moment) -> cs2_render::models::Light {
+        self.light_at(at, &moment.values, &mut |place, p| self.sides(place, p, moment).model)
+    }
+
+    /// [`SceneLight::model_light`] by the probes baked by now; `None` when it takes one that is
+    /// not, each such told to `missing`.
+    fn model_light_so_far(&self, at: [f32; 3], missing: &mut dyn FnMut(Place, Vec3)) -> Option<cs2_render::models::Light> {
+        let moment = self.now();
+        let mut whole = true;
+        let light = self.light_at(at, &moment.values, &mut |place, p| {
+            self.kept(place, &moment).map_or_else(
+                || {
+                    whole = false;
+                    missing(place, p);
+                    [Vec3::ZERO; 6]
+                },
+                |sides| sides.model,
+            )
+        });
+        whole.then_some(light)
+    }
+
+    /// The light in the air at `at` at `moment`: a model's there, but as it is, `raised` (0–1) of
+    /// the way to a model's, which is brought up for the model to be seen by ([`MODEL_FLOOR`]):
+    /// a smoke lit as a model glows in a dark tunnel.
+    pub fn air_light_at(&self, at: [f32; 3], moment: &Moment, raised: f32) -> cs2_render::models::Light {
+        self.light_at(at, &moment.values, &mut |place, p| {
+            let Sides { air, model } = self.sides(place, p, moment);
+            std::array::from_fn(|k| air[k].lerp(model[k], raised))
+        })
+    }
+
+    /// The light of the probe at `place`, which is at `p`, at `moment`: baked at its first use.
+    fn sides(&self, place: Place, p: Vec3, moment: &Moment) -> Sides {
+        self.kept(place, moment).unwrap_or_else(|| self.bake(place, p, moment))
+    }
+
+    /// The light at `moment` of the probe at `place`, when it is baked.
+    fn kept(&self, place: Place, moment: &Moment) -> Option<Sides> {
+        let mut probes = self.probes.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = probes.get_mut(&place)?;
+        if kept.nth == moment.nth {
+            return Some(kept.sides);
+        }
+        let sides = self.under(&kept.probe, &moment.values);
+        // (Asked of a moment gone by, the later one's stay.)
+        if kept.nth < moment.nth {
+            (kept.sides, kept.nth) = (sides, moment.nth);
+        }
+        Some(sides)
+    }
+
+    /// Bakes the probe at `place`, which is at `p`. (Outside the lock: another thread, a smoke's
+    /// light, does not hold up this one; two baking one probe both bake it, to the same light.)
+    fn bake(&self, place: Place, p: Vec3, moment: &Moment) -> Sides {
+        let probe = self.probe(p);
+        let sides = self.under(&probe, &moment.values);
+        self.probes.lock().unwrap_or_else(PoisonError::into_inner).insert(place, Kept { probe, sides, nth: moment.nth });
+        sides
+    }
+
+    /// The probe at `place`, which is at `p`, is there from now on.
+    fn bake_unless_kept(&self, place: Place, p: Vec3) {
+        if !self.probes.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&place) {
+            self.bake(place, p, &self.now());
+        }
+    }
+
+    /// The light at `at` under the light styles' `values`, each probe it takes giving what
+    /// `sides` has of it.
+    fn light_at(&self, at: [f32; 3], values: &Values, sides: &mut dyn FnMut(Place, Vec3) -> [Vec3; 6]) -> cs2_render::models::Light {
         const FAR: f32 = 16384.0;
         let p = Vec3::from(at);
-        // Between the eight probes of the grid cell around it, each baked at its first use.
+        // Between the eight probes of the grid cell around it.
         let g = p / PROBE_SPACING;
         let base = g.floor();
         let t = g - base;
@@ -492,40 +906,64 @@ impl SceneLight {
             if w <= 0.0 || self.spatial.surface_at(self.head, at, q.to_array()).is_some() {
                 continue;
             }
-            // Baked outside the lock: another thread (a smoke's light) does not hold up this one
-            // (two baking one probe both bake it, to the same light).
-            let key = (base + o).as_ivec3().to_array();
-            let cached = self.probes.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
-            let probe = cached.unwrap_or_else(|| {
-                let baked = self.probe(q);
-                self.probes.lock().unwrap_or_else(PoisonError::into_inner).insert(key, baked);
-                baked
-            });
-            for (a, c) in around.iter_mut().zip(probe) {
+            for (a, c) in around.iter_mut().zip(sides(Place::Corner((base + o).as_ivec3()), q)) {
                 *a += c * w;
             }
             total += w;
         }
         // None seen (a cell's corners all walled off): a probe where the model is.
-        let around = if total > 0.0 { around.map(|c| (c / total).to_array()) } else { self.probe(p).map(|c| c.to_array()) };
+        let around = if total > 0.0 { around.map(|c| (c / total).to_array()) } else { sides(Place::Near((p / PROBE_NEAR).floor().as_ivec3()), p).map(|c| c.to_array()) };
         let sun = self.sun.filter(|(towards, _)| self.spatial.surface_at(self.head, at, (p + *towards * FAR).to_array()).is_none_or(|f| self.spatial.face_is_sky(f)));
         cs2_render::models::Light {
             around,
-            sun: sun.map_or([0.0; 3], |(_, c)| c.to_array()),
+            sun: sun.map_or([0.0; 3], |(_, c)| (c * values.sun).to_array()),
             dir: self.sun.map_or([0.0, 0.0, -1.0], |(towards, _)| (-towards).to_array()),
         }
     }
 
+    /// Bakes the probes a model that comes to stand at `origin`, or on the floor under it, with its
+    /// root `height` over its feet, is lit by: [`SceneLight::model_light`] there then costs a few
+    /// traces.
+    pub fn bake_around(&self, origin: [f32; 3], height: f32) {
+        /// How far down the floor is looked for, and how far a standing model's root sways.
+        const DROP: f32 = 256.0;
+        const SWAY: f32 = 4.0;
+        let [x, y, z] = origin;
+        let floor = self.spatial.surface_at(self.head, origin, [x, y, z - DROP]).and_then(|f| self.faces.get(f)?.as_ref()).filter(|f| f.normal.z.abs() > 0.1).map(|f| (f.dist - f.normal.x * x - f.normal.y * y) / f.normal.z);
+        for feet in [Some(z), floor].into_iter().flatten() {
+            let root = Vec3::new(x, y, feet + height);
+            for sway in [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+                self.model_light((root + sway * SWAY).to_array());
+            }
+        }
+    }
+
+    /// `probe`'s light per axis direction under the light styles' `values`, and as a model takes
+    /// it: its brightest side no darker than [`MODEL_FLOOR`] times the light arriving at the
+    /// surfaces around (the lamps the lamp model misses — one inside its fitting's brush, a
+    /// texture's light the fit leaves at 0 — still lit those surfaces, and the old world lit a
+    /// model by the lightmap under it; as_oilrig's CT room: the view model at 1× of it a shade
+    /// under the walls, 44.6 against 46; at 2× 53, which the player's "the hands still poorly
+    /// lit" asked for).
+    fn under(&self, probe: &Probe, values: &Values) -> Sides {
+        let (air, arriving) = probe.under(&self.styles, values);
+        Sides { air, model: raised(air, arriving * MODEL_FLOOR) }
+    }
+
+    /// What the ray from `p` along `dir` meets first.
+    fn met(&self, p: Vec3, dir: Vec3) -> Met {
+        const FAR: f32 = 16384.0;
+        let Some(f) = self.spatial.surface_at(self.head, p.to_array(), (p + dir * FAR).to_array()).filter(|&f| !self.spatial.face_is_sky(f)) else { return Met::Sky };
+        let face = self.faces.get(f).and_then(Option::as_ref);
+        let luxel = face.and_then(|face| face.texel(p, dir, self.atlas_width).map(|texel| Met::Luxel(face.luxel(f, texel, self.atlas_width), texel)));
+        luxel.unwrap_or(Met::Unlit)
+    }
+
     /// A probe at `p`: per axis direction the light arriving over the half of the sky about it
     /// (what the surfaces its rays meet send off, the sky's where they escape), cosine-weighted
-    /// over [`PROBE_RAYS`] directions.
-    fn probe(&self, p: Vec3) -> [Vec3; 6] {
-        const FAR: f32 = 16384.0;
-        let seen = |dir: Vec3| match self.spatial.surface_at(self.head, p.to_array(), (p + dir * FAR).to_array()) {
-            None => self.sky_light,
-            Some(f) if self.spatial.face_is_sky(f) => self.sky_light,
-            Some(f) => self.faces.get(f).and_then(Option::as_ref).and_then(|face| face.texel(p, dir, self.atlas_width)).and_then(|t| self.sent.get(t).copied()).unwrap_or(Vec3::ZERO),
-        };
+    /// over [`PROBE_RAYS`] directions; and the light arriving at the surfaces around it, straight
+    /// along the axes.
+    fn probe(&self, p: Vec3) -> Probe {
         // Cosine-distributed directions over the hemisphere (a Fibonacci spiral of its disc).
         let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
         let disc: Vec<(f32, f32, f32)> = (0..PROBE_RAYS)
@@ -535,11 +973,23 @@ impl SceneLight {
                 (r * a.cos(), r * a.sin(), (1.0 - r * r).max(0.0).sqrt())
             })
             .collect();
-        let mut faces = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].map(|axis| {
+        const AXES: [Vec3; 6] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+        let mut probe = Probe::default();
+        for (k, axis) in AXES.into_iter().enumerate() {
             let side = axis.any_orthonormal_vector();
             let up = axis.cross(side);
-            disc.iter().map(|&(x, y, z)| seen((side * x + up * y + axis * z).normalize())).sum::<Vec3>() / PROBE_RAYS as f32
-        });
+            for &(x, y, z) in &disc {
+                match self.met(p, (side * x + up * y + axis * z).normalize()) {
+                    Met::Sky => probe.add(k, self.sky_light / PROBE_RAYS as f32),
+                    Met::Luxel(luxel, texel) => {
+                        if let (Some(sent), Some(arriving)) = (self.sent.get(texel), self.arriving.get(texel)) {
+                            probe.add_luxel(&self.styles, k, luxel, (*sent / PROBE_RAYS as f32).extend(arriving.w));
+                        }
+                    }
+                    Met::Unlit => {}
+                }
+            }
+        }
         // The lamps it sees, directly (as CS2 bakes its lights' direct light into its probes),
         // each on the faces turned to it.
         for m in &self.lamps {
@@ -557,27 +1007,34 @@ impl SceneLight {
                 continue;
             }
             let light = Vec3::from(m.color) * falloff * spot;
-            for (face, axis) in faces.iter_mut().zip([Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]) {
-                *face += light * axis.dot(towards).max(0.0);
-            }
+            probe.add_lamp(m.style, AXES.map(|axis| light * axis.dot(towards).max(0.0)));
         }
-        // Its brightest side no darker than twice the light arriving at the surfaces around: the lamps
-        // the lamp model misses (one inside its fitting's brush, a texture's light the fit leaves
-        // at 0) still lit those surfaces, and the old world lit a model by the lightmap under it
-        // (as_oilrig's CT room: the view model at 1× of it a shade under the walls, 44.6 against
-        // 46; at 2× 53, which the player's "the hands still poorly lit" asked for).
-        let around: Vec<Vec3> = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
-            .iter()
-            .filter_map(|&dir| match self.spatial.surface_at(self.head, p.to_array(), (p + dir * FAR).to_array()) {
-                Some(f) if !self.spatial.face_is_sky(f) => self.faces.get(f).and_then(Option::as_ref).and_then(|face| face.texel(p, dir, self.atlas_width)).and_then(|t| self.arriving.get(t).copied()),
+        let around: Vec<(Luxel, Vec4)> = AXES
+            .into_iter()
+            .filter_map(|dir| match self.met(p, dir) {
+                Met::Luxel(luxel, texel) => Some((luxel, *self.arriving.get(texel)?)),
                 _ => None,
             })
             .collect();
-        if !around.is_empty() {
-            faces = raised(faces, around.iter().sum::<Vec3>() / around.len() as f32 * MODEL_FLOOR);
+        for (luxel, light) in &around {
+            probe.add_luxel(&self.styles, ARRIVING, *luxel, (light.truncate() / around.len() as f32).extend(light.w));
         }
-        faces
+        probe
     }
+}
+
+/// What the engine shows for the light summed on a luxel by the player's gamma tables
+/// (`R_BuildLightMap`: the sum by the lightmaps' scale, 14 bits off it, into `lightgammatable`),
+/// linear, the scene's light for its white `white`.
+fn light_curve(gamma: &GammaTables, white: Vec3) -> LightCurve {
+    let shown: Vec<f32> = gamma.light.iter().map(|&v| srgb_to_linear(f32::from(v) / 1023.0)).collect();
+    LightCurve::new(&shown, white, level_step(gamma))
+}
+
+/// The level ([`LightCurve`]) of a sample of 1 at a style of 1 (of 256): a dynamic light's reach
+/// times its colour is summed as one.
+fn level_step(gamma: &GammaTables) -> f32 {
+    gamma.lightmap_scale as f32 / (16384.0 * 1023.0)
 }
 
 /// The lighting the map is drawn and baked in, and the mean colour its world is brought to: its
@@ -614,7 +1071,7 @@ fn lighting(vpk: &cs2_assets::Vpk, sky_of: &SkyOf, own: Option<&sun::Sun>) -> (L
         // No fog; its sky still for the water's reflections.
         fog: cube.map(|(sky, brightness, _)| Fog { start: 0.0, end: 1.0, falloff: 1.0, max_opacity: 0.0, lod_bias: 0.0, height: None, brightness, sky }),
         gradient_fog: None,
-        post: Post { exposure, curve: CURVE, bloom: BLOOM, ..Post::default() },
+        post: Post { exposure, curve: CURVE, bloom: Bloom::USUAL, ..Post::default() },
         sky,
         // A 1.6 map has no env_wind: worldrenderer's own wind.
         wind: None,
@@ -661,7 +1118,7 @@ fn calibration(assets: &MapAssets, mesh: &WorldMesh, target: Option<Vec3>, light
     for b in mesh.models.first().into_iter().flatten().filter(|b| b.kind == SurfaceKind::Lit) {
         for tri in mesh.indices.get(b.indices.start as usize..b.indices.end as usize).unwrap_or_default().chunks_exact(3) {
             let [Some(p0), Some(p1), Some(p2)] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices.get(i as usize).map(|v| Vec3::from(v.pos))) else { continue };
-            if let Some(a) = areas.get_mut(b.texture as usize) {
+            if let Some(a) = areas.get_mut(mesh.animation.texture(b.shown[0], 0.0) as usize) {
                 *a += (p1 - p0).cross(p2 - p0).length() * 0.5;
             }
         }
@@ -717,29 +1174,42 @@ pub fn draws_brush(b: &BrushInstance) -> bool {
 /// The map's description: its models' lit faces (drawn by CS2's lightmapped shader) and water
 /// faces (CS2's water over their texture), their triangles turned to CS2's winding, a material
 /// per texture; instance `k` places model `k` (the world fixed, the brush entities moving). With
-/// it, each texture's material ([`Retexture`]).
-fn describe(assets: &MapAssets, mesh: &WorldMesh, lighting: Lighting, calibration: Calibration) -> (Desc, Vec<Option<Retexture>>) {
+/// it, each texture's material ([`Retexture`]; an animated one's every frame's), and what the
+/// draws whose material changes show ([`Living::turning`]).
+fn describe(assets: &MapAssets, mesh: &WorldMesh, lighting: Lighting, calibration: Calibration) -> (Desc, Vec<Option<Retexture>>, Vec<Shown>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut draws = Vec::new();
     let mut by_texture: Vec<Option<Retexture>> = (0..assets.textures.len()).map(|_| None).collect();
     let mut materials = Vec::new();
+    let mut turning: Vec<Shown> = Vec::new();
     // A brush entity's water as `R_DrawBrushModel` draws it at its place in the map (its bottom
     // faces left out, `gs_render::world::Batch::level`).
     let drawn = |m: usize, b: &Batch| assets.bsp.models.get(m).is_none_or(|model| b.water_drawn(entity_bottom(model, 0.0, false)));
     for (model, batch) in mesh.models.iter().enumerate().flat_map(|(m, batches)| batches.iter().map(move |b| (m, b))).filter(|(m, b)| b.kind != SurfaceKind::Sky && drawn(*m, b)) {
         let wet = batch.kind == SurfaceKind::Water;
-        let Some(slot) = by_texture.get_mut(batch.texture as usize) else { continue };
-        let material = slot
-            .get_or_insert_with(|| {
-                let tex = assets.textures.get(batch.texture as usize).and_then(Option::as_ref);
-                let name = tex.map_or("", |t| t.name.as_str());
-                let own = tex.and_then(|t| Some((t.width, t.height, own_colours(t)?)));
-                let own = own.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-                materials.push(if wet { water(name, own, calibration) } else { material(name, own, Relief::Slope(RELIEF), calibration) });
-                Retexture { material: materials.len() - 1, name: name.to_owned(), width: tex.map_or(1, |t| t.width), wet }
+        // Its textures' materials, every frame's of an animated one.
+        for &texture in batch.shown.iter().flat_map(|s| mesh.animation.frames(s)) {
+            let Some(slot @ None) = by_texture.get_mut(texture as usize) else { continue };
+            let tex = assets.textures.get(texture as usize).and_then(Option::as_ref);
+            let name = tex.map_or("", |t| t.name.as_str());
+            let own = tex.and_then(|t| Some((t.width, t.height, own_colours(t)?)));
+            let own = own.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
+            materials.push(if wet { water(name, own, calibration) } else { material(name, own, Relief::Slope(RELIEF), calibration) });
+            *slot = Some(Retexture { material: materials.len() - 1, name: name.to_owned(), width: tex.map_or(1, |t| t.width), wet });
+        }
+        let first = mesh.animation.frames(&batch.shown[0]).first();
+        let Some(material) = first.and_then(|&t| by_texture.get(t as usize)?.as_ref()).map(|r| r.material) else { continue };
+        let still = matches!(batch.shown, [Shown::Texture(a), Shown::Texture(b)] if a == b);
+        let turns = (!still).then(|| {
+            batch.shown.map(|s| {
+                let known = turning.iter().position(|t| *t == s);
+                known.unwrap_or_else(|| {
+                    turning.push(s);
+                    turning.len() - 1
+                }) as u32
             })
-            .material;
+        });
         let first_index = indices.len() as u32;
         for tri in mesh.indices.get(batch.indices.start as usize..batch.indices.end as usize).unwrap_or_default().chunks_exact(3) {
             let [Some(a), Some(b), Some(c)] = [tri[0], tri[2], tri[1]].map(|i| mesh.vertices.get(i as usize).copied()) else { continue };
@@ -751,13 +1221,13 @@ fn describe(assets: &MapAssets, mesh: &WorldMesh, lighting: Lighting, calibratio
             let (tangent, sign) = tangent(p, uv, normal);
             for (v, uv) in corners.iter().zip(uv) {
                 indices.push(vertices.len() as u32);
-                vertices.push(Vertex { position: v.pos, normal: normal.to_array(), tangent: [tangent.x, tangent.y, tangent.z, sign], uv: uv.to_array(), lightmap: v.lm, paint: [255; 4], uv2: [0.0; 2], color: [255; 4] });
+                vertices.push(Vertex { position: v.pos, normal: normal.to_array(), tangent: [tangent.x, tangent.y, tangent.z, sign], uv: uv.to_array(), lightmap: v.lm, paint: [255; 4], uv2: [if wet { 0.0 } else { v.aux }, 0.0], color: [255; 4] });
             }
         }
-        draws.push(DrawCall { material, first_index, count: indices.len() as u32 - first_index, base_vertex: 0, instance: model as u32 });
+        draws.push(DrawCall { material, first_index, count: indices.len() as u32 - first_index, base_vertex: 0, instance: model as u32, turns });
     }
     let instances = (0..mesh.models.len()).map(|m| Instance { transform: Mat4::IDENTITY, tint: [1.0; 4], moving: m > 0, sky: false, casts_shadows: true, env: None }).collect();
-    (Desc { vertices, indices, instances, materials, draws, lighting, effects: Vec::new(), spawns: Vec::new(), points: Vec::new() }, by_texture)
+    (Desc { vertices, indices, instances, materials, draws, lighting, effects: Vec::new(), spawns: Vec::new(), points: Vec::new() }, by_texture, turning)
 }
 
 /// A triangle's tangent along U (in its plane) and the bitangent's sign.
@@ -846,14 +1316,14 @@ fn material(name: &str, own: Option<(u32, u32, &[u8])>, relief: Relief, calibrat
         Relief::Slope(steep) => materials::surface(name, width, height, &rgba, steep).chunks_exact(4).flat_map(|s| octahedral(s[0], s[1])).collect(),
         Relief::Normals(normals) => normals.chunks_exact(4).flat_map(|s| octahedral(s[0], s[1])).collect(),
     };
-    let image = |data: Vec<u8>, srgb: bool| Texture::Image(Image { width, height, depth: 1, format: ImageFormat::Rgba8 { srgb }, data, mips: true });
+    let image = |data: Vec<u8>, format: ImageFormat| Texture::Image(Image { width, height, depth: 1, format, data, mips: true });
     Material {
         kind: Kind::Lightmapped,
         translucent: false,
         address: [0, 0],
         shader: Shader::Generic {
             params: Box::new(Params { flags: if masked { map::ALPHA_TEST } else { 0 }, ..Params::default() }),
-            textures: Box::new([image(rgba, true), image(normal, false), solid([255; 4]), solid([255; 4]), solid([128, 128, 255, 255]), solid([255; 4]), solid([0, 128, 0, 0]), solid([255; 4])]),
+            textures: Box::new([image(rgba, ImageFormat::Rgba8 { srgb: true }), image(normal, ImageFormat::Rg8), solid([255; 4]), solid([255; 4]), solid([128, 128, 255, 255]), solid([255; 4]), solid([0, 128, 0, 0]), solid([255; 4])]),
         },
     }
 }
@@ -861,13 +1331,13 @@ fn material(name: &str, own: Option<(u32, u32, &[u8])>, relief: Relief, calibrat
 /// A tangent-space normal's X and Y (·0.5 + 0.5, Y down the texture) as CS2's octahedral RG,
 /// whose Y runs up the texture: its decode's inverse (`a = r + g − 1.0039`, `b = r − g`,
 /// `n = (a, b, 1 − |a| − |b|)`).
-fn octahedral(x: u8, y: u8) -> [u8; 4] {
+fn octahedral(x: u8, y: u8) -> [u8; 2] {
     let (nx, ny) = (f32::from(x) / 255.0 * 2.0 - 1.0, -(f32::from(y) / 255.0 * 2.0 - 1.0));
     let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
     let l1 = (nx.abs() + ny.abs() + nz).max(1e-6);
     let (a, b) = (nx / l1, ny / l1);
     let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-    [byte((a + b + 1.003_921_6) * 0.5), byte((a - b + 1.003_921_6) * 0.5), 255, 255]
+    [byte((a + b + 1.003_921_6) * 0.5), byte((a - b + 1.003_921_6) * 0.5)]
 }
 
 /// A texture's first level in its palette's colours (RGBA, a masked texture's index 255 clear,
@@ -950,6 +1420,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lights_of_one_hue_about_one_place_light_as_one() {
+        let lit = |lights: &[DynamicLight], at: Vec3| lights.iter().map(|l| l.color * (l.radius - l.origin.distance(at)).max(0.0)).sum::<Vec3>();
+        let mut all = Vec::new();
+        // The night vision's of a tenth of a second on the run, and a flash beside them.
+        for k in 0..30 {
+            all.push(DynamicLight { origin: Vec3::X * k as f32 * 0.9, radius: 750.0 + (k * 7 % 50) as f32, color: Vec3::new(50.0, 255.0, 50.0), least: 0.0 });
+        }
+        all.push(DynamicLight { origin: Vec3::X * 20.0, radius: 200.0, color: Vec3::new(255.0, 200.0, 64.0), least: 0.0 });
+        let mut joined = Vec::new();
+        all.iter().for_each(|l| join(&mut joined, *l));
+        assert_eq!(joined.len(), 2, "one night vision and the flash");
+        for at in [Vec3::new(10.0, 100.0, -30.0), Vec3::new(300.0, 0.0, 0.0), Vec3::new(-200.0, 400.0, 60.0)] {
+            let (one_by_one, together) = (lit(&all, at), lit(&joined, at));
+            assert!(one_by_one.distance(together) < 0.02 * one_by_one.length(), "{at}: {one_by_one} against {together}");
+        }
+    }
+
+    #[test]
     fn a_dim_probe_is_brought_up_whole_and_keeps_where_its_light_comes_from() {
         let grey = Vec3::splat;
         // A lamp overhead, a dark floor.
@@ -959,5 +1447,41 @@ mod tests {
         assert!((luminance(up[4]) / luminance(up[5]) - 15.0).abs() < 1e-3 && (luminance(up[4]) / luminance(up[0]) - 3.0).abs() < 1e-3, "the others as much darker as before");
         assert_eq!(raised(faces, grey(3.0)), faces, "one bright enough is left alone");
         assert_eq!(raised([Vec3::ZERO; 6], grey(2.0)), [grey(2.0); 6], "no light of its own: the floor's");
+    }
+
+    /// An empty world whose brush model 1 is a slab four units thick about the origin, 128 wide.
+    fn slab() -> World {
+        use gs_world::contents::{EMPTY, SOLID};
+        use gs_world::{ClipNode, Plane};
+        let plane = |axis: usize, dist: f32| {
+            let mut normal = [0.0; 3];
+            normal[axis] = 1.0;
+            Plane { normal, dist, kind: axis as u8 }
+        };
+        let planes = vec![plane(0, 8192.0), plane(2, 2.0), plane(2, -2.0), plane(0, 64.0), plane(0, -64.0), plane(1, 64.0), plane(1, -64.0)];
+        let (empty, solid) = (EMPTY as i16, SOLID as i16);
+        // Solid behind each upper plane and in front of each lower one.
+        let children = [[empty, empty], [empty, 2], [3, empty], [empty, 4], [5, empty], [empty, 6], [solid, empty]];
+        let nodes: Vec<ClipNode> = (0..).zip(children).map(|(plane, children)| ClipNode { plane, children }).collect();
+        World::from_clip_data(planes, nodes.clone(), nodes, vec![([0; 4], [-4096.0; 3], [4096.0; 3]), ([1; 4], [-65.0, -65.0, -3.0], [65.0, 65.0, 3.0])])
+    }
+
+    #[test]
+    fn a_brush_entity_is_solid_where_it_stands() {
+        let world = slab();
+        // Down through where the map has it: how far the line gets, and whether its middle is
+        // in something solid.
+        let ask = |shown: &[Physent], walls: &[Physent]| {
+            let brushes = standing(&world, shown, walls);
+            let solids = Solids { world: &world, brushes: &brushes };
+            (solids.trace([0.0, 0.0, 50.0], [0.0, 0.0, -50.0]).map(|f| (f * 100.0).round()), solids.in_solid([0.0; 3]))
+        };
+        let wall = Physent { model: Some(1), solid: SOLID_BSP, ..Physent::default() };
+        let raised = Physent { origin: [0.0, 0.0, 20.0], ..wall.clone() };
+        assert_eq!(ask(&[], &[]), (None, false), "the world alone is empty there");
+        assert_eq!(ask(&[], std::slice::from_ref(&wall)), (Some(48.0), true), "a wall the server does not show");
+        assert_eq!(ask(std::slice::from_ref(&raised), std::slice::from_ref(&wall)), (Some(28.0), false), "one it shows is where it shows it, there alone");
+        assert_eq!(ask(&[Physent { solid: 0, ..wall.clone() }], &[]), (None, false), "one that is not solid stops nothing");
+        assert_eq!(ask(&[Physent { origin: [500.0, 0.0, 0.0], ..wall }], &[]), (None, false), "nor does one elsewhere");
     }
 }

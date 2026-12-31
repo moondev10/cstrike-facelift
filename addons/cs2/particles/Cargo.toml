@@ -10,7 +10,9 @@ publish.workspace = true
 bytemuck.workspace = true
 cs2-assets.workspace = true
 cs2-render.workspace = true
+glam.workspace = true
 log.workspace = true
+rayon.workspace = true
 wgpu.workspace = true
 
 [lints]

@@ -4,6 +4,7 @@
 //! texture near each other one lamp facing out of them, its colour the texture's own.
 
 use gs_assets::map::MapAssets;
+use gs_render::camera::NUM_LIGHTSTYLES;
 
 /// A lamp: where; its light (linear RGB) up to `size` units away, falling off by the square of
 /// the distance past it to none at `reach` (CS2's lights' falloff); a spot's direction and the
@@ -17,6 +18,9 @@ pub struct Lamp {
     pub reach: f32,
     pub dir: [f32; 3],
     pub cone: [f32; 2],
+    /// Its light style (its entity's `style`, which the map's compiler gives each lamp that is
+    /// switched): 0 it always shines.
+    pub style: u8,
 }
 
 /// A light entity's brightness when its `_light` gives none, and a light texture's (the map's
@@ -31,6 +35,11 @@ const ENTITY_SIZE: f32 = 24.0;
 const REACH_PER_ROOT: f32 = 24.0;
 /// Light texture faces this near (and of one texture) make one lamp.
 const MERGE: f32 = 64.0;
+
+/// A light entity's `style` (one under 0 is that style, as hlrad takes it).
+fn style_key(v: Option<&str>) -> u8 {
+    v.and_then(|v| v.trim().parse::<i32>().ok()).map_or(0, |s| (s.unsigned_abs() % NUM_LIGHTSTYLES as u32) as u8)
+}
 
 /// `"r g b"` or `"r g b brightness"` (`_light`): the colour (0–1) and the brightness.
 fn light_key(v: &str) -> Option<([f32; 3], f32)> {
@@ -59,7 +68,7 @@ fn normalized(v: [f32; 3]) -> [f32; 3] {
 fn lamp(pos: [f32; 3], color: [f32; 3], brightness: f32, size: f32, dir: [f32; 3], cone: [f32; 2]) -> Lamp {
     let k = brightness / UNIT_BRIGHTNESS;
     let color = color.map(|c| (c * c) * k); // the colour taken to linear light (gamma 2)
-    Lamp { pos, color, size, reach: brightness.max(1.0).sqrt() * REACH_PER_ROOT, dir, cone }
+    Lamp { pos, color, size, reach: brightness.max(1.0).sqrt() * REACH_PER_ROOT, dir, cone, style: 0 }
 }
 
 /// The map's lamps.
@@ -96,7 +105,7 @@ pub fn lamps(map: &MapAssets) -> Vec<Lamp> {
         } else {
             ([0.0, 0.0, -1.0], [-1.0, -2.0])
         };
-        out.push(lamp(pos, color, brightness, ENTITY_SIZE, dir, cone));
+        out.push(Lamp { style: style_key(e.get("style")), ..lamp(pos, color, brightness, ENTITY_SIZE, dir, cone) });
     }
     out.extend(texture_lamps(map));
     out

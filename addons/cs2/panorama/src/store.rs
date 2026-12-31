@@ -1,7 +1,7 @@
 //! The textures a document's canvases draw from, as changes for the GPU to apply
 //! ([`TextureOp`]): glyphs packed into pages, images as decoded, vector images rasterized at the
 //! size drawn, blurred shadows, gradients' colour rows. A texture stays while an element's
-//! canvas draws it, and some builds after (it may be drawn again).
+//! canvas draws it, and some builds after while it may be drawn again.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -34,12 +34,13 @@ enum Key {
     Gradient(u64),
 }
 
-/// What made a texture, kept while it stands so its address is not reused.
+/// What made a texture, kept while it stands so its address is not reused; held by nothing else,
+/// it is never drawn again.
 type Source = Option<Arc<dyn std::any::Any + Send + Sync>>;
 
 struct Entry {
     id: TexId,
-    _source: Source,
+    source: Source,
     /// The build that last drew it.
     used: u64,
 }
@@ -92,7 +93,7 @@ impl Store {
         let (width, height, format, data) = make().filter(|(w, h, _, _)| *w > 0 && *h > 0)?;
         let id = self.create(width, height, format);
         self.ops.push(TextureOp::Write { id, x: 0, y: 0, width, height, data });
-        self.entries.insert(key, Entry { id, _source: source(), used: self.build });
+        self.entries.insert(key, Entry { id, source: source(), used: self.build });
         self.using.insert(id);
         Some(id)
     }
@@ -228,17 +229,20 @@ impl Store {
         }
     }
 
-    /// The end of a build: textures no canvas has drawn for a while go. The changes since the
-    /// last call.
+    /// The end of a build: the textures no canvas draws go, at once those whose image is gone (a
+    /// radar's map, made anew as the player moves), the others after a while. The changes since
+    /// the last call.
     pub(crate) fn finish(&mut self) -> Vec<TextureOp> {
         let live: HashSet<TexId> = self.live.iter().flatten().copied().collect();
         let build = self.build;
         let mut freed = Vec::new();
         self.entries.retain(|_, e| {
-            if live.contains(&e.id) {
+            let keep = if live.contains(&e.id) {
                 e.used = build;
-            }
-            let keep = build.saturating_sub(e.used) <= KEEP_BUILDS;
+                true
+            } else {
+                build.saturating_sub(e.used) <= KEEP_BUILDS && e.source.as_ref().is_none_or(|s| Arc::strong_count(s) > 1)
+            };
             if !keep {
                 freed.push(e.id);
             }
@@ -247,5 +251,30 @@ impl Store {
         self.ops.extend(freed.into_iter().map(TextureOp::Free));
         self.build += 1;
         std::mem::take(&mut self.ops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_replaced_takes_its_texture_with_it() {
+        let image = || Arc::new(Pixmap::new(4, 4).expect("pixmap"));
+        let mut store = Store::new(1);
+        // Element 0 drawn anew with `images`; the textures that go.
+        let mut draw = |images: &[&Arc<Pixmap>]| {
+            let ids: Vec<TexId> = images.iter().map(|i| store.raster(i).expect("texture")).collect();
+            store.finish_element(0, true);
+            let freed: Vec<TexId> = store.finish().into_iter().filter_map(|op| if let TextureOp::Free(id) = op { Some(id) } else { None }).collect();
+            (ids, freed)
+        };
+        let (map, icon) = (image(), image());
+        let (ids, freed) = draw(&[&map, &icon]);
+        assert!(freed.is_empty());
+        drop(map);
+        let next = image();
+        assert_eq!(draw(&[&next]).1, [ids[0]], "the icon, still held, may be drawn again");
+        assert_eq!(draw(&[&icon, &next]), (vec![ids[1], TexId(2)], Vec::new()));
     }
 }

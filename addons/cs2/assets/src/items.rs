@@ -78,6 +78,15 @@ pub struct Keychain {
     pub material: Option<String>,
 }
 
+/// A music kit (`music_definitions` section).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicKit {
+    /// `valve_cs2_01`: its events' last part and their file's folder.
+    pub name: String,
+    /// The localization token of its name (`#musickit_valve_cs2_01`).
+    pub loc_name: String,
+}
+
 pub struct ItemsGame {
     root: Value,
 }
@@ -217,6 +226,15 @@ impl ItemsGame {
                 })
             })
             .collect()
+    }
+
+    /// The colours graffiti come in: each one's id and colour (`#874444`).
+    pub fn graffiti_tints(&self) -> Vec<(String, String)> {
+        self.root.all("graffiti_tints").filter_map(|(_, v)| Some((v.str("id")?.to_owned(), v.str("hex_color")?.to_owned()))).collect()
+    }
+
+    pub fn music_kits(&self) -> Vec<MusicKit> {
+        self.root.all("music_definitions").filter_map(|(_, v)| Some(MusicKit { name: v.str("name")?.to_owned(), loc_name: v.str("loc_name").unwrap_or_default().to_owned() })).collect()
     }
 
     pub fn keychains(&self) -> Vec<Keychain> {

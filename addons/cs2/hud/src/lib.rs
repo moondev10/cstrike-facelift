@@ -70,5 +70,13 @@ pub const RADIO: (&str, &str) = ("CSGOHudRadio", "panorama/layout/hud/hudradio.v
 pub const HINT: (&str, &str) = ("CSGOHudHintText", "panorama/layout/hud/hudhinttext.vxml");
 /// The bomb's plant and defuse bar.
 pub const PROGRESS_BAR: (&str, &str) = ("CSGOHudProgressBar", "panorama/layout/hud/hudprogressbar.vxml");
-/// Layouts whose snippets the elements' code loads: the team select's avatars.
-pub const SNIPPET_LAYOUTS: [&str; 1] = ["panorama/layout/avatar.vxml"];
+/// What the HUD's sheets leave: the HUD's bottom line (the money, the health and ammunition, the
+/// grenades) goes while the team and class menus have their buttons there, and the buy menu's
+/// description of an item is over the weapons held on a 4:3 screen, where CS2 has it on them.
+pub const CSS: &str = "
+.HUD--team-select-menu-is-open CSGOMoneyPanel, .HUD--team-select-menu-is-open CSGOHudHealthAmmoCenter, .HUD--team-select-menu-is-open CSGOHudWeaponSelection { visibility: collapse; }
+.AspectRatio4x3 .buymenu-item-info { y: 604px; }
+";
+/// Layouts whose snippets the elements' code loads: the team select's avatars; and those whose
+/// style sheets it needs: the text tooltip's (the scoreboard's).
+pub const SNIPPET_LAYOUTS: [&str; 3] = ["panorama/layout/avatar.vxml", "panorama/layout/tooltips/tooltip_base.vxml", "panorama/layout/tooltips/tooltip_text.vxml"];

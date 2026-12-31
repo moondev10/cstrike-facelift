@@ -1,16 +1,19 @@
 //! The CS2 layer's menus: CS2's main and pause menu in place of GameUI's game menu ([`game`]),
-//! with its settings ([`settings`]), and the loadout menu, on F6 (Esc closes it): CS2's own
+//! with its settings ([`settings`]), and the loadout menu, on its tab (Esc closes it): CS2's own
 //! loadout screen as a Panorama document ([`view`]) — both teams' grids of slots with their
 //! agents, knives and gloves, the inventory of item tiles under them for the slot picked (its
 //! finishes with their wear and pattern, its stickers by collection and name with how scraped,
 //! its charm, searched by name). It is laid out and drawn on a thread of its own; a choice
 //! takes effect at once and the game saves the loadout. Nothing here reaches the server.
 
+pub mod code_popup;
+pub mod crosshair_code;
 pub mod game;
 pub mod legacy;
 pub mod loading;
 pub mod panels;
 pub mod settings;
+pub mod spray;
 pub mod view;
 
 use std::sync::Arc;
@@ -20,13 +23,13 @@ use std::time::{Duration, Instant};
 
 use cs2_panorama::ui::Key;
 use cs2_panorama::{Drawn, Panorama};
+use cs2_items::stattrak::Counts;
 use cs2_items::{Catalog, Loadout};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 pub use view::{Change, ELEMENTS, Input};
 
-const TOGGLE: KeyCode = KeyCode::F6;
 /// The most frames a second drawn while something moves.
 const FRAME_RATE: u32 = 60;
 /// Item icons decode no larger than this (tiles are 192 units wide).
@@ -36,6 +39,8 @@ const ICON_SIZE: u32 = 256;
 enum ToMenu {
     Open { catalog: Arc<Catalog>, loadout: Loadout, team: Option<usize>, vanity: VanityChoice, size: (u32, u32) },
     State { loadout: Loadout, vanity: VanityChoice, size: (u32, u32) },
+    /// The StatTrak™ kills, after the first `Open` and as they change.
+    Counts(Arc<Counts>),
     Input(Input),
     Close,
 }
@@ -51,6 +56,7 @@ pub struct Menu {
     thread: Option<(Sender<ToMenu>, Receiver<FromMenu>, JoinHandle<()>)>,
     /// What the thread was last told of the game.
     sent: Option<(Loadout, VanityChoice, (u32, u32))>,
+    sent_counts: Option<Arc<Counts>>,
     /// Asked to open: told at the next [`Menu::sync`], which has the loadout.
     opening: bool,
     /// What was drawn since the plugin last took it (merged: the newest canvas per element,
@@ -59,10 +65,12 @@ pub struct Menu {
 }
 
 /// What the menu reads of the game each frame: the item schema when it is about to open
-/// ([`Menu::opening`]; `None` then: it stays shut), the loadout worn, the local player's team.
+/// ([`Menu::opening`]; `None` then: it stays shut), the loadout worn, the StatTrak™ kills, the
+/// local player's team.
 pub struct Worn<'a> {
     pub catalog: Option<std::sync::Arc<Catalog>>,
     pub loadout: &'a Loadout,
+    pub counts: &'a Arc<Counts>,
     pub team: Option<usize>,
     pub vanity: &'a VanityChoice,
 }
@@ -78,14 +86,14 @@ pub struct VanityChoice {
 impl Menu {
     /// The menu, with text in `language` (`russian`); its thread starts at the first opening.
     pub fn new(language: &str) -> Menu {
-        Menu { open: false, language: language.to_owned(), thread: None, sent: None, opening: false, drawn: None }
+        Menu { open: false, language: language.to_owned(), thread: None, sent: None, sent_counts: None, opening: false, drawn: None }
     }
 
     pub fn is_open(&self) -> bool {
         self.open
     }
 
-    /// Opens or closes the menu (`cs2_menu`, as F6).
+    /// Opens or closes the menu (the game menu's loadout tab, `cs2_menu`).
     pub fn toggle(&mut self) {
         self.set_open(!self.open);
     }
@@ -103,22 +111,14 @@ impl Menu {
 
     /// A window event, before the game sees it, `cursor` where it leaves the pointer on the
     /// screen (the video mode's pixels, which it is laid out in: the window's are another size in
-    /// a stretched or letterboxed fullscreen mode): F6 opens and closes the menu; while it is
-    /// open it takes the keyboard and mouse (Esc closes it unless a text field or list has the
-    /// keyboard). Returns whether the game must skip the event.
-    pub fn on_event(&mut self, event: &WindowEvent, cursor: (i32, i32)) -> bool {
-        if let WindowEvent::KeyboardInput { event: key, .. } = event
-            && key.physical_key == PhysicalKey::Code(TOGGLE)
-        {
-            if key.state == ElementState::Pressed && !key.repeat {
-                self.toggle();
-            }
-            return true;
-        }
+    /// a stretched or letterboxed fullscreen mode), `modifiers` the modifier keys held (Ctrl+V
+    /// pastes): while the menu is open it takes the keyboard and mouse (Esc closes it unless a
+    /// text field or list has the keyboard). Returns whether the game must skip the event.
+    pub fn on_event(&self, event: &WindowEvent, cursor: (i32, i32), modifiers: ModifiersState) -> bool {
         if !self.open {
             return false;
         }
-        if let Some(input) = input_of(event, cursor) {
+        if let Some(input) = input_of(event, cursor, modifiers) {
             self.send(ToMenu::Input(input));
         }
         matches!(
@@ -144,6 +144,7 @@ impl Menu {
                     let loadout = worn.loadout.clone();
                     self.sent = Some((loadout.clone(), worn.vanity.clone(), size));
                     self.send(ToMenu::Open { catalog, loadout, team: worn.team, vanity: worn.vanity.clone(), size });
+                    self.send_counts(worn.counts);
                 }
                 None => {
                     log::warn!("CS2 menu: no item schema");
@@ -153,6 +154,9 @@ impl Menu {
             return Vec::new();
         }
         let mut changes = Vec::new();
+        if self.open && self.sent_counts.as_ref().is_none_or(|c| !Arc::ptr_eq(c, worn.counts)) {
+            self.send_counts(worn.counts);
+        }
         if self.open && self.sent.as_ref().is_none_or(|(l, v, s)| l != worn.loadout || v != worn.vanity || *s != size) {
             self.sent = Some((worn.loadout.clone(), worn.vanity.clone(), size));
             self.send(ToMenu::State { loadout: worn.loadout.clone(), vanity: worn.vanity.clone(), size });
@@ -166,7 +170,7 @@ impl Menu {
                 },
                 FromMenu::Change(Change::Close) => self.set_open(false),
                 FromMenu::Change(c) => {
-                    if let (Change::Loadout(l), Some(sent)) = (&c, self.sent.as_mut()) {
+                    if let (Change::Loadout(l) | Change::Preview(l), Some(sent)) = (&c, self.sent.as_mut()) {
                         sent.0 = (**l).clone();
                     }
                     changes.push(c);
@@ -179,6 +183,11 @@ impl Menu {
     /// What was drawn since the last call.
     pub fn take_drawn(&mut self) -> Option<Drawn> {
         self.drawn.take()
+    }
+
+    fn send_counts(&mut self, counts: &Arc<Counts>) {
+        self.sent_counts = Some(Arc::clone(counts));
+        self.send(ToMenu::Counts(Arc::clone(counts)));
     }
 
     fn send(&self, m: ToMenu) {
@@ -200,9 +209,31 @@ impl Drop for Menu {
     }
 }
 
+/// The clipboard's text set.
+pub fn set_clipboard(text: &str) {
+    if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+        log::warn!("CS2 menu: clipboard: {e}");
+    }
+}
+
+/// The most letters pasted into a text entry: what the longest of them holds.
+const PASTED_MOST: usize = 128;
+
+/// The clipboard's text as a text entry takes it, when it holds text.
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().and_then(|mut c| c.get_text()).map(|t| pasted(&t)).map_err(|e| log::debug!("CS2 menu: clipboard: {e}")).ok()
+}
+
+/// `text` for a text entry's line: without its line breaks and other control characters, no
+/// longer than [`PASTED_MOST`] (a whole document may be in the clipboard).
+fn pasted(text: &str) -> String {
+    text.trim_start().chars().filter(|c| !c.is_control()).take(PASTED_MOST).collect()
+}
+
 /// A window event as a menu takes it: the pointer (at `cursor` on the screen), the left button,
-/// the wheel, typed text and the keys a text entry or the menu reads.
-pub(crate) fn input_of(event: &WindowEvent, cursor: (i32, i32)) -> Option<Input> {
+/// the wheel, typed text, the clipboard's (Ctrl+V by `modifiers`) and the keys a text entry or
+/// the menu reads.
+pub(crate) fn input_of(event: &WindowEvent, cursor: (i32, i32), modifiers: ModifiersState) -> Option<Input> {
     match event {
         WindowEvent::CursorMoved { .. } => Some(Input::Pointer(cursor.0 as f32, cursor.1 as f32)),
         WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => Some(Input::Button(*state == ElementState::Pressed)),
@@ -214,6 +245,10 @@ pub(crate) fn input_of(event: &WindowEvent, cursor: (i32, i32)) -> Option<Input>
         })),
         WindowEvent::Ime(Ime::Commit(text)) => Some(Input::Text(text.clone())),
         WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+            // (Ctrl+Alt is AltGr, which types.)
+            if key.physical_key == PhysicalKey::Code(KeyCode::KeyV) && modifiers.control_key() && !modifiers.alt_key() {
+                return clipboard_text().map(Input::Paste);
+            }
             let named = match &key.logical_key {
                 winit::keyboard::Key::Named(n) => match n {
                     NamedKey::Backspace => Some(Key::Backspace),
@@ -298,7 +333,7 @@ fn run(language: &str, rx: &Receiver<ToMenu>, tx: &Sender<FromMenu>) {
                         v.set_vanity(vanity);
                     }
                     if let Some(v) = view.as_mut() {
-                        v.ui.set_screen(size, v.doc.min_width);
+                        v.ui.set_screen(size);
                         for k in 0..ELEMENTS.len() {
                             v.doc.changed(k);
                         }
@@ -308,9 +343,14 @@ fn run(language: &str, rx: &Receiver<ToMenu>, tx: &Sender<FromMenu>) {
                     if let Some(v) = view.as_mut() {
                         v.set_state(loadout);
                         v.set_vanity(vanity);
-                        v.ui.set_screen(s, v.doc.min_width);
+                        v.ui.set_screen(s);
                     }
                     size = s;
+                }
+                ToMenu::Counts(counts) => {
+                    if let Some(v) = view.as_mut() {
+                        v.set_counts(counts);
+                    }
                 }
                 ToMenu::Input(input) => {
                     if let Some(v) = view.as_mut().filter(|_| open) {
@@ -324,7 +364,14 @@ fn run(language: &str, rx: &Receiver<ToMenu>, tx: &Sender<FromMenu>) {
                         }
                     }
                 }
-                ToMenu::Close => open = false,
+                ToMenu::Close => {
+                    open = false;
+                    for c in view.as_mut().map(view::MenuView::shut).unwrap_or_default() {
+                        if tx.send(FromMenu::Change(c)).is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         }
         if !open || Instant::now() < due {
@@ -338,5 +385,14 @@ fn run(language: &str, rx: &Receiver<ToMenu>, tx: &Sender<FromMenu>) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_pasted_document_is_one_short_line() {
+        assert_eq!(super::pasted("\r\n  CSabc\u{0}\r\n"), "CSabc");
+        assert_eq!(super::pasted(&"line\n".repeat(100_000)).chars().count(), super::PASTED_MOST);
     }
 }

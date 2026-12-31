@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
-use texture_upscale::names::{DEFAULT_MODEL, DEFAULT_RELIEF, DIR, DIRECTML, MODELS, RUNTIME};
+use addon_names::upscale::{DEFAULT_MODEL, DEFAULT_RELIEF, DIR, DIRECTML, MODELS, RUNTIME};
 
 /// A file in place: in the upscaler's folder or its models', its name, its SHA-256, whether it
 /// is a DLL signed by Microsoft.

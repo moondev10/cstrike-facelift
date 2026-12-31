@@ -15,18 +15,17 @@
 //!   `sub_1811DEA90`; the light, `D_LOW_HI_OUTPUT`, `sub_1811DBBD0`; both ONE, ONE); after
 //!   the moments, the frame's moments brought down to the mixed resolution for its light
 //!   ("MBOIT Downsample", `D_HI_LOW`, `sub_1811DCF80`);
-//! - the smokes' passes in each (client `sub_1811D55A0`, `r_csgo_smoke_fullres_pass` 1,
-//!   `r_csgo_volume_mboit_optimization` 1): at a quarter, at half and at the frame's size
-//!   ("MBOIT(k) Smoke 1/4", "… 1/2", "… Full"), each after its mask, the smaller laid into the
-//!   larger;
 //! - `mboitfinal` (`MboitFinalPass`, `sub_1811DD3F0`) laying the light over the frame.
+//!
+//! The smokes, which CS2 draws through it as well, have passes of their own
+//! ([`crate::smoke_passes`]), of the same programs.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cs2_assets::vfxeval::Value;
 use wgpu::util::DeviceExt;
 
-use crate::vfx::bind::Sources;
+use crate::vfx::bind::{Bind, Sources, block_name};
 use crate::vfx::{Combos, Library, Pipe, Samplers, Shader, Target, aligned_block};
 
 /// The targets' formats (rendersystem's image formats 17, 34, 19, 15).
@@ -38,8 +37,6 @@ pub const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// `r_csgo_mixed_resolution_particles_scale`: the mixed resolution is the frame's over it.
 pub const MIXED_SCALE: u32 = 2;
-/// The smokes' smallest resolution: the frame's over it ("MBOIT(k) Smoke 1/4").
-pub const QUARTER_SCALE: u32 = 4;
 
 /// `blendStateDesc` of `spritecard`'s MBOIT combos and of `mboit_mixed_combine`'s
 /// `D_LOW_HI_OUTPUT` (every target ONE, ONE, added).
@@ -59,6 +56,8 @@ const FINAL_BLEND: wgpu::BlendState = wgpu::BlendState {
     alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
 };
 
+/// The view's block as these programs name it.
+pub(crate) const VIEW_BLOCK: &str = "PerViewConstantBuffer_t";
 /// `PerViewConstantBuffer_t` as these programs read it: its size, one over the target's size,
 /// `g_flViewportMinZ` (0) and `g_flViewportMaxZ`.
 const VIEW: usize = 0x1e0;
@@ -68,12 +67,7 @@ const MAX_Z: usize = 372;
 /// The depths `mboit_mixed_combine` and `downsample_depth` read as numbers.
 const DEPTH_TEXTURES: &[&str] = &["g_tlowResDepth", "g_thiResDepth", "g_tMboitOptimDepthTexture", "g_tDepth"];
 
-/// One resolution's targets: the moments, the light, the depth they test against, and the
-/// smokes' ("SmokeVolumeMaskTex_k" and the rest of `sub_1811F8420`'s): their mask (each pixel
-/// the sum of `1 << k` of the smokes `k` it is to draw), the light and depth their first pass
-/// leaves (`r_csgo_volume_mboit_optimization` 1: "SmokeVolumeOptimTex_Color_k", "…_Depth_k"),
-/// below the frame's size their opacity ("SmokeVolumeOppacityTex_k") and at half of it both
-/// smaller sizes' depths together ("…_DepthCombined_k").
+/// One resolution's targets: the moments, the light, the depth they test against.
 pub struct Targets {
     pub size: (u32, u32),
     pub zeroth: wgpu::TextureView,
@@ -81,92 +75,216 @@ pub struct Targets {
     pub extra: wgpu::TextureView,
     pub output: wgpu::TextureView,
     pub depth: wgpu::TextureView,
-    /// The depth's depth aspect, read (the smoke's `SceneDepth`).
+    /// The depth's depth aspect, read.
     pub depth_read: wgpu::TextureView,
-    pub smoke_mask: wgpu::TextureView,
-    pub optim_colour: wgpu::TextureView,
-    pub optim_depth: wgpu::TextureView,
-    pub opacity: wgpu::TextureView,
-    pub depth_combined: wgpu::TextureView,
 }
 
-/// The smokes' targets' formats (rendersystem's 39, 15, 33, 67: Vulkan's R16_SFLOAT,
-/// R16G16B16A16_SFLOAT, R16G16_SFLOAT, R8_UNORM), the depth's cleared to 2 ("ClearSmokeTargets":
-/// `dword_181ABFEB8`; below 1 where a smoke is).
-pub const SMOKE_MASK: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
-pub const OPTIM_COLOUR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub const OPTIM_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-pub const OPACITY: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
-pub const OPTIM_DEPTH_CLEAR: wgpu::Color = wgpu::Color { r: 2.0, g: 2.0, b: 2.0, a: 2.0 };
+impl Targets {
+    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), label: &str) -> Targets {
+        let view = |name: &str, format: wgpu::TextureFormat| target(device, size, &format!("{name}{label}"), format).create_view(&Default::default());
+        let depth = target(device, size, &format!("MBOIT depth{label}"), DEPTH);
+        Targets {
+            size,
+            zeroth: view("MBOIT_B0", ZEROTH),
+            moments: view("MBOIT_B", MOMENTS),
+            extra: view("MBOIT_B_EXTRA", EXTRA),
+            output: view("MBOIT_OUTPUT", OUTPUT),
+            depth: depth.create_view(&Default::default()),
+            depth_read: depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() }),
+        }
+    }
+}
 
-/// A frame's targets: at its size, at the mixed resolution (half of it) and at a quarter.
+/// A texture of `size` drawn into and read.
+pub(crate) fn target(device: &wgpu::Device, size: (u32, u32), label: &str, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+/// A frame's targets: at its size and at the mixed resolution (half of it).
 pub struct Frame {
     pub full: Targets,
     pub mixed: Targets,
-    pub quarter: Targets,
 }
 
-/// What a pass draws: the moments or the light, at the frame's size or the mixed resolution;
-/// the smokes' mask, moments and light at a quarter of the frame's size ("Smoke Mask Scale:4",
-/// "MBOIT(k) Smoke 1/4"), at half ("… Scale:2", "… 1/2") and at its size ("… Scale:1",
-/// "… Full").
+/// What a pass draws: the moments or the light, at the frame's size or the mixed resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Moments,
     Light,
     MixedMoments,
     MixedLight,
-    SmokeMaskQuarter,
-    SmokeMomentsQuarter,
-    SmokeLightQuarter,
-    SmokeMaskHalf,
-    SmokeMomentsHalf,
-    SmokeLightHalf,
-    SmokeMask,
-    SmokeMoments,
-    SmokeLight,
 }
 
-/// A full-screen program of `mboit_mixed_combine` or `downsample_depth`, its bind groups made
-/// for each frame's targets.
-struct Screen {
-    shader: Arc<Shader>,
-    pipe: Pipe,
+/// A full-screen program of `mboit_mixed_combine`, `downsample_depth` or `mboitfinal`.
+pub(crate) struct Screen {
+    pub shader: Arc<Shader>,
+    pub pipe: Pipe,
     values: [Vec<Value>; 2],
+    /// The square's corners, or the triangle's.
+    corners: u32,
 }
 
-/// The frame's MBOIT: its programs, its targets (kept while the frame's size stays).
-pub struct Mboit {
-    device: wgpu::Device,
-    composite: Screen,
-    resolve: Screen,
-    downsample_depth: Screen,
-    downsample_depth_quarter: Screen,
-    low_hi: Screen,
-    low_hi_output: Screen,
-    hi_low: Screen,
-    smoke_low_hi: Screen,
-    smoke_low_hi_output: Screen,
-    low_hi_keep: Screen,
-    low_hi_output_keep: Screen,
-    smoke_depth: Screen,
-    samplers: Mutex<Samplers>,
-    quad: wgpu::Buffer,
-    triangle: wgpu::Buffer,
-    frame: Mutex<Option<(Arc<Frame>, Arc<Groups>)>>,
-}
+impl Screen {
+    /// Program `name`'s dynamic combo `combo`, its layer's attributes `params`, into `target`
+    /// (a square's strip: [`QUAD`]; else a triangle: [`TRIANGLE`]).
+    pub fn build(device: &wgpu::Device, library: &mut Library, name: &str, combo: &[(&str, i64)], params: &[(String, [f32; 4])], target: &Target) -> Result<Screen, String> {
+        let shader = library.shader(name).ok_or_else(|| format!("no {name}"))?;
+        let ps = shader.ps.dynamic_combo(0, combo).ok_or_else(|| format!("{name}: no combo {combo:?}"))?;
+        let at = |format, offset, shader_location| wgpu::VertexAttribute { format, offset, shader_location };
+        let square = target.topology == wgpu::PrimitiveTopology::TriangleStrip;
+        let inputs = |_: &[cs2_assets::spirv::Input]| {
+            if square {
+                vec![(16, wgpu::VertexStepMode::Vertex, vec![at(wgpu::VertexFormat::Float32x2, 0, 0), at(wgpu::VertexFormat::Float32x2, 8, 1)])]
+            } else {
+                vec![(12, wgpu::VertexStepMode::Vertex, vec![at(wgpu::VertexFormat::Float32x3, 0, 0)])]
+            }
+        };
+        let pipe = Pipe::build(device, library, name, &shader, Combos { vs: (0, 0), ps: (0, ps) }, inputs, target)?;
+        let values = [crate::vfx::layer_values(&shader.vs, params), crate::vfx::layer_values(&shader.ps, params)];
+        Ok(Screen { shader, pipe, values, corners: if square { QUAD.len() } else { TRIANGLE.len() } as u32 })
+    }
 
-impl std::fmt::Debug for Mboit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mboit").finish_non_exhaustive()
+    /// Its bind groups reading `textures` (by variable; the first for any other), its
+    /// [`VIEW_BLOCK`]s (each stage its own) what `view` gives by set and binding, its other
+    /// blocks the material's constants, `LowResTexelSize` that of a low resolution of `low`.
+    pub fn bind(&self, device: &wgpu::Device, samplers: &mut Samplers, textures: &[(&str, &wgpu::TextureView)], view: &dyn Fn(u32, u32) -> Option<Bind>, low: (u32, u32)) -> Vec<wgpu::BindGroup> {
+        let Some(&(_, first)) = textures.first() else { return Vec::new() };
+        let stages = [(&self.pipe.vs, &self.shader.vs), (&self.pipe.ps, &self.shader.ps)];
+        let blocks = |set: u32, binding: u32| if block_name(&stages, set, binding) == Some(VIEW_BLOCK) { view(set, binding) } else { None };
+        // `LowResTexelSize`: one over the low resolution's size, and the size.
+        let (w, h) = (low.0.max(1) as f32, low.1.max(1) as f32);
+        let mut values = self.values.clone();
+        for (program, values) in [&self.shader.vs, &self.shader.ps].into_iter().zip(values.iter_mut()) {
+            if let Some(v) = program.variables.iter().position(|v| v.name == "g_vlowResTexelSize").and_then(|k| values.get_mut(k)) {
+                v[..4].copy_from_slice(&[1.0 / w, 1.0 / h, w, h]);
+            }
+        }
+        let mut texture = |v: &cs2_assets::vcs::Variable, _cube: bool| textures.iter().find(|(name, _)| *name == v.name).map(|(_, view)| (*view).clone());
+        let mut solid = |_: [u8; 4], _: bool| first.clone();
+        self.pipe.bind_groups(device, samplers, Sources { programs: [(&self.shader.vs, &values[0]), (&self.shader.ps, &values[1])], blocks: &blocks, texture: &mut texture, solid: &mut solid })
+    }
+
+    /// The same for a program reading of the view only its target's size (one over it) and
+    /// depth range (`g_flViewportMaxZ` 1), a target of `size`.
+    pub fn bind_neutral(&self, device: &wgpu::Device, samplers: &mut Samplers, textures: &[(&str, &wgpu::TextureView)], size: (u32, u32), low: (u32, u32)) -> Vec<wgpu::BindGroup> {
+        let mut bytes = vec![0u8; VIEW];
+        let mut put = |at: usize, v: f32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(INV_TARGET, 1.0 / size.0.max(1) as f32);
+        put(INV_TARGET + 4, 1.0 / size.1.max(1) as f32);
+        put(MAX_Z, 1.0);
+        let view = |set: u32, binding: u32| {
+            let (size, members) = self.pipe.block(set, binding)?;
+            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 mboit view"), contents: &aligned_block(size, members, &bytes), usage: wgpu::BufferUsages::UNIFORM }).into())
+        };
+        self.bind(device, samplers, textures, &view, low)
+    }
+
+    /// Its draw, bound to `groups`, of the square's or the triangle's `corners`.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[wgpu::BindGroup], corners: &wgpu::Buffer) {
+        pass.set_pipeline(&self.pipe.pipeline);
+        for (i, g) in groups.iter().enumerate() {
+            pass.set_bind_group(i as u32, g, &[]);
+        }
+        pass.set_vertex_buffer(0, corners.slice(..));
+        pass.draw(0..self.corners, 0..1);
     }
 }
 
 /// The square `mboitfinal`'s and `mboit_mixed_combine`'s vertex programs take: its corners in
 /// clip space (their Y flipped by the programs) and their UVs (V down).
-const QUAD: [[f32; 4]; 4] = [[-1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
+pub(crate) const QUAD: [[f32; 4]; 4] = [[-1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
 /// A triangle over the screen for `downsample_depth`'s vertex program (positions of three).
 const TRIANGLE: [[f32; 3]; 3] = [[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+
+/// A square's `corners` in a buffer.
+pub(crate) fn quad(device: &wgpu::Device, corners: &[[f32; 4]; 4]) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 mboit quad"), contents: bytemuck::cast_slice(corners), usage: wgpu::BufferUsages::VERTEX })
+}
+
+/// `formats`' targets blended by `blend`, a full-screen square into them.
+pub(crate) fn screen_target(formats: &[wgpu::TextureFormat], blend: wgpu::BlendState) -> Target {
+    let mut colours = formats.iter().map(|&format| wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL });
+    Target {
+        format: colours.next().map(|c| c.format),
+        blend: Some(blend),
+        write: wgpu::ColorWrites::ALL,
+        extra: colours.collect(),
+        topology: wgpu::PrimitiveTopology::TriangleStrip,
+        cull: None,
+        depth: None,
+        samples: 1,
+        unfilterable: DEPTH_TEXTURES,
+    }
+}
+
+/// `mboitfinal`, laying the light over a frame of `output` (its depth read, not written).
+pub(crate) fn composite(device: &wgpu::Device, library: &mut Library, output: crate::Targets) -> Result<Screen, String> {
+    let depth = wgpu::DepthStencilState { format: output.depth, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() };
+    let target = Target { depth: Some(depth), samples: output.samples, unfilterable: &[], ..screen_target(&[output.color], FINAL_BLEND) };
+    Screen::build(device, library, "mboitfinal", &[], &[], &target)
+}
+
+/// `downsample_depth`: the frame's depth brought to the targets' sizes, the farthest of what a
+/// texel stands for.
+pub(crate) struct Depths {
+    /// By the frame's size over the target's: 1 "Depth Resolve", the farthest of a pixel's
+    /// samples; else "DownsampleDepth", of so many pixels each way.
+    screens: Vec<Screen>,
+    triangle: wgpu::Buffer,
+}
+
+impl Depths {
+    /// For a frame of `samples`, to its size over each of `scales`.
+    pub fn new(device: &wgpu::Device, library: &mut Library, samples: u32, scales: &[u32]) -> Result<Depths, String> {
+        let depth = wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() };
+        let target = Target { format: None, blend: None, topology: wgpu::PrimitiveTopology::TriangleList, depth: Some(depth), ..screen_target(&[], REPLACE) };
+        // The frame's depth by its samples: `D_MSAA_SAMPLES` of them, else one
+        // (`D_NON_MSAA_DEPTH`).
+        let msaa = msaa_type(samples);
+        let frame: (&str, i64) = if msaa > 0 { ("D_MSAA_SAMPLES", msaa) } else { ("D_NON_MSAA_DEPTH", 1) };
+        let mut screen = |scale: u32| {
+            let ratio = [scale as f32, 0.0, 0.0, 0.0];
+            let params = [("g_nDownsampleRatioW".to_owned(), ratio), ("g_nDownsampleRatioH".to_owned(), ratio)];
+            let combo = [("D_MAX", 1), frame, ("D_RESOLVE", 1)];
+            Screen::build(device, library, "downsample_depth", if scale == 1 { &combo } else { &combo[..2] }, &params, &target)
+        };
+        let screens = scales.iter().map(|&s| screen(s)).collect::<Result<_, _>>()?;
+        Ok(Depths { screens, triangle: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 mboit triangle"), contents: bytemuck::cast_slice(&TRIANGLE), usage: wgpu::BufferUsages::VERTEX }) })
+    }
+
+    /// Each size's groups reading the frame's depth `depth`, into targets of `sizes`.
+    pub fn bind(&self, device: &wgpu::Device, samplers: &mut Samplers, depth: &wgpu::TextureView, sizes: impl IntoIterator<Item = (u32, u32)>) -> Vec<Vec<wgpu::BindGroup>> {
+        self.screens.iter().zip(sizes).map(|(s, size)| s.bind_neutral(device, samplers, &[("g_tDepth", depth)], size, size)).collect()
+    }
+
+    /// Records the pass of size `k` into `into`, bound to `groups`, over `area` of it (x, y, how
+    /// wide, how high) or all.
+    pub fn record(&self, encoder: &mut wgpu::CommandEncoder, k: usize, groups: &[wgpu::BindGroup], into: &wgpu::TextureView, area: Option<[u32; 4]>) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("DownsampleDepth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: into, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some([x, y, w, h]) = area {
+            pass.set_scissor_rect(x, y, w, h);
+        }
+        if let Some(screen) = self.screens.get(k) {
+            screen.draw(&mut pass, groups, &self.triangle);
+        }
+    }
+}
 
 /// `downsample_depth`'s `D_MSAA_SAMPLES` for a sample count (rendersystem's multisample type:
 /// 1 two, 2 four, 3 six, 4 eight); 0 for one sample.
@@ -180,139 +298,46 @@ fn msaa_type(samples: u32) -> i64 {
     }
 }
 
+/// The frame's MBOIT: its programs, its targets (kept while the frame's size stays).
+pub struct Mboit {
+    device: wgpu::Device,
+    composite: Screen,
+    depths: Depths,
+    low_hi: Screen,
+    low_hi_output: Screen,
+    hi_low: Screen,
+    samplers: Mutex<Samplers>,
+    quad: wgpu::Buffer,
+    frame: Mutex<Option<(Arc<Frame>, Arc<Groups>)>>,
+}
+
+impl std::fmt::Debug for Mboit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mboit").finish_non_exhaustive()
+    }
+}
+
 impl Mboit {
-    /// Built for a frame of `format` and `samples` whose depth is `depth` (read, not written,
-    /// as `mboitfinal` lays the light over it).
-    pub fn new(device: &wgpu::Device, library: &mut Library, format: wgpu::TextureFormat, depth: wgpu::TextureFormat, samples: u32) -> Result<Mboit, String> {
-        let quad_inputs = |_: &[cs2_assets::spirv::Input]| vec![(16, wgpu::VertexStepMode::Vertex, vec![wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 }, wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 8, shader_location: 1 }])];
-        let triangle_inputs = |_: &[cs2_assets::spirv::Input]| vec![(12, wgpu::VertexStepMode::Vertex, vec![wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 }])];
-        let colour = |format: wgpu::TextureFormat, blend: wgpu::BlendState| wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL };
-        let moments = |blend: wgpu::BlendState| Target {
-            format: Some(ZEROTH),
-            blend: Some(blend),
-            write: wgpu::ColorWrites::ALL,
-            extra: vec![colour(MOMENTS, blend), colour(EXTRA, blend)],
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            cull: None,
-            depth: None,
-            samples: 1,
-            encode: false,
-            unfilterable: DEPTH_TEXTURES,
-        };
-        let depth_only = Target {
-            format: None,
-            blend: None,
-            write: wgpu::ColorWrites::ALL,
-            extra: Vec::new(),
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull: None,
-            depth: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
-            samples: 1,
-            encode: false,
-            unfilterable: DEPTH_TEXTURES,
-        };
-        let final_target = Target {
-            format: Some(format),
-            blend: Some(FINAL_BLEND),
-            write: wgpu::ColorWrites::ALL,
-            extra: Vec::new(),
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            cull: None,
-            depth: Some(wgpu::DepthStencilState { format: depth, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
-            samples,
-            encode: false,
-            unfilterable: &[],
-        };
-        // The frame's depth by its samples: `D_MSAA_SAMPLES` of them, else one
-        // (`D_NON_MSAA_DEPTH`).
-        let msaa = msaa_type(samples);
-        let depth_combo: (&str, i64) = if msaa > 0 { ("D_MSAA_SAMPLES", msaa) } else { ("D_NON_MSAA_DEPTH", 1) };
-        let screen = |library: &mut Library, name: &str, combo: &[(&str, i64)], params: &[(String, [f32; 4])], target: &Target, inputs: &dyn Fn(&[cs2_assets::spirv::Input]) -> Vec<crate::vfx::VertexBuffer>| -> Result<Screen, String> {
-            let shader = library.shader(name).ok_or_else(|| format!("no {name}"))?;
-            let ps = shader.ps.dynamic_combo(0, combo).ok_or_else(|| format!("{name}: no combo {combo:?}"))?;
-            let pipe = Pipe::build(device, library, name, &shader, Combos { vs: (0, 0), ps: (0, ps) }, inputs, target)?;
-            let values = [crate::vfx::layer_values(&shader.vs, params), crate::vfx::layer_values(&shader.ps, params)];
-            Ok(Screen { shader, pipe, values })
-        };
-        let ratio = |r: f32| vec![("g_nDownsampleRatioW".to_owned(), [r, 0.0, 0.0, 0.0]), ("g_nDownsampleRatioH".to_owned(), [r, 0.0, 0.0, 0.0])];
-        let composite = screen(library, "mboitfinal", &[], &[], &final_target, &quad_inputs)?;
-        let resolve = screen(library, "downsample_depth", &[("D_RESOLVE", 1), ("D_MAX", 1), depth_combo], &ratio(1.0), &depth_only, &triangle_inputs)?;
-        let downsample_depth = screen(library, "downsample_depth", &[("D_MAX", 1), depth_combo], &ratio(MIXED_SCALE as f32), &depth_only, &triangle_inputs)?;
-        // [INFERENCE] The quarter's (`sub_1811EDAB0` at 4) the same program over 4×4.
-        let downsample_depth_quarter = screen(library, "downsample_depth", &[("D_MAX", 1), depth_combo], &ratio(QUARTER_SCALE as f32), &depth_only, &triangle_inputs)?;
+    /// Built for a frame of `output` (its depth read, not written, as `mboitfinal` lays the
+    /// light over it).
+    pub fn new(device: &wgpu::Device, library: &mut Library, output: crate::Targets) -> Result<Mboit, String> {
         // The translucents' upscale ignores the smokes' depth (`bIgnoreSmokeDepth` 1, set on
         // "Translucent 1/2"'s) and keeps what is behind them
         // (`r_csgo_smoke_upscale_discard_pixels_behind` 0: `bDiscardSmokeBehind`).
-        let upscale = vec![("g_bIgnoreSmokeDepth".to_owned(), [1.0, 0.0, 0.0, 0.0]), ("g_bDiscardSmokeBehind".to_owned(), [0.0; 4])];
-        let low_hi = screen(library, "mboit_mixed_combine", &[("D_LOW_HI", 1)], &upscale, &moments(ADD), &quad_inputs)?;
-        let output = Target { format: Some(OUTPUT), blend: Some(ADD), extra: Vec::new(), ..moments(ADD) };
-        let low_hi_output = screen(library, "mboit_mixed_combine", &[("D_LOW_HI_OUTPUT", 1)], &upscale, &output, &quad_inputs)?;
-        let hi_low = screen(library, "mboit_mixed_combine", &[("D_HI_LOW", 1)], &[], &moments(REPLACE), &quad_inputs)?;
-        // The smokes' upscales (`sub_1811DCD80`) follow the smokes' depth (`bIgnoreSmokeDepth`
-        // unset); from half the size they keep the pixels the full size drew (`D_KEEP_FULL_RES`,
-        // `g_tSmokeFullResMask` its smoke mask).
-        let smoke = vec![("g_bIgnoreSmokeDepth".to_owned(), [0.0; 4]), ("g_bDiscardSmokeBehind".to_owned(), [0.0; 4])];
-        let smoke_low_hi = screen(library, "mboit_mixed_combine", &[("D_LOW_HI", 1)], &smoke, &moments(ADD), &quad_inputs)?;
-        let smoke_low_hi_output = screen(library, "mboit_mixed_combine", &[("D_LOW_HI_OUTPUT", 1)], &smoke, &output, &quad_inputs)?;
-        let low_hi_keep = screen(library, "mboit_mixed_combine", &[("D_LOW_HI", 1), ("D_KEEP_FULL_RES", 1)], &smoke, &moments(ADD), &quad_inputs)?;
-        let low_hi_output_keep = screen(library, "mboit_mixed_combine", &[("D_LOW_HI_OUTPUT", 1), ("D_KEEP_FULL_RES", 1)], &smoke, &output, &quad_inputs)?;
-        // "Upscale Smoke Depth" (`sub_181217F30`): the quarter's smoke depth and the half's
-        // together at half the size.
-        let depths = Target { format: Some(OPTIM_DEPTH), blend: Some(REPLACE), extra: Vec::new(), ..moments(REPLACE) };
-        let smoke_depth = screen(library, "mboit_mixed_combine", &[("D_LOW_HI", 1), ("D_UPSCALE_SMOKE_DEPTH", 1)], &smoke, &depths, &quad_inputs)?;
-        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 mboit quad"), contents: bytemuck::cast_slice(&QUAD), usage: wgpu::BufferUsages::VERTEX });
-        let triangle = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 mboit triangle"), contents: bytemuck::cast_slice(&TRIANGLE), usage: wgpu::BufferUsages::VERTEX });
+        let upscale = [("g_bIgnoreSmokeDepth".to_owned(), [1.0, 0.0, 0.0, 0.0]), ("g_bDiscardSmokeBehind".to_owned(), [0.0; 4])];
+        const COMBINE: &str = "mboit_mixed_combine";
+        let moments = [ZEROTH, MOMENTS, EXTRA];
         Ok(Mboit {
-            device: device.clone(),
-            composite,
-            resolve,
-            downsample_depth,
-            downsample_depth_quarter,
-            low_hi,
-            low_hi_output,
-            hi_low,
-            smoke_low_hi,
-            smoke_low_hi_output,
-            low_hi_keep,
-            low_hi_output_keep,
-            smoke_depth,
+            composite: composite(device, library, output)?,
+            depths: Depths::new(device, library, output.samples, &[1, MIXED_SCALE])?,
+            low_hi: Screen::build(device, library, COMBINE, &[("D_LOW_HI", 1)], &upscale, &screen_target(&moments, ADD))?,
+            low_hi_output: Screen::build(device, library, COMBINE, &[("D_LOW_HI_OUTPUT", 1)], &upscale, &screen_target(&[OUTPUT], ADD))?,
+            hi_low: Screen::build(device, library, COMBINE, &[("D_HI_LOW", 1)], &[], &screen_target(&moments, REPLACE))?,
             samplers: Mutex::new(Samplers::default()),
-            quad,
-            triangle,
+            quad: quad(device, &QUAD),
             frame: Mutex::new(None),
+            device: device.clone(),
         })
-    }
-
-    /// One resolution's targets of `size`.
-    fn targets(&self, size: (u32, u32), label: &str) -> Targets {
-        let texture = |name: &str, format: wgpu::TextureFormat| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(&format!("{name}{label}")),
-                size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        };
-        let view = |name: &str, format: wgpu::TextureFormat| texture(name, format).create_view(&Default::default());
-        let depth = texture("MBOIT depth", DEPTH);
-        Targets {
-            size,
-            zeroth: view("MBOIT_B0", ZEROTH),
-            moments: view("MBOIT_B", MOMENTS),
-            extra: view("MBOIT_B_EXTRA", EXTRA),
-            output: view("MBOIT_OUTPUT", OUTPUT),
-            depth: depth.create_view(&Default::default()),
-            depth_read: depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() }),
-            smoke_mask: view("SmokeVolumeMaskTex", SMOKE_MASK),
-            optim_colour: view("SmokeVolumeOptimTex_Color", OPTIM_COLOUR),
-            optim_depth: view("SmokeVolumeOptimTex_Depth", OPTIM_DEPTH),
-            opacity: view("SmokeVolumeOppacityTex", OPACITY),
-            depth_combined: view("SmokeVolumeOptimTex_DepthCombined", OPTIM_DEPTH),
-        }
     }
 
     /// The targets for a frame of `size`, made anew when the size changes.
@@ -326,119 +351,45 @@ impl Mboit {
             return (Arc::clone(f), Arc::clone(g));
         }
         let mixed = (size.0 / MIXED_SCALE, size.1 / MIXED_SCALE);
-        let quarter = (size.0 / QUARTER_SCALE, size.1 / QUARTER_SCALE);
-        let frame = Arc::new(Frame { full: self.targets(size, ""), mixed: self.targets(mixed, "_MR"), quarter: self.targets(quarter, "_QR") });
+        let frame = Arc::new(Frame { full: Targets::new(&self.device, size, ""), mixed: Targets::new(&self.device, mixed, "_MR") });
         let groups = Arc::new(self.groups(&frame));
         *kept = Some((Arc::clone(&frame), Arc::clone(&groups)));
         (frame, groups)
     }
 
-    /// `screen`'s bind groups reading `textures` (by variable), `view` its
-    /// `PerViewConstantBuffer_t` (its other blocks the material's constants), the low
-    /// resolution's texel size `mixed`.
-    fn bind(&self, screen: &Screen, textures: &[(&str, &wgpu::TextureView)], view: &[u8], mixed: (u32, u32)) -> Vec<wgpu::BindGroup> {
-        let Some(&(_, first)) = textures.first() else { return Vec::new() };
-        let device = &self.device;
-        let stages = [(&screen.pipe.vs, &screen.shader.vs), (&screen.pipe.ps, &screen.shader.ps)];
-        let per_view = |set: u32, binding: u32| stages.iter().any(|(stage, program)| stage.layout.resources.iter().filter(|r| r.set == set && r.slot & 0xff == binding).filter_map(|r| program.variables.get(r.variable)).any(|v| v.name == "PerViewConstantBuffer_t"));
-        let blocks = |set: u32, binding: u32| {
-            if !per_view(set, binding) {
-                return None;
-            }
-            let (size, members) = screen.pipe.block(set, binding)?;
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 mboit view"), contents: &aligned_block(size, members, view), usage: wgpu::BufferUsages::UNIFORM }))
-        };
-        // `LowResTexelSize`: one over the mixed resolution's size, and the size.
-        let (w, h) = (mixed.0.max(1) as f32, mixed.1.max(1) as f32);
-        let texel = [1.0 / w, 1.0 / h, w, h];
-        let mut values = screen.values.clone();
-        for (program, values) in [&screen.shader.vs, &screen.shader.ps].into_iter().zip(values.iter_mut()) {
-            if let Some(v) = program.variables.iter().position(|v| v.name == "g_vlowResTexelSize").and_then(|k| values.get_mut(k)) {
-                v[..4].copy_from_slice(&texel);
-            }
-        }
-        let mut texture = |v: &cs2_assets::vcs::Variable, _cube: bool| textures.iter().find(|(name, _)| *name == v.name).map(|(_, view)| (*view).clone());
-        let mut solid = |_: [u8; 4], _: bool| first.clone();
-        let mut samplers = self.samplers.lock().unwrap_or_else(PoisonError::into_inner);
-        screen.pipe.bind_groups(device, &mut samplers, Sources { programs: [(&screen.shader.vs, &values[0]), (&screen.shader.ps, &values[1])], blocks: &blocks, texture: &mut texture, solid: &mut solid })
-    }
-
-    /// The bind groups of a frame's targets that read no view: the translucents' upscales,
-    /// the downsamples', `mboitfinal`'s.
+    /// The bind groups of a frame's targets: the translucents' upscales', the downsample's,
+    /// `mboitfinal`'s.
     fn groups(&self, frame: &Frame) -> Groups {
-        let (full, mixed, quarter) = (&frame.full, &frame.mixed, &frame.quarter);
-        let half_full = upscale_reads(mixed, full, &mixed.depth_combined, full);
-        fn moments(t: &Targets) -> [(&'static str, &wgpu::TextureView); 3] {
-            [("g_tZeroth_Moment", &t.zeroth), ("g_tMoments", &t.moments), ("g_tMoments_Extra", &t.extra)]
-        }
-        let bind = |screen: &Screen, textures: &[(&str, &wgpu::TextureView)], size: (u32, u32), low: (u32, u32)| self.bind(screen, textures, &neutral_view(size), low);
+        let (full, mixed) = (&frame.full, &frame.mixed);
+        let low = [
+            ("g_tZeroth_Moment", &mixed.zeroth),
+            ("g_tMoments", &mixed.moments),
+            ("g_tMoments_Extra", &mixed.extra),
+            ("g_tOutput", &mixed.output),
+            ("g_tlowResDepth", &mixed.depth_read),
+            ("g_thiResDepth", &full.depth_read),
+        ];
+        let high = [("g_tZeroth_Moment", &full.zeroth), ("g_tMoments", &full.moments), ("g_tMoments_Extra", &full.extra)];
+        let mut samplers = self.samplers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut bind = |screen: &Screen, textures: &[(&str, &wgpu::TextureView)], size: (u32, u32)| screen.bind_neutral(&self.device, &mut samplers, textures, size, mixed.size);
         Groups {
-            low_hi: bind(&self.low_hi, &half_full, full.size, mixed.size),
-            low_hi_output: bind(&self.low_hi_output, &half_full, full.size, mixed.size),
-            hi_low: bind(&self.hi_low, &moments(full), mixed.size, mixed.size),
-            hi_low_quarter: bind(&self.hi_low, &moments(mixed), quarter.size, quarter.size),
-            composite: bind(&self.composite, &[("g_tMoitFinal", &full.output), ("g_tZeroth_Moment", &full.zeroth)], full.size, mixed.size),
-        }
-    }
-
-    /// The smokes' upscales' bind groups for a frame seen with `view` (its
-    /// `PerViewConstantBuffer_t`: [`crate::smoke_render::upscale_view`]), each with the smoke depth
-    /// `sub_1811DCD80` gives it: a quarter's own, half's both together ("Upscale Smoke
-    /// Depth"'s).
-    fn smoke_groups(&self, frame: &Frame, view: &[u8]) -> SmokeGroups {
-        let (full, mixed, quarter) = (&frame.full, &frame.mixed, &frame.quarter);
-        let half_full = upscale_reads(mixed, full, &mixed.depth_combined, full);
-        let quarter_half = upscale_reads(quarter, mixed, &quarter.optim_depth, full);
-        SmokeGroups {
-            quarter_half: self.bind(&self.smoke_low_hi, &quarter_half, view, quarter.size),
-            quarter_half_output: self.bind(&self.smoke_low_hi_output, &quarter_half, view, quarter.size),
-            smoke_depth: self.bind(&self.smoke_depth, &[("g_tMboitOptimDepthHalfTexture", &mixed.optim_depth), ("g_tMboitOptimDepthQuarterTexture", &quarter.optim_depth)], view, quarter.size),
-            half_full: self.bind(&self.low_hi_keep, &half_full, view, mixed.size),
-            half_full_output: self.bind(&self.low_hi_output_keep, &half_full, view, mixed.size),
+            low_hi: bind(&self.low_hi, &low, full.size),
+            low_hi_output: bind(&self.low_hi_output, &low, full.size),
+            hi_low: bind(&self.hi_low, &high, mixed.size),
+            composite: bind(&self.composite, &[("g_tMoitFinal", &full.output), ("g_tZeroth_Moment", &full.zeroth)], full.size),
         }
     }
 
     /// Records the passes for `frame`: the frame's depth (`frame_depth`) resolved and brought
     /// down to the mixed resolution, then the moments and the light at both resolutions as
     /// `draw` draws each step (`mixed`: anything at the mixed resolution), the mixed
-    /// resolution's laid into the frame's size. With `smokes` (their view and which sizes draw
-    /// six: client `sub_1811D55A0`, `r_csgo_smoke_fullres_pass` 1,
-    /// `r_csgo_mboit_force_mixed_resolution` 0): the depth also at a quarter of the size; the
-    /// quarter's mask once ("Smoke Mask Scale:4"); each pass the smokes at a quarter of the size
-    /// ("MBOIT(k) Smoke 1/4"), at half ("… 1/2", after "Smoke Mask Scale:2" in the first) and
-    /// at the size ("… Full", after "Smoke Mask Scale:1" in the first), the quarter added into
-    /// half ("MBOIT(k) Upscale (4)"), the first's smoke depths combined at half ("Upscale Smoke
-    /// Depth"), half added into the size where the size drew none ("MBOIT(k) Upscale (2)",
-    /// `D_KEEP_FULL_RES`); then the translucents at the mixed resolution; after the first, its
-    /// moments brought down to half and from half to the quarter ("MBOIT(1) Downsample (2)",
-    /// "… (4)").
-    pub fn passes(&self, encoder: &mut wgpu::CommandEncoder, frame: &Frame, frame_depth: &wgpu::TextureView, mixed: bool, smokes: Option<(&[u8], [bool; 3])>, draw: impl Fn(Step, &mut wgpu::RenderPass<'_>)) {
+    /// resolution's laid into the frame's size.
+    pub fn passes(&self, encoder: &mut wgpu::CommandEncoder, frame: &Frame, frame_depth: &wgpu::TextureView, mixed: bool, draw: impl Fn(Step, &mut wgpu::RenderPass<'_>)) {
         let (_, groups) = self.kept(frame.full.size);
-        let (full, low, quarter) = (&frame.full, &frame.mixed, &frame.quarter);
-        let mut depth_pass = |screen: &Screen, into: &Targets, name: &str| {
-            let groups = self.bind(screen, &[("g_tDepth", frame_depth)], &neutral_view(into.size), into.size);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(name),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &into.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&screen.pipe.pipeline);
-            for (i, g) in groups.iter().enumerate() {
-                pass.set_bind_group(i as u32, g, &[]);
-            }
-            pass.set_vertex_buffer(0, self.triangle.slice(..));
-            pass.draw(0..3, 0..1);
-        };
-        depth_pass(&self.resolve, full, "Depth Resolve");
-        if mixed || smokes.is_some() {
-            depth_pass(&self.downsample_depth, low, "DownsampleDepth");
-        }
-        let smoke = smokes.map(|(view, six)| (self.smoke_groups(frame, view), six));
-        if smoke.is_some() {
-            depth_pass(&self.downsample_depth_quarter, quarter, "DownsampleDepth (4)");
+        let (full, low) = (&frame.full, &frame.mixed);
+        let depths = self.depths.bind(&self.device, &mut self.samplers.lock().unwrap_or_else(PoisonError::into_inner), frame_depth, [full.size, low.size]);
+        for (k, (t, groups)) in [full, low].into_iter().zip(&depths).enumerate().take(if mixed { 2 } else { 1 }) {
+            self.depths.record(encoder, k, groups, &t.depth, None);
         }
         let tested = |view| Some(wgpu::RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None });
         let pass = |encoder: &mut wgpu::CommandEncoder, name: &str, colour: &[Option<wgpu::RenderPassColorAttachment<'_>>], depth: Option<wgpu::RenderPassDepthStencilAttachment<'_>>, step: Option<Step>, screen: Option<(&Screen, &[wgpu::BindGroup])>| {
@@ -447,75 +398,41 @@ impl Mboit {
                 draw(step, &mut pass);
             }
             if let Some((screen, groups)) = screen {
-                pass.set_pipeline(&screen.pipe.pipeline);
-                for (i, g) in groups.iter().enumerate() {
-                    pass.set_bind_group(i as u32, g, &[]);
-                }
-                pass.set_vertex_buffer(0, self.quad.slice(..));
-                pass.draw(0..4, 0..1);
+                screen.draw(&mut pass, groups, &self.quad);
             }
         };
         pass(encoder, "Dynamic - MBOIT Pass 1", &moments_cleared(full), tested(&full.depth), Some(Step::Moments), None);
-        if let Some((s, six)) = &smoke {
-            pass(encoder, "Smoke Mask Scale:4", &[clear(&quarter.smoke_mask)], None, Some(Step::SmokeMaskQuarter), None);
-            if six[0] {
-                pass(encoder, "MBOIT(1) Smoke 1/4 Extra", &[clear(&quarter.extra)], None, None, None);
-            }
-            pass(encoder, "MBOIT(1) Smoke 1/4", &smoke_moments(quarter, false, six[0]), tested(&quarter.depth), Some(Step::SmokeMomentsQuarter), None);
-            pass(encoder, "Smoke Mask Scale:2", &[clear(&low.smoke_mask)], None, Some(Step::SmokeMaskHalf), None);
-            if six[1] {
-                pass(encoder, "MBOIT(1) Smoke 1/2 Extra", &[clear(&low.extra)], None, None, None);
-            }
-            pass(encoder, "MBOIT(1) Smoke 1/2", &smoke_moments(low, false, six[1]), tested(&low.depth), Some(Step::SmokeMomentsHalf), None);
-            pass(encoder, "Smoke Mask Scale:1", &[clear(&full.smoke_mask)], None, Some(Step::SmokeMask), None);
-            pass(encoder, "MBOIT(1) Smoke Full", &smoke_moments(full, true, six[2]), tested(&full.depth), Some(Step::SmokeMoments), None);
-            pass(encoder, "MBOIT(1) Upscale (4)", &moments_kept(low), None, None, Some((&self.smoke_low_hi, &s.quarter_half)));
-            pass(encoder, "Upscale Smoke Depth", &[cleared(&low.depth_combined, OPTIM_DEPTH_CLEAR)], None, None, Some((&self.smoke_depth, &s.smoke_depth)));
-            pass(encoder, "MBOIT(1) Upscale (2)", &moments_kept(full), None, None, Some((&self.low_hi_keep, &s.half_full)));
-        }
         if mixed {
             pass(encoder, "MBOIT(1) Translucent 1/2", &moments_cleared(low), tested(&low.depth), Some(Step::MixedMoments), None);
             pass(encoder, "MBOIT(1) Upscale (2)", &moments_kept(full), None, None, Some((&self.low_hi, &groups.low_hi)));
-        }
-        if mixed || smoke.is_some() {
             pass(encoder, "MBOIT(1) Downsample (2)", &moments_cleared(low), None, None, Some((&self.hi_low, &groups.hi_low)));
         }
-        if smoke.is_some() {
-            pass(encoder, "MBOIT(1) Downsample (4)", &moments_cleared(quarter), None, None, Some((&self.hi_low, &groups.hi_low_quarter)));
-        }
         pass(encoder, "Dynamic - MBOIT Pass 2", &[clear(&full.output)], tested(&full.depth), Some(Step::Light), None);
-        if let Some((s, _)) = &smoke {
-            pass(encoder, "MBOIT(2) Smoke 1/4", &[clear(&quarter.output)], tested(&quarter.depth), Some(Step::SmokeLightQuarter), None);
-            pass(encoder, "MBOIT(2) Smoke 1/2", &[clear(&low.output)], tested(&low.depth), Some(Step::SmokeLightHalf), None);
-            pass(encoder, "MBOIT(2) Smoke Full", &[keep(&full.output)], tested(&full.depth), Some(Step::SmokeLight), None);
-            pass(encoder, "MBOIT(2) Upscale (4)", &[keep(&low.output)], None, None, Some((&self.smoke_low_hi_output, &s.quarter_half_output)));
-            pass(encoder, "MBOIT(2) Upscale (2)", &[keep(&full.output)], None, None, Some((&self.low_hi_output_keep, &s.half_full_output)));
-        }
         if mixed {
             pass(encoder, "MBOIT(2) Translucent 1/2", &[clear(&low.output)], tested(&low.depth), Some(Step::MixedLight), None);
             pass(encoder, "MBOIT(2) Upscale (2)", &[keep(&full.output)], None, None, Some((&self.low_hi_output, &groups.low_hi_output)));
         }
     }
 
-    /// `mboitfinal`'s draw of `frame`'s light over the frame, ready for the frame's pass.
-    pub fn composite(&self, frame: &Frame) -> Composite {
+    /// `mboitfinal`'s draw of `frame`'s light over the frame, into the frame's pass.
+    pub fn composite(&self, frame: &Frame, pass: &mut wgpu::RenderPass<'_>) {
         let (_, groups) = self.kept(frame.full.size);
-        Composite { pipeline: self.composite.pipe.pipeline.clone(), groups: groups.composite.clone(), quad: self.quad.clone() }
+        self.composite.draw(pass, &groups.composite, &self.quad);
     }
 }
 
-/// `view` as a pass's colour target, cleared to `colour`.
-fn cleared(view: &wgpu::TextureView, colour: wgpu::Color) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-    Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(colour), store: wgpu::StoreOp::Store } })
+/// `view` as a pass's colour target, cleared to `colour` or kept.
+pub(crate) fn attached(view: &wgpu::TextureView, colour: Option<wgpu::Color>) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    let load = colour.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear);
+    Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })
 }
 
 fn clear(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-    cleared(view, wgpu::Color::TRANSPARENT)
+    attached(view, Some(wgpu::Color::TRANSPARENT))
 }
 
-/// `view` as a pass's colour target, what it holds kept.
 fn keep(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-    Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })
+    attached(view, None)
 }
 
 fn moments_kept(t: &Targets) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 3] {
@@ -526,82 +443,10 @@ fn moments_cleared(t: &Targets) -> [Option<wgpu::RenderPassColorAttachment<'_>>;
     [clear(&t.zeroth), clear(&t.moments), clear(&t.extra)]
 }
 
-/// A smoke size's first pass's targets: its moments (`own`: the frame's size's, kept; `six`:
-/// without the extra moments, cleared by a pass of their own below the frame's size), its
-/// light and depth ("ClearSmokeTargets": 0 and 2), its opacity (below the frame's size).
-fn smoke_moments(t: &Targets, own: bool, six: bool) -> Vec<Option<wgpu::RenderPassColorAttachment<'_>>> {
-    let [z, m, e] = if own { moments_kept(t) } else { moments_cleared(t) };
-    let mut targets = vec![z, m];
-    if !six {
-        targets.push(e);
-    }
-    targets.extend([clear(&t.optim_colour), cleared(&t.optim_depth, OPTIM_DEPTH_CLEAR)]);
-    if !own {
-        targets.push(clear(&t.opacity));
-    }
-    targets
-}
-
-/// What an upscale (`mboit_mixed_combine`'s `D_LOW_HI`, `D_LOW_HI_OUTPUT`) reads: the low
-/// resolution's moments and light, both resolutions' depths, the smoke depth `smoke_depth`, the
-/// frame's size's smoke mask (`D_KEEP_FULL_RES`).
-fn upscale_reads<'a>(low: &'a Targets, high: &'a Targets, smoke_depth: &'a wgpu::TextureView, full: &'a Targets) -> [(&'static str, &'a wgpu::TextureView); 8] {
-    [
-        ("g_tZeroth_Moment", &low.zeroth),
-        ("g_tMoments", &low.moments),
-        ("g_tMoments_Extra", &low.extra),
-        ("g_tOutput", &low.output),
-        ("g_tlowResDepth", &low.depth_read),
-        ("g_thiResDepth", &high.depth_read),
-        ("g_tMboitOptimDepthTexture", smoke_depth),
-        ("g_tSmokeFullResMask", &full.smoke_mask),
-    ]
-}
-
-/// `PerViewConstantBuffer_t` for a program reading of the view only its target's size (one
-/// over it) and depth range (`g_flViewportMaxZ` 1).
-fn neutral_view(size: (u32, u32)) -> Vec<u8> {
-    let mut bytes = vec![0u8; VIEW];
-    let mut put = |at: usize, v: f32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    put(INV_TARGET, 1.0 / size.0.max(1) as f32);
-    put(INV_TARGET + 4, 1.0 / size.1.max(1) as f32);
-    put(MAX_Z, 1.0);
-    bytes
-}
-
-/// The bind groups of a frame's targets that read no view.
+/// The bind groups of a frame's targets.
 struct Groups {
     low_hi: Vec<wgpu::BindGroup>,
     low_hi_output: Vec<wgpu::BindGroup>,
     hi_low: Vec<wgpu::BindGroup>,
-    hi_low_quarter: Vec<wgpu::BindGroup>,
     composite: Vec<wgpu::BindGroup>,
-}
-
-/// The smokes' upscales' bind groups for a frame's view: a quarter into half (moments,
-/// light), the smoke depths together, half into the frame's size (moments, light).
-struct SmokeGroups {
-    quarter_half: Vec<wgpu::BindGroup>,
-    quarter_half_output: Vec<wgpu::BindGroup>,
-    smoke_depth: Vec<wgpu::BindGroup>,
-    half_full: Vec<wgpu::BindGroup>,
-    half_full_output: Vec<wgpu::BindGroup>,
-}
-
-/// `mboitfinal`'s draw of a frame's targets.
-pub struct Composite {
-    pipeline: wgpu::RenderPipeline,
-    groups: Vec<wgpu::BindGroup>,
-    quad: wgpu::Buffer,
-}
-
-impl Composite {
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
-        for (i, g) in self.groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, &[]);
-        }
-        pass.set_vertex_buffer(0, self.quad.slice(..));
-        pass.draw(0..4, 0..1);
-    }
 }

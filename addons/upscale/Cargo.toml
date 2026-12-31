@@ -6,9 +6,14 @@ rust-version.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
+addon-names.workspace = true
 cs-client.workspace = true
 cs-plugin.workspace = true
+cstrike-engine.workspace = true
 gs-assets.workspace = true
 gs-console.workspace = true
 gs-draw.workspace = true

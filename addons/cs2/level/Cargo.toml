@@ -14,6 +14,7 @@ cs2-render.workspace = true
 glam.workspace = true
 gs-assets.workspace = true
 gs-formats.workspace = true
+gs-pmove.workspace = true
 gs-render.workspace = true
 gs-world.workspace = true
 log.workspace = true

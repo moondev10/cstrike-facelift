@@ -7,15 +7,23 @@
 //! do, and turns clicks, typing and drags into loadout changes. A slot's right click inspects
 //! its item in CS2's inspect popup (`popup_inventory_inspect.vxml`, its header and action bar
 //! as `inspect_only` shows them): the game draws the item's scene under it, the popup's drags
-//! turn the item (`Change::Turn`).
+//! turn the item (`Change::Turn`). Over a gun inspected with stickers on it, sliders move, turn
+//! and scrape the sticker picked, on the gun as they go ([`Placer`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use cs2_assets::mesh::StickerSlot;
 use cs2_panorama::css::PanelState;
 use cs2_panorama::layout::Node;
 use cs2_panorama::ui::{Event, Key, Ui};
 use cs2_panorama::{Document, Panorama};
-use cs2_items::{Catalog, KNIVES, Loadout, STICKER_SLOTS, Skin, Sticker, TeamLoadout, loadout};
+use cs2_items::stattrak::{Counts, has_stat_trak};
+use cs2_items::{Catalog, KNIVES, Loadout, STICKER_SLOTS, Skin, Sticker, StickerPlace, TeamLoadout, loadout};
+
+mod skin_bar;
+
+use skin_bar::{SkinBar, button, skin_bar_node, wear_name};
 
 /// The loadout screen's style sheets, in its layouts' order, and the sliders'.
 const STYLES: &[&str] = &[
@@ -61,8 +69,8 @@ pub const INSPECT_MAPS: [&str; 15] = [
     "warehouse",
 ];
 /// The popup's parts the game has nothing for (the loot list, the capability header, the async
-/// and purchase bars, the description, the header's custom name, collection, original owner and
-/// rental, its collection's image, the action bar's equip actions: the item is equipped).
+/// and purchase bars, the description, the header's collection, original owner and rental, its
+/// collection's image, the action bar's equip actions: the item is equipped).
 const INSPECT_LEFT_OUT: &[&str] = &[
     "id-lootlist-title-container",
     "id-lootlist-btns-container",
@@ -71,7 +79,6 @@ const INSPECT_LEFT_OUT: &[&str] = &[
     "PopUpInspectPurchaseBar",
     "InspectItemDesc",
     "InspectSetImage",
-    "InspectCustomName",
     "InspectCollection",
     "InspectOriginalOwner",
     "ItemRentalTime",
@@ -81,20 +88,20 @@ const INSPECT_LEFT_OUT: &[&str] = &[
     "id-sticker-bookmark",
 ];
 
+/// The class of the switches here that are not CS2's own: its outlined box, ticked when on. A
+/// plain one's, a dark blue square, is lost on the menus' dark.
+pub(crate) const TOGGLE: &str = "small-toggle-btn";
+
 /// The panels drawn apart (each a frame of its own), bottom first.
 pub const ELEMENTS: [&str; 5] = ["Backdrop", "Navbar", "Loadout", "Inventory", "Popups"];
-
-/// The narrowest the menu is laid out, in units: CS2's grid with both teams' agents, knives and
-/// gloves beside it takes about 1540 (made for 16:9's 1920); a narrower screen (4:3, 5:4) gets
-/// it this wide, everything smaller, the layout taller (the inventory longer).
-const MIN_WIDTH: f32 = 1600.0;
 
 /// Tiles shown at most: a search narrows a longer list.
 const MAX_TILES: usize = 150;
 
 /// What the screen's sheets leave to the screen's code (places, sizes), the marks of the slot
 /// being edited, and the world blurred under the backdrop (its dot grid over it), as CS2's pause
-/// menu blurs it under its content.
+/// menu blurs it under its content. CS2's grid is five columns of which two are narrow; the five
+/// wide ones here are narrower on a 4:3 screen, for both teams' knives and gloves to be on it.
 const CSS: &str = "
 .cs2menu { width: 100%; height: 100%; }
 #Backdrop { width: 100%; height: 100%; padding: 0px; world-blur: mipmapgaussian( 4, 4, 4 ); }
@@ -108,22 +115,19 @@ const CSS: &str = "
 #TooltipManager { width: 100%; height: 100%; }
 .cs2menu .loadout-column .loadout-slot { height: 78px; }
 .cs2menu .loadout-column { height: 528px; }
+.cs2menu .loadout-column__title Label { width: fill-parent-flow( 1 ); white-space: nowrap; text-overflow: shrink; }
+.AspectRatio4x3 .loadout-column { margin: 0px 5px; }
+.AspectRatio4x3 .loadout-column .loadout-slot { width: 136px; }
 .cs2menu .loadout-slot__image { width: 100%; height: 100%; }
 .cs2menu .loadout-slot.cs2menu-current, .cs2menu .loadout-model-panel__slot.cs2menu-current { border: 2px solid white; background-color: rgba(143, 143, 143, 0.25); }
 .cs2menu .loadout-grid__slots__ct .loadout-slot__name { opacity: 0.7; }
 .cs2menu .loadout-grid__slots__t .loadout-slot__name { opacity: 0.7; }
-.cs2menu .loadout-grid__inv__navbar { height: 56px; margin: 0px 48px; width: fill-parent-flow( 1 ); }
+#InvHead .loadout-grid__inv__navbar { height: 56px; margin: 0px 48px; width: fill-parent-flow( 1 ); }
 #InvTitle { vertical-align: center; font-size: 22px; font-weight: bold; text-transform: uppercase; margin-right: 24px; }
 #InvModes { vertical-align: center; flow-children: right; }
 #InvSearch { width: 220px; margin-left: 16px; }
 #InvSearchIcon { vertical-align: center; margin-left: 24px; }
-#WearBox, #SeedBox { flow-children: right; vertical-align: center; horizontal-align: right; }
-#WearBox Label, #SeedBox Label { vertical-align: center; margin: 0px 8px; color: #cccccc; font-size: 16px; }
-#WearSlider { width: 180px; height: 24px; vertical-align: center; }
-#WearValue { width: 80px; }
-#SeedValue { width: 72px; }
-#WearName { width: 200px; }
-#StickerBar { flow-children: right; height: 64px; margin: 0px 48px 8px 48px; width: fill-parent-flow( 1 ); }
+#StickerBar { flow-children: right; height: 54px; margin: 0px 48px 10px 48px; width: fill-parent-flow( 1 ); }
 .cs2menu-sticker-slot { width: 72px; height: 54px; margin-right: 6px; background-color: rgba(0, 0, 0, 0.25); border: 1px solid rgba(255, 255, 255, 0.1); }
 .cs2menu-sticker-slot:hover { background-color: rgba(143, 143, 143, 0.144); }
 .cs2menu-sticker-slot:selected { border: 2px solid white; }
@@ -133,8 +137,19 @@ const CSS: &str = "
 #StickerTools Label { vertical-align: center; margin: 0px 8px; color: #cccccc; }
 #StickerWear { width: 160px; height: 24px; vertical-align: center; }
 #StickerCollection { width: 260px; }
+#StickerPlacer { horizontal-align: center; vertical-align: bottom; margin-bottom: 88px; padding: 8px 16px; flow-children: right; background-color: rgba(0, 0, 0, 0.5); }
+#PlacerSlots { flow-children: right; vertical-align: center; }
+.cs2menu-placer-column { flow-children: down; vertical-align: center; }
+.cs2menu-placer-row { flow-children: right; height: 32px; }
+.cs2menu-placer-row Label { vertical-align: center; color: #cccccc; font-size: 16px; }
+.cs2menu-placer-row .cs2menu-placer-name { width: 150px; text-align: right; margin-right: 8px; }
+.cs2menu-placer-row Slider { width: 200px; height: 24px; vertical-align: center; }
+.cs2menu-placer-row .cs2menu-placer-value { width: 60px; margin-left: 8px; }
+#PlacerReset, #StickerOnGun { vertical-align: center; }
+#PlacerReset Label { font-size: 20px; }
 .cs2menu InventoryItemList { padding: 8px 48px; height: fill-parent-flow( 1 ); }
-#ListNote { horizontal-align: center; color: #ffffff80; margin: 8px; }
+#ListNote { vertical-align: center; margin: 0px 16px; color: #ffffffb0; font-size: 16px; width: fill-parent-flow( 1 ); white-space: nowrap; text-overflow: ellipsis; }
+#InvHead #InvInspect { horizontal-align: right; }
 #InspectPopup .popup-inspect-background { background-color: none; }
 #InspectPopup .mainmenu-content__container--inspect { background-color: none; background-image: none; }
 .cs2menu .item-tile__name { height: 40px; }
@@ -216,6 +231,8 @@ struct Column {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Loadout(Box<Loadout>),
+    /// The loadout while a slider is dragged: shown, not saved yet.
+    Preview(Box<Loadout>),
     Close,
     /// The item of a team's slot inspected, or the inspect popup closed (`None`).
     Inspect(Option<(usize, Slot)>),
@@ -238,6 +255,8 @@ pub enum Change {
     Cheer(bool),
     /// The background map chosen (`ui_inspect_bkgnd_map`).
     Scenery(&'static str),
+    /// The StatTrak™ kills made with an item in a finish back to zero.
+    ResetCount(String, Option<String>),
     /// A drag over the inspected item with the right or middle button: across and down, in
     /// shares of the panel's width and height.
     Pan(f32, f32),
@@ -252,15 +271,16 @@ pub enum InspectView {
 }
 
 /// The inspect popup's panels: the popup, its model panel (a drag's width), its header (the
-/// item's name) and rarity bar, its close button and its action bar with its views' radio
-/// buttons (the item, on an agent, in first person), the scenery's button, the agents' drop-down
-/// and its panel, the character buttons (cheer, defeat, voice, zoom, scenery, the weapon's
-/// drop-down) and their panel, the certificate; the maps' menu and its buttons.
+/// item's name) with its name tag and rarity bar, its close button and its action bar with its
+/// views' radio buttons (the item, on an agent, in first person), the scenery's button, the
+/// agents' drop-down and its panel, the character buttons (cheer, defeat, voice, zoom, scenery,
+/// the weapon's drop-down) and their panel, the certificate; the maps' menu and its buttons.
 #[derive(Debug, Clone)]
 struct InspectPanels {
     root: usize,
     model: usize,
     header: usize,
+    custom_name: usize,
     bar: usize,
     close: usize,
     actions: usize,
@@ -281,6 +301,21 @@ struct InspectPanels {
     maps: Vec<(usize, &'static str)>,
 }
 
+/// The inspected gun's stickers' controls (not CS2's own, whose inventory places a sticker as
+/// it is put on): each slot's button and image, the sliders of the picked one's place — along
+/// the gun's sticker coordinates' two axes, turned — and scrape with their values, and the
+/// button putting it back where the slot has it.
+struct Placer {
+    root: usize,
+    slots: Vec<(usize, usize)>,
+    sliders: [usize; 4],
+    values: [usize; 4],
+    reset: usize,
+}
+
+/// The placer's sliders' names.
+const PLACER: [&str; 4] = ["#Workshop_Preview_X_Offset", "#Workshop_Preview_Y_Offset", "#Workshop_Preview_Rotation", "#CS2Port_Loadout_Scrape"];
+
 pub struct MenuView {
     pub doc: Document,
     pub ui: Ui,
@@ -298,18 +333,25 @@ pub struct MenuView {
     inv_title: usize,
     modes: [usize; 4],
     search: usize,
+    search_clear: usize,
+    /// The button inspecting the slot's item.
+    inspect_button: usize,
     list: usize,
     list_note: usize,
-    wear_box: usize,
-    wear_slider: usize,
-    wear_value: usize,
-    wear_name: usize,
-    seed_box: usize,
-    seed_value: usize,
+    /// The finish's and the item's settings.
+    skin: SkinBar,
     sticker_bar: usize,
     sticker_slots: Vec<(usize, usize)>,
     sticker_wear: usize,
     sticker_remove: usize,
+    sticker_on_gun: usize,
+    /// The inspected gun's sticker placer, the slot it is at, and where the sticker was when
+    /// the slider held was taken.
+    placer: Placer,
+    placer_slot: u8,
+    placing: Option<StickerPlace>,
+    /// The guns' sticker slots read so far, by item.
+    markup: HashMap<String, Arc<[StickerSlot]>>,
     collection: usize,
     tile_node: Node,
     tiles: Vec<Tile>,
@@ -330,6 +372,8 @@ pub struct MenuView {
     agent_weapons: Vec<String>,
     /// The main menu's agent as its settings choose it: the inspect popup's agents begin so.
     vanity: crate::VanityChoice,
+    /// The StatTrak™ kills.
+    counts: Arc<Counts>,
 }
 
 fn node(kind: &str, id: &str, class: &str) -> Node {
@@ -423,16 +467,6 @@ impl MenuView {
             ],
         );
         let modes: Vec<Node> = MODES.iter().map(|(m, text)| kids(attr(node("RadioButton", &format!("Mode-{m:?}"), "content-navbar__tabs__btn"), "group", "invmodes"), vec![attr(node("Label", "", ""), "text", text)])).collect();
-        let wear_box = kids(
-            node("Panel", "WearBox", ""),
-            vec![
-                attr(node("Label", "", ""), "text", "#Workshop_Preview_Wear"),
-                node("Slider", "WearSlider", "HorizontalSlider"),
-                attr(attr(attr(node("TextEntry", "WearValue", ""), "maxchars", "6"), "textmode", "numeric"), "placeholder", "0.0"),
-                node("Label", "WearName", ""),
-            ],
-        );
-        let seed_box = kids(node("Panel", "SeedBox", ""), vec![attr(node("Label", "", ""), "text", "#Workshop_Preview_Pattern"), attr(attr(attr(node("TextEntry", "SeedValue", ""), "maxchars", "4"), "textmode", "numeric"), "placeholder", "0")]);
         let inv_bar = kids(
             node("Panel", "", "loadout-grid__inv__navbar"),
             vec![
@@ -440,8 +474,9 @@ impl MenuView {
                 kids(node("Panel", "InvModes", ""), modes),
                 attr(attr(attr(node("Image", "InvSearchIcon", ""), "src", "panorama/images/icons/ui/search.vsvg"), "texturewidth", "24"), "textureheight", "24"),
                 attr(node("TextEntry", "InvSearch", "search-textentry"), "placeholder", "#inv_search_default"),
-                wear_box,
-                seed_box,
+                kids(node("Button", "InvSearchClear", ""), vec![attr(attr(attr(node("Image", "", ""), "src", "panorama/images/icons/ui/cancel.vsvg"), "texturewidth", "20"), "textureheight", "20")]),
+                attr(node("Label", "ListNote", ""), "text", ""),
+                button("InvInspect", "#inv_context_preview"),
             ],
         );
         let sticker_slots: Vec<Node> = (0..STICKER_SLOTS)
@@ -456,6 +491,7 @@ impl MenuView {
                     vec![
                         attr(node("Label", "", ""), "text", "#CS2Port_Loadout_Scrape"),
                         node("Slider", "StickerWear", "HorizontalSlider"),
+                        kids(node("Button", "StickerOnGun", "PopupButton"), vec![attr(node("Label", "", ""), "text", "#CS2Port_Loadout_PlaceSticker")]),
                         kids(node("Button", "StickerRemove", "PopupButton"), vec![attr(node("Label", "", ""), "text", "#inv_context_unequip")]),
                         kids(attr(node("DropDown", "StickerCollection", "content-navbar__tabs__dropdown"), "menuclass", "DropDownMenu Width-300"), vec![attr(node("Label", "", ""), "text", "#CS2Port_Loadout_AllCollections")]),
                     ],
@@ -466,13 +502,16 @@ impl MenuView {
             attr(node("InventoryItemList", "ItemList", "loadout-item-list"), "hittest", "true"),
             vec![kids(node("VerticalScrollBar", "", ""), vec![node("Panel", "ScrollThumb", "ScrollThumb")])],
         );
-        let inventory = kids(node("Panel", "Inventory", "loadout-grid__inv"), vec![inv_bar, sticker_bar, attr(node("Label", "ListNote", ""), "text", ""), list]);
+        let head = kids(node("Panel", "InvHead", ""), vec![inv_bar, skin_bar_node(), sticker_bar]);
+        let inventory = kids(node("Panel", "Inventory", "loadout-grid__inv"), vec![head, list]);
         let slots = kids(
             node("Panel", "", "loadout-grid__slots"),
             vec![kids(node("Panel", "", "full-width full-height"), vec![team_node(loadout::CT, &columns), node("Panel", "", "loudout-grid-clip-line"), team_node(loadout::T, &columns)])],
         );
         let loadout_panel = kids(node("Panel", "Loadout", "loadout-grid-container"), vec![slots, inventory]);
-        let (inspect_nodes, inspect_styles) = inspect_popup(pano).map_or((Vec::new(), Vec::new()), |(n, s)| (n, s));
+        let (mut inspect_nodes, inspect_styles) = inspect_popup(pano).map_or((Vec::new(), Vec::new()), |(n, s)| (n, s));
+        // Over the popup, under its maps' menu.
+        inspect_nodes.insert(inspect_nodes.len().min(1), placer_node());
         let root = kids(
             node("Panel", "", "cs2menu"),
             vec![
@@ -492,8 +531,7 @@ impl MenuView {
                 styles.push(sheet);
             }
         }
-        let mut doc = pano.build(&root, &styles, CSS, &ELEMENTS);
-        doc.min_width = MIN_WIDTH;
+        let mut doc = pano.build(&root, &styles, &[CSS, skin_bar::CSS].concat(), &ELEMENTS);
         let tree = &doc.tree;
         let find = |id: &str| tree.find(0, id).unwrap_or(0);
         let slot_panels = |id: &str| {
@@ -522,8 +560,16 @@ impl MenuView {
             find("ItemList"),
             find("ListNote"),
         );
-        let wear = (find("WearBox"), find("WearSlider"), find("WearValue"), find("WearName"), find("SeedBox"), find("SeedValue"));
+        let (search_clear, inspect_button, skin) = (find("InvSearchClear"), find("InvInspect"), SkinBar::find(tree));
         let stickers = (find("StickerBar"), (0..STICKER_SLOTS).map(|k| (find(&format!("StickerSlot{k}")), find(&format!("StickerSlotImage{k}")))).collect::<Vec<_>>(), find("StickerWear"), find("StickerRemove"), find("StickerCollection"));
+        let sticker_on_gun = find("StickerOnGun");
+        let placer = Placer {
+            root: find("StickerPlacer"),
+            slots: (0..STICKER_SLOTS).map(|k| (find(&format!("PlacerSlot{k}")), find(&format!("PlacerSlotImage{k}")))).collect(),
+            sliders: std::array::from_fn(|k| find(&format!("Placer{k}"))),
+            values: std::array::from_fn(|k| find(&format!("PlacerValue{k}"))),
+            reset: find("PlacerReset"),
+        };
         let inspect = (|| {
             let root = tree.find(0, "InspectPopup")?;
             let maps_menu = tree.find(0, "InspectMapsMenu")?;
@@ -532,6 +578,7 @@ impl MenuView {
                 root,
                 model: at("PopUpInspectModelOrImage")?,
                 header: at("PopUpInspectHeader")?,
+                custom_name: at("InspectCustomName")?,
                 bar: at("InspectBar")?,
                 close: at("InspectCloseBtn")?,
                 actions: at("PopUpInspectActionBar")?,
@@ -584,18 +631,20 @@ impl MenuView {
             inv_title: ids.3,
             modes: ids.4,
             search: ids.5,
+            search_clear,
+            inspect_button,
             list: ids.6,
             list_note: ids.7,
-            wear_box: wear.0,
-            wear_slider: wear.1,
-            wear_value: wear.2,
-            wear_name: wear.3,
-            seed_box: wear.4,
-            seed_value: wear.5,
+            skin,
             sticker_bar: stickers.0,
             sticker_slots: stickers.1,
             sticker_wear: stickers.2,
             sticker_remove: stickers.3,
+            sticker_on_gun,
+            placer,
+            placer_slot: 0,
+            placing: None,
+            markup: HashMap::new(),
             collection,
             tile_node,
             tiles: Vec::new(),
@@ -608,6 +657,7 @@ impl MenuView {
             char_models: Vec::new(),
             agent_weapons: Vec::new(),
             vanity: crate::VanityChoice::default(),
+            counts: Arc::default(),
         };
         if let Some(i) = inspect {
             for id in INSPECT_LEFT_OUT {
@@ -618,6 +668,7 @@ impl MenuView {
             view.doc.tree.set_hidden(i.root, true);
             view.doc.tree.set_hidden(i.maps_menu, true);
         }
+        set_hidden(&mut view.doc, view.placer.root, true);
         cs2_panorama::ui::select_radio(&mut view.doc, ids.1);
         view.refresh();
         view
@@ -636,6 +687,12 @@ impl MenuView {
         self.vanity = vanity;
     }
 
+    /// The StatTrak™ kills.
+    pub fn set_counts(&mut self, counts: Arc<Counts>) {
+        self.counts = counts;
+        self.fill_inventory_bar();
+    }
+
     /// Opening again: the local player's team, no popup.
     pub fn reopen(&mut self, team: Option<usize>) {
         if self.inspecting.is_some() {
@@ -648,11 +705,29 @@ impl MenuView {
         self.doc.dirty = true;
     }
 
+    /// The menu is shutting: what is being typed for the item is taken, a slider held is as let
+    /// go (the button's release goes to the game), and no entry keeps the keyboard. What that
+    /// changed for the game.
+    pub fn shut(&mut self) -> Vec<Change> {
+        let mut out = Vec::new();
+        if let Some(entry) = self.ui.focus().filter(|e| self.skin.entries().contains(e)) {
+            self.event(Event::Submitted(entry), &mut out);
+        }
+        self.ui.blur(&mut self.doc);
+        if let Some(e) = self.ui.let_go(&mut self.doc) {
+            self.event(e, &mut out);
+        }
+        self.fill_inventory_bar();
+        out
+    }
+
     /// Input; what it changed for the game.
     pub fn input(&mut self, input: Input) -> Vec<Change> {
         if self.inspecting.is_some() {
             return self.inspect_input(input);
         }
+        let typing = self.ui.focus();
+        let pressed = input == Input::Button(true);
         let events = match input {
             Input::Pointer(x, y) => self.ui.pointer_move(&mut self.doc, x, y),
             Input::Button(down) => self.ui.pointer_button(&mut self.doc, down),
@@ -664,16 +739,31 @@ impl MenuView {
                 };
             }
             Input::Wheel(n) => {
+                if let Some(changes) = self.wheel_skin(n) {
+                    return changes;
+                }
                 self.ui.wheel(&mut self.doc, n);
                 Vec::new()
             }
-            Input::Text(t) => self.ui.text(&mut self.doc, &t),
+            Input::Text(t) | Input::Paste(t) => self.ui.text(&mut self.doc, &t),
             Input::Key(Key::Escape) if self.ui.focus().is_none() && !self.ui.menu_open() => return vec![Change::Close],
             Input::Key(k) => self.ui.key(&mut self.doc, k).1,
         };
         let mut out = Vec::new();
         for e in events {
             self.event(e, &mut out);
+        }
+        let focus = self.ui.focus();
+        // What is typed for the item is taken when a press elsewhere ends it, Esc leaves the old.
+        if let Some(entry) = typing.filter(|e| focus != Some(*e) && self.skin.entries().contains(e)) {
+            if pressed {
+                self.event(Event::Submitted(entry), &mut out);
+            }
+            self.fill_inventory_bar();
+        }
+        // A number's entry taken is empty for a new one, the old showing through.
+        if let Some(entry) = focus.filter(|e| typing != Some(*e) && self.skin.numbers().contains(e)) {
+            set_entry(&mut self.doc, entry, "");
         }
         out
     }
@@ -720,6 +810,11 @@ impl MenuView {
             None => (agent_gloves_name(&catalog, team), None),
         };
         self.doc.tree.set_panel_var(i.header, "item_name", name);
+        // `InspectCustomName`: the name tag's under the item's own.
+        let tag = item.as_deref().and_then(|item| tl.name_tags.get(item)).filter(|_| slot != Slot::Gloves && slot != Slot::Agent);
+        self.doc.tree.set_panel_var(i.header, "item_custom_name", tag.cloned().unwrap_or_default());
+        self.set_class(i.custom_name, "hidden", tag.is_none());
+        set_hidden(&mut self.doc, i.custom_name, tag.is_none());
         self.doc.touch(i.header);
         set_style(&mut self.doc, i.bar, &color.map_or_else(String::new, |c| format!("wash-color: {c};")));
         // The action bar as `_ShowButtonsForWeaponInspect` and `_ShowButtonsForCharacterInspect`
@@ -777,7 +872,117 @@ impl MenuView {
         }
         self.show_inspect(true);
         self.inspecting = Some((team, slot.clone()));
+        self.placer_slot = self.sticker_slot;
+        self.fill_placer();
         vec![Change::Inspect(Some((team, slot)))]
+    }
+
+    /// The inspected gun and its team when it has stickers to place.
+    fn stickered(&self) -> Option<(usize, String)> {
+        match &self.inspecting {
+            Some((team, Slot::Gun(gun))) if self.loadout.teams[*team].stickers.get(gun).is_some_and(|s| !s.is_empty()) => Some((*team, gun.clone())),
+            _ => None,
+        }
+    }
+
+    /// The slot `slot` of `gun` as team `team` has it painted (on the mesh its finish is for),
+    /// from its model, read at the gun's first.
+    fn slot_markup(&mut self, team: usize, gun: &str, slot: u8) -> Option<StickerSlot> {
+        let catalog = Arc::clone(&self.catalog);
+        let slots = self.markup.entry(gun.to_owned()).or_insert_with(|| {
+            let model = cs2_items::gun_models().find(|m| catalog.item_by_model(m).is_some_and(|i| i.name == gun));
+            let read = |path: &str| cs2_assets::package().and_then(|vpk| cs2_assets::read_resource(&vpk, path)).and_then(|r| cs2_assets::mesh::sticker_slots(&r));
+            model.and_then(|m| read(m).map_err(|e| log::warn!("CS2 menu: {m}: {e}")).ok()).unwrap_or_default().into()
+        });
+        let legacy = self.loadout.teams[team].skins.get(gun).and_then(|s| catalog.kit(&s.paint)).is_some_and(|k| k.legacy);
+        let of = |any: bool| slots.iter().find(|s| s.index == u32::from(slot) && (any || s.legacy == legacy));
+        of(false).or_else(|| of(true)).cloned()
+    }
+
+    /// The placer as the inspected gun's stickers are; out without any.
+    fn fill_placer(&mut self) {
+        let worn = self.stickered();
+        set_hidden(&mut self.doc, self.placer.root, worn.is_none());
+        let Some((team, gun)) = worn else { return };
+        let on = self.loadout.teams[team].stickers.get(&gun).cloned().unwrap_or_default();
+        if !on.contains_key(&self.placer_slot) {
+            self.placer_slot = on.keys().next().copied().unwrap_or(0);
+        }
+        let catalog = Arc::clone(&self.catalog);
+        for (k, (button, image)) in self.placer.slots.clone().into_iter().enumerate() {
+            let sticker = on.get(&(k as u8));
+            let icon = sticker.and_then(|s| catalog.sticker(&s.kit)).map(Catalog::sticker_icon);
+            set_src(&mut self.doc, image, icon.as_deref());
+            set_hidden(&mut self.doc, button, sticker.is_none());
+            if k as u8 == self.placer_slot {
+                cs2_panorama::ui::select_radio(&mut self.doc, button);
+            }
+        }
+        let Some(s) = on.get(&self.placer_slot) else { return };
+        let [least, greatest] = self.slot_markup(team, &gun, self.placer_slot).map_or([[0.0; 2]; 2], |m| m.reach());
+        for (axis, at) in [s.place.x, s.place.y].into_iter().enumerate() {
+            let room = greatest[axis] - least[axis];
+            self.set_enabled(self.placer.sliders[axis], room > 0.0);
+            self.set_slider(self.placer.sliders[axis], if room > 0.0 { (at - least[axis]) / room } else { 0.5 });
+        }
+        self.set_slider(self.placer.sliders[2], s.place.rotation / 360.0 + 0.5);
+        self.set_slider(self.placer.sliders[3], s.wear);
+        self.show_place(s);
+    }
+
+    fn set_slider(&mut self, slider: usize, value: f32) {
+        if self.doc.tree.set_value(slider, value.clamp(0.0, 1.0)) {
+            self.doc.touch(slider);
+        }
+    }
+
+    /// The placer's values as sticker `s` has them.
+    fn show_place(&mut self, s: &Sticker) {
+        let texts = [format!("{:+.3}", s.place.x), format!("{:+.3}", s.place.y), format!("{:.0}°", s.place.rotation), format!("{:.0}%", s.wear * 100.0)];
+        for (label, text) in self.placer.values.into_iter().zip(texts) {
+            set_text(&mut self.doc, label, &text);
+        }
+    }
+
+    /// Slider `k` of the placer at `value`, held or let go (`ended`): the sticker there on the
+    /// gun, saved once the slider is let go. Moved, it stays on the slot's area
+    /// ([`StickerSlot::held`]), from where it was as the slider was taken.
+    fn slide_sticker(&mut self, k: usize, value: f32, ended: bool) -> Option<Change> {
+        let (team, gun) = self.stickered()?;
+        let slot = self.placer_slot;
+        let markup = self.slot_markup(team, &gun, slot);
+        let s = self.loadout.teams[team].stickers.get_mut(&gun)?.get_mut(&slot)?;
+        let mut place = *self.placing.get_or_insert(s.place);
+        match k {
+            0 | 1 => {
+                let markup = markup?;
+                let [least, greatest] = markup.reach();
+                let mut moved = [place.x, place.y];
+                moved[k] = least[k] + (greatest[k] - least[k]) * value;
+                [place.x, place.y] = markup.held(moved);
+            }
+            // (Whole degrees.)
+            2 => place.rotation = (value * 360.0 - 180.0).round(),
+            _ => s.wear = value,
+        }
+        s.place = place;
+        let s = s.clone();
+        let loadout = Box::new(self.loadout.clone());
+        if ended {
+            self.placing = None;
+            self.fill_placer();
+            return Some(Change::Loadout(loadout));
+        }
+        self.show_place(&s);
+        Some(Change::Preview(loadout))
+    }
+
+    /// The picked sticker back where its slot has it.
+    fn reset_place(&mut self) -> Option<Change> {
+        let (team, gun) = self.stickered()?;
+        self.loadout.teams[team].stickers.get_mut(&gun)?.get_mut(&self.placer_slot)?.place = StickerPlace::default();
+        self.fill_placer();
+        Some(Change::Loadout(Box::new(self.loadout.clone())))
     }
 
     fn set_class(&mut self, p: usize, class: &str, on: bool) {
@@ -819,13 +1024,19 @@ impl MenuView {
     }
 
     /// Input while the popup shows: Esc and its close button close it; a press over the item
-    /// (not on the action bar) holds it, moving then turns it.
+    /// (not on the action bar or the placer) holds it, moving then turns it.
     fn inspect_input(&mut self, input: Input) -> Vec<Change> {
         let Some(i) = self.inspect.clone() else { return Vec::new() };
         let mut out = Vec::new();
         match input {
             Input::Pointer(x, y) => {
-                self.ui.pointer_move(&mut self.doc, x, y);
+                for e in self.ui.pointer_move(&mut self.doc, x, y) {
+                    if let Event::Slid(p, v) = e
+                        && let Some(k) = self.placer.sliders.iter().position(|&s| s == p)
+                    {
+                        out.extend(self.slide_sticker(k, v, false));
+                    }
+                }
                 let (px, py) = self.ui.pointer();
                 let r = self.doc.tree.panels[i.model].rect;
                 if let Some((hx, hy)) = self.holding {
@@ -845,7 +1056,7 @@ impl MenuView {
             Input::Context(down) | Input::Middle(down) => self.panning = down.then(|| self.ui.pointer()),
             Input::Button(down) => {
                 let hovered = self.ui.hovered();
-                let on_bar = hovered.contains(&i.actions);
+                let on_bar = hovered.contains(&i.actions) || hovered.contains(&self.placer.root);
                 let on_maps = !self.doc.tree.panels[i.maps_menu].hidden && hovered.contains(&i.maps_body);
                 let menu_open = self.ui.menu_open();
                 let events = self.ui.pointer_button(&mut self.doc, down);
@@ -858,6 +1069,15 @@ impl MenuView {
                         Event::Activated(p) if p == i.close => return self.close_inspect(),
                         Event::Activated(p) if p == i.scenery || p == i.scenery_char => self.show_maps(),
                         Event::Activated(p) if p == i.voice => self.voice(),
+                        Event::Activated(p) if p == self.placer.reset => out.extend(self.reset_place()),
+                        Event::Slid(p, v) | Event::SlideEnded(p, v) if self.placer.sliders.contains(&p) => {
+                            let k = self.placer.sliders.iter().position(|&s| s == p).unwrap_or(0);
+                            out.extend(self.slide_sticker(k, v, matches!(e, Event::SlideEnded(..))));
+                        }
+                        Event::Toggled(p, _) if self.placer.slots.iter().any(|&(b, _)| b == p) => {
+                            self.placer_slot = self.placer.slots.iter().position(|&(b, _)| b == p).unwrap_or(0) as u8;
+                            self.fill_placer();
+                        }
                         Event::Activated(p) if p == i.cheer || p == i.defeat => {
                             cs2_panorama::ui::set_selected(&mut self.doc, i.zoom, false);
                             out.push(Change::Cheer(p == i.cheer));
@@ -899,7 +1119,7 @@ impl MenuView {
             }
             Input::Key(Key::Escape) if !self.doc.tree.panels[i.maps_menu].hidden => self.hide_maps(),
             Input::Key(Key::Escape) => return self.close_inspect(),
-            Input::Wheel(_) | Input::Text(_) | Input::Key(_) => {}
+            Input::Wheel(_) | Input::Text(_) | Input::Paste(_) | Input::Key(_) => {}
         }
         out
     }
@@ -925,6 +1145,9 @@ impl MenuView {
         self.show_inspect(false);
         self.inspecting = None;
         self.panning = None;
+        self.placing = None;
+        self.fill_placer();
+        self.fill_inventory_bar();
         let mut out = Vec::new();
         if self.holding.take().is_some() {
             out.push(Change::Hold(false));
@@ -935,8 +1158,30 @@ impl MenuView {
 
     fn event(&mut self, e: Event, out: &mut Vec<Change>) {
         let before = self.loadout.clone();
+        // The kills go back to zero at the second press in a row.
+        let asked = self.skin.asked_reset;
+        self.skin.asked_reset = !asked && e == Event::Activated(self.skin.reset);
+        if self.skin.asked_reset != asked {
+            self.fill_inventory_bar();
+        }
+        match self.skin_event(e, asked) {
+            Some(changes) => out.extend(changes),
+            None => self.other_event(e, out),
+        }
+        if self.loadout != before {
+            self.refresh();
+            out.push(Change::Loadout(Box::new(self.loadout.clone())));
+        }
+    }
+
+    /// Event `e` of anything but the finish's settings.
+    fn other_event(&mut self, e: Event, out: &mut Vec<Change>) {
         match e {
             Event::Activated(p) if p == self.close => out.push(Change::Close),
+            Event::Activated(p) if p == self.search_clear => {
+                set_entry(&mut self.doc, self.search, "");
+                self.refresh_list();
+            }
             Event::Activated(p) if p == self.sticker_remove => {
                 if let Some(item) = self.gun()
                     && let Some(slots) = self.loadout.teams[self.team].stickers.get_mut(&item)
@@ -947,13 +1192,14 @@ impl MenuView {
                     }
                 }
             }
+            Event::Activated(p) if p == self.inspect_button => out.extend(self.open_inspect((self.team, self.slot.clone()))),
+            Event::Activated(p) if p == self.sticker_on_gun => {
+                if let Some(gun) = self.gun() {
+                    out.extend(self.open_inspect((self.team, Slot::Gun(gun))));
+                }
+            }
             Event::Activated(p) => self.activated(p),
             Event::Toggled(p, _) => self.toggled(p),
-            Event::Slid(p, v) if p == self.wear_slider => self.show_wear(Some(self.wear_of(v))),
-            Event::SlideEnded(p, v) if p == self.wear_slider => {
-                let wear = self.wear_of(v);
-                self.edit_skin(|s| s.wear = wear);
-            }
             Event::SlideEnded(p, v) if p == self.sticker_wear => {
                 if let Some(item) = self.gun()
                     && let Some(s) = self.loadout.teams[self.team].stickers.get_mut(&item).and_then(|m| m.get_mut(&self.sticker_slot))
@@ -962,28 +1208,11 @@ impl MenuView {
                 }
             }
             Event::Typed(p) if p == self.search => self.refresh_list(),
-            Event::Submitted(p) if p == self.wear_value => {
-                let text = self.doc.tree.panels[p].text.clone().unwrap_or_default();
-                if let Ok(w) = text.trim().replace(',', ".").parse::<f32>() {
-                    let (lo, hi) = self.wear_range();
-                    self.edit_skin(|s| s.wear = w.clamp(lo, hi));
-                }
-            }
-            Event::Submitted(p) if p == self.seed_value => {
-                let text = self.doc.tree.panels[p].text.clone().unwrap_or_default();
-                if let Ok(seed) = text.trim().parse::<u32>() {
-                    self.edit_skin(|s| s.seed = seed.min(1000));
-                }
-            }
             Event::Chose(p, k) if p == self.collection => {
                 self.sticker_collection = k.checked_sub(1);
                 self.refresh_list();
             }
             _ => {}
-        }
-        if self.loadout != before {
-            self.refresh();
-            out.push(Change::Loadout(Box::new(self.loadout.clone())));
         }
     }
 
@@ -1072,7 +1301,7 @@ impl MenuView {
             Choice::Sticker(kit) => {
                 if let Some(item) = self.gun() {
                     let slot = self.sticker_slot;
-                    self.loadout.teams[self.team].stickers.entry(item).or_default().insert(slot, Sticker { kit, wear: 0.0 });
+                    self.loadout.teams[self.team].stickers.entry(item).or_default().insert(slot, Sticker { kit, wear: 0.0, place: StickerPlace::default() });
                 }
             }
             Choice::NoCharm => {
@@ -1107,26 +1336,6 @@ impl MenuView {
         }
     }
 
-    fn wear_range(&self) -> (f32, f32) {
-        let skin = self.item().and_then(|i| self.loadout.teams[self.team].skins.get(&i).cloned());
-        skin.and_then(|s| self.catalog.kit(&s.paint).map(|k| (k.wear_min, k.wear_max.max(k.wear_min)))).unwrap_or((0.0, 1.0))
-    }
-
-    /// The wear at slider value `v`.
-    fn wear_of(&self, v: f32) -> f32 {
-        let (lo, hi) = self.wear_range();
-        lo + (hi - lo) * v
-    }
-
-    /// Changes the slot's skin.
-    fn edit_skin(&mut self, f: impl FnOnce(&mut Skin)) {
-        if let Some(item) = self.item()
-            && let Some(s) = self.loadout.teams[self.team].skins.get_mut(&item)
-        {
-            f(s);
-        }
-    }
-
     /// Everything shown from the state.
     fn refresh(&mut self) {
         let t_selected = self.team == loadout::T;
@@ -1152,9 +1361,8 @@ impl MenuView {
         let mut fills = vec![(self.teams[team].knife, knife.clone(), current(&Slot::Knife)), (self.teams[team].gloves, tl.gloves.clone(), current(&Slot::Gloves))];
         fills.extend(self.teams[team].guns.iter().map(|(g, p)| (*p, Some(g.clone()), current(&Slot::Gun(g.clone())))));
         for (panels, item, on) in fills {
-            let shown = item.as_deref().map(|i| look(&catalog, &tl, i));
-            let (icon, name, rarity) = match shown {
-                Some(l) => (l.icon, l.name, l.color),
+            let (icon, name, rarity) = match item.as_deref().map(|i| (look(&catalog, &tl, i), i)) {
+                Some((l, i)) => (l.icon, catalog.tagged_name(&tl, i), l.color),
                 // The agent's own gloves: the team's default ones.
                 None => (Some(agent_gloves(team)), agent_gloves_name(&catalog, team), None),
             };
@@ -1169,7 +1377,8 @@ impl MenuView {
         }
     }
 
-    /// The inventory's bar: the slot's name, its modes, the finish's wear and pattern.
+    /// The inventory's head: the slot's name, its modes, the settings of the finish and the item,
+    /// or the stickers.
     fn fill_inventory_bar(&mut self) {
         let catalog = Arc::clone(&self.catalog);
         let tl = self.loadout.teams[self.team].clone();
@@ -1197,24 +1406,7 @@ impl MenuView {
                 cs2_panorama::ui::select_radio(&mut self.doc, b);
             }
         }
-        let skin = self.item().and_then(|i| tl.skins.get(&i).cloned());
-        let finish_mode = self.mode == Mode::Finish;
-        set_hidden(&mut self.doc, self.wear_box, !(finish_mode && skin.is_some()));
-        set_hidden(&mut self.doc, self.seed_box, !(finish_mode && skin.is_some()));
-        if let Some(s) = &skin {
-            let (lo, hi) = self.wear_range();
-            let v = if hi > lo { (s.wear - lo) / (hi - lo) } else { 0.0 };
-            if self.doc.tree.set_value(self.wear_slider, v) {
-                self.doc.touch(self.wear_slider);
-            }
-            if self.ui.focus() != Some(self.wear_value) {
-                set_entry(&mut self.doc, self.wear_value, &format!("{:.3}", s.wear));
-            }
-            if self.ui.focus() != Some(self.seed_value) {
-                set_entry(&mut self.doc, self.seed_value, &s.seed.to_string());
-            }
-            self.show_wear(None);
-        }
+        self.fill_skin_bar();
         // Stickers: the slots with what is on them.
         let stickers_mode = self.mode == Mode::Stickers;
         set_hidden(&mut self.doc, self.sticker_bar, !stickers_mode);
@@ -1229,6 +1421,7 @@ impl MenuView {
             }
             let current = on.get(&self.sticker_slot).cloned();
             set_hidden(&mut self.doc, self.sticker_remove, current.is_none());
+            set_hidden(&mut self.doc, self.sticker_on_gun, current.is_none());
             set_hidden(&mut self.doc, self.sticker_wear, current.is_none());
             if let Some(s) = current
                 && self.doc.tree.set_value(self.sticker_wear, s.wear)
@@ -1238,23 +1431,16 @@ impl MenuView {
         }
     }
 
-    /// The wear's name by the slider (`at`, while it is dragged) or the skin's wear.
-    fn show_wear(&mut self, at: Option<f32>) {
-        let wear = at.or_else(|| self.item().and_then(|i| self.loadout.teams[self.team].skins.get(&i).map(|s| s.wear)));
-        match wear {
-            Some(w) => set_token(&mut self.doc, self.wear_name, wear_name(w)),
-            None => set_text(&mut self.doc, self.wear_name, ""),
-        }
-        if let Some(w) = at {
-            set_entry(&mut self.doc, self.wear_value, &format!("{w:.3}"));
-        }
-    }
-
     /// The list of choices for the slot and mode, searched.
     fn refresh_list(&mut self) {
         let catalog = Arc::clone(&self.catalog);
         let tl = self.loadout.teams[self.team].clone();
+        // What was searched for in a list of other things is not in this one.
+        if self.shown.as_ref().is_some_and(|(slot, mode, ..)| *mode != self.mode || *mode == Mode::Model && *slot != self.slot) {
+            set_entry(&mut self.doc, self.search, "");
+        }
         let query = self.doc.tree.panels[self.search].text.clone().unwrap_or_default().trim().to_lowercase();
+        set_hidden(&mut self.doc, self.search_clear, query.is_empty());
         let mut all: Vec<(Choice, Look, bool)> = Vec::new();
         let item = self.item();
         match (&self.slot, self.mode) {
@@ -1398,6 +1584,22 @@ impl MenuView {
     }
 }
 
+/// The [`Placer`]'s panels.
+fn placer_node() -> Node {
+    let slots = (0..STICKER_SLOTS)
+        .map(|k| kids(attr(node("RadioButton", &format!("PlacerSlot{k}"), "cs2menu-sticker-slot"), "group", "placerslots"), vec![attr(node("Image", &format!("PlacerSlotImage{k}"), ""), "scaling", "stretch-to-fit-preserve-aspect")]))
+        .collect();
+    let row = |k: usize| {
+        kids(
+            node("Panel", "", "cs2menu-placer-row"),
+            vec![attr(node("Label", "", "cs2menu-placer-name"), "text", PLACER[k]), node("Slider", &format!("Placer{k}"), "HorizontalSlider"), node("Label", &format!("PlacerValue{k}"), "cs2menu-placer-value")],
+        )
+    };
+    let column = |a: usize, b: usize| kids(node("Panel", "", "cs2menu-placer-column"), vec![row(a), row(b)]);
+    let reset = kids(node("Button", "PlacerReset", "PopupButton"), vec![attr(node("Label", "", ""), "text", "#CS2Port_Loadout_ResetPlace")]);
+    kids(node("Panel", "StickerPlacer", ""), vec![kids(node("Panel", "PlacerSlots", ""), slots), column(0, 1), column(2, 3), reset])
+}
+
 /// What a tile or slot shows of an item.
 #[derive(Debug, Clone, PartialEq)]
 struct Look {
@@ -1408,15 +1610,11 @@ struct Look {
 
 /// `item` as team loadout `tl` has it: its finish's icon, name and rarity colour.
 fn look(catalog: &Catalog, tl: &TeamLoadout, item: &str) -> Look {
-    let base = catalog.item(item);
-    let gun = base.map_or(item.to_owned(), |i| catalog.text(&i.item_name).to_owned());
-    match tl.skins.get(item) {
-        Some(s) => Look {
-            icon: Some(Catalog::icon(item, &s.paint)),
-            name: format!("{gun} | {}", catalog.kit(&s.paint).map_or(s.paint.clone(), |k| catalog.text(&k.tag).to_owned())),
-            color: catalog.rarity_color(catalog.rarity(item, Some(&s.paint))).map(str::to_owned),
-        },
-        None => Look { icon: base.and_then(|i| catalog.base_icon(i)), name: gun, color: catalog.rarity_color(catalog.rarity(item, None)).map(str::to_owned) },
+    let paint = tl.skins.get(item).map(|s| s.paint.as_str());
+    Look {
+        icon: paint.map_or_else(|| catalog.item(item).and_then(|i| catalog.base_icon(i)), |p| Some(Catalog::icon(item, p))),
+        name: catalog.worn_name(tl, item),
+        color: catalog.rarity_color(catalog.rarity(item, paint)).map(str::to_owned),
     }
 }
 
@@ -1435,17 +1633,6 @@ fn new_skin(catalog: &Catalog, kit: &str) -> Skin {
     Skin { paint: kit.to_owned(), wear: catalog.kit(kit).map_or(0.0, |p| p.wear_min), seed: 0 }
 }
 
-/// CS2's wear name's token (`#SFUI_InvTooltip_Wear_Amount_0`: Factory New).
-pub fn wear_name(wear: f32) -> &'static str {
-    match wear {
-        w if w < 0.07 => "#SFUI_InvTooltip_Wear_Amount_0",
-        w if w < 0.15 => "#SFUI_InvTooltip_Wear_Amount_1",
-        w if w < 0.38 => "#SFUI_InvTooltip_Wear_Amount_2",
-        w if w < 0.45 => "#SFUI_InvTooltip_Wear_Amount_3",
-        _ => "#SFUI_InvTooltip_Wear_Amount_4",
-    }
-}
-
 /// Input for the menu, in the screen's pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
@@ -1457,6 +1644,8 @@ pub enum Input {
     Middle(bool),
     Wheel(f32),
     Text(String),
+    /// Text from the clipboard.
+    Paste(String),
     Key(Key),
 }
 
@@ -1622,17 +1811,5 @@ fn set_entry(doc: &mut Document, e: usize, text: &str) {
     let has = !text.is_empty();
     if doc.tree.set_class(e, "HasInput", has) || changed {
         doc.touch(e);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wear_names_follow_cs2s_ranges() {
-        let names: Vec<&str> = [0.0, 0.069, 0.07, 0.15, 0.38, 0.45, 1.0].map(wear_name).to_vec();
-        let n = |k: usize| format!("#SFUI_InvTooltip_Wear_Amount_{k}");
-        assert_eq!(names, [n(0), n(0), n(1), n(2), n(3), n(4), n(4)], "each range from its lower bound");
     }
 }

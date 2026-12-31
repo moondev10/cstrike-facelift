@@ -1,7 +1,9 @@
 //! The HUD drawn on a thread of its own: the game sends the elements' state when it changes;
 //! the thread loads the HUD, applies the state (its events included), animates and draws the
-//! elements that changed at most [`FRAME_RATE`] times a second, and sends them back.
+//! elements that changed at most [`FRAME_RATE`] times a second, on the GPU too (dozens of small
+//! passes), each drawing once the game took the one before, and sends them back.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,11 +17,12 @@ use crate::scoreboard::{Scoreboard, ScoreboardView};
 use crate::targetid::{TargetId, TargetIdView};
 use crate::teamselect::{TeamSelect, TeamSelectView};
 use crate::weaponselection::{WeaponSelection, WeaponSelectionView};
-use cs2_panorama::{Document, Drawn, Panorama, REFERENCE_HEIGHT};
+use cs2_panorama::gpu::{POOL_KEPT, Painted, Renderer};
+use cs2_panorama::{Document, Drawn, Panorama, unit_scale};
 
 use crate::classselect::{ClassSelect, ClassSelectView};
 use crate::motd::{TextWindow, TextWindowView};
-use crate::{ALERTS, BUY_MENU, CLASS_SELECT, DAMAGE_INDICATOR, DEATH_PANEL, HINT, MOTD, PROGRESS_BAR, RADIO, VOICE, WIN_PANEL, CHAT, DEATH_NOTICE, HEALTH_AMMO, HUD_LAYOUT, MONEY, RADAR, RETICLE, SCOREBOARD, SNIPPET_LAYOUTS, TEAM_COUNTER, TEAM_SELECT, WEAPON_SELECTION};
+use crate::{ALERTS, BUY_MENU, CLASS_SELECT, CSS, DAMAGE_INDICATOR, DEATH_PANEL, HINT, MOTD, PROGRESS_BAR, RADIO, VOICE, WIN_PANEL, CHAT, DEATH_NOTICE, HEALTH_AMMO, HUD_LAYOUT, MONEY, RADAR, RETICLE, SCOREBOARD, SNIPPET_LAYOUTS, TEAM_COUNTER, TEAM_SELECT, WEAPON_SELECTION};
 
 /// The elements, in the order their frames come back.
 pub const ELEMENTS: [(&str, &str); 21] = [HEALTH_AMMO, MONEY, TEAM_COUNTER, RADAR, SCOREBOARD, BUY_MENU, CHAT, DEATH_NOTICE, WEAPON_SELECTION, RETICLE, TEAM_SELECT, ALERTS, PROGRESS_BAR, DAMAGE_INDICATOR, HINT, RADIO, VOICE, WIN_PANEL, DEATH_PANEL, CLASS_SELECT, MOTD];
@@ -108,66 +111,78 @@ impl Views {
     }
 }
 
+/// What the game tells the HUD's thread.
+enum ToHud {
+    State(Arc<State>),
+    /// The drawing sent was taken: the next may be. (A HUD not shown, under the pause menu or
+    /// with the window minimised, takes none, and an animation without an end would fill the
+    /// channel.)
+    Taken,
+}
+
 pub struct Worker {
-    states: Option<Sender<State>>,
-    frames: Receiver<Drawn>,
-    last: Option<State>,
+    to_hud: Option<Sender<ToHud>>,
+    drawn: Receiver<(Drawn, Painted)>,
+    /// The last state sent.
+    last: Option<Arc<State>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    /// Starts the thread, which loads the HUD with text in `language` (`russian`); a HUD that
-    /// does not load is logged and draws nothing.
-    pub fn spawn(language: &str) -> Worker {
-        let (state_tx, state_rx) = mpsc::channel();
-        let (frame_tx, frame_rx) = mpsc::channel();
-        let language = language.to_owned();
-        let thread = std::thread::Builder::new().name("cs2-hud".to_owned()).spawn(move || run(&language, &state_rx, &frame_tx)).map_err(|e| log::warn!("CS2 HUD thread: {e}")).ok();
-        Worker { states: Some(state_tx), frames: frame_rx, last: None, thread }
+    /// Starts the thread, which loads the HUD with text in `language` (`russian`) and draws it
+    /// with `device`; a HUD that does not load is logged and draws nothing.
+    pub fn spawn(language: &str, device: &wgpu::Device, queue: &wgpu::Queue) -> Worker {
+        let (to_hud, from_game) = mpsc::channel();
+        let (to_game, drawn) = mpsc::channel();
+        let (language, device, queue) = (language.to_owned(), device.clone(), queue.clone());
+        let hud = move || run(&language, (&device, &queue), &from_game, &to_game);
+        let thread = std::thread::Builder::new().name("cs2-hud".to_owned()).spawn(hud).map_err(|e| log::warn!("CS2 HUD thread: {e}")).ok();
+        Worker { to_hud: Some(to_hud), drawn, last: None, thread }
     }
 
     /// Sends `state` when it differs from the last one sent.
-    pub fn update(&mut self, state: &State) {
-        if self.last.as_ref() == Some(state) {
+    pub fn update(&mut self, state: State) {
+        if self.last.as_deref() == Some(&state) {
             return;
         }
-        if let Some(tx) = &self.states {
-            // A thread that ended (no HUD) takes nothing more.
-            let _ = tx.send(state.clone());
-        }
-        self.last = Some(state.clone());
+        let state = Arc::new(state);
+        self.send(ToHud::State(Arc::clone(&state)));
+        self.last = Some(state);
     }
 
-    /// What was drawn since the last call, merged ([`Drawn::merge`]).
-    pub fn frames(&self) -> Option<Drawn> {
-        let mut out: Option<Drawn> = None;
-        for drawn in self.frames.try_iter() {
-            match out.as_mut() {
-                None => out = Some(drawn),
-                Some(have) => have.merge(drawn),
-            }
+    /// What was drawn since the last call, the elements on the GPU; the thread then draws what
+    /// changed since.
+    pub fn take_drawn(&self) -> Option<(Drawn, Painted)> {
+        let drawn = self.drawn.try_recv().ok()?;
+        self.send(ToHud::Taken);
+        Some(drawn)
+    }
+
+    fn send(&self, m: ToHud) {
+        if let Some(tx) = &self.to_hud {
+            // A thread that ended (no HUD) takes nothing more.
+            let _ = tx.send(m);
         }
-        out
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         // Closing the channel ends the thread's loop.
-        self.states = None;
+        self.to_hud = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn run(language: &str, states: &Receiver<State>, frames: &Sender<Drawn>) {
+fn run(language: &str, (device, queue): (&wgpu::Device, &wgpu::Queue), rx: &Receiver<ToHud>, tx: &Sender<(Drawn, Painted)>) {
     let started = Instant::now();
     let mut hud = match Panorama::load(language) {
         Ok(hud) => hud,
         Err(e) => return log::warn!("CS2 HUD: {e}"),
     };
-    let mut screen = match hud.document(HUD_LAYOUT, &ELEMENTS, &SNIPPET_LAYOUTS) {
+    let mut screen = match hud.document(HUD_LAYOUT, &ELEMENTS, &SNIPPET_LAYOUTS, CSS) {
         Ok(screen) => screen,
         Err(e) => return log::warn!("CS2 HUD: {e}"),
     };
@@ -177,51 +192,68 @@ fn run(language: &str, states: &Receiver<State>, frames: &Sender<Drawn>) {
         }
     }
     let mut views = Views::new(&mut screen, crate::econ::Econ::load(hud.vpk()));
+    let mut gpu = Renderer::new(device, queue);
+    // A particle panel's first particles a moment later, not a drawing held for its pipeline.
+    gpu.build_off_frame();
     log::info!("CS2 HUD loaded in {} ms", started.elapsed().as_millis());
     let frame = Duration::from_secs(1) / FRAME_RATE;
-    let mut current = State::default();
+    let mut current: Arc<State> = Arc::default();
     let mut last_draw: Option<Instant> = None;
+    // The last drawing was not taken yet.
+    let mut untaken = false;
     loop {
-        // Wait for a state; with something to draw, only until the next frame is due.
+        // Wait for a message; with something to draw, only until the next frame is due.
         let due = last_draw.map_or_else(Instant::now, |t| t + frame);
-        let mut latest = if screen.busy() {
-            match states.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(s) => Some(s),
+        let mut message = if !untaken && screen.busy() {
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         } else {
-            match states.recv() {
-                Ok(s) => Some(s),
-                Err(_) => return,
+            // (What only drawing takes goes once nothing was drawn for a while.)
+            let message = if gpu.trim() { rx.recv_timeout(POOL_KEPT) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+            match message {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         };
-        loop {
-            match states.try_recv() {
-                Ok(s) => latest = Some(s),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+        // Of the states waiting, the newest.
+        let mut latest = None;
+        while let Some(m) = message {
+            match m {
+                ToHud::State(s) => latest = Some(s),
+                ToHud::Taken => untaken = false,
             }
+            message = match rx.try_recv() {
+                Ok(m) => Some(m),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return,
+            };
         }
         if let Some(state) = latest {
             apply(&mut hud, &mut screen, &mut views, &state, &current);
             current = state;
         }
-        if Instant::now() < due {
+        if untaken || Instant::now() < due {
             continue;
         }
-        if let Some(drawn) = hud.render(&mut screen, current.width, current.height, started.elapsed().as_secs_f64()) {
+        if let Some(mut drawn) = hud.render(&mut screen, current.width, current.height, started.elapsed().as_secs_f64()) {
             last_draw = Some(Instant::now());
-            if frames.send(drawn).is_err() {
+            let painted = gpu.paint(device, queue, &mut drawn);
+            if tx.send((drawn, painted)).is_err() {
                 return;
             }
+            untaken = true;
         }
     }
 }
 
 /// `state` into the elements, with the events since `before`.
 pub fn apply(hud: &mut Panorama, screen: &mut Document, views: &mut Views, state: &State, before: &State) {
-    if crate::controllers::hud_root(&mut screen.tree, state.health_ammo.team, state.hud_color) {
+    let choosing = state.team_select.visible || state.class_select.visible;
+    if crate::controllers::hud_root(&mut screen.tree, state.health_ammo.team, state.hud_color, choosing) {
         for k in 0..screen.elements.len() {
             screen.changed(k);
         }
@@ -234,11 +266,10 @@ pub fn apply(hud: &mut Panorama, screen: &mut Document, views: &mut Views, state
     views.avatars.upload(hud, players.chain(teammates).chain(counter).chain(state.killer.iter().filter_map(|k| k.avatar.as_ref())));
     let mut changed = vec![false; elements.len()];
     if let (Some(Some(root)), Some(view)) = (elements.get(3), views.radar.as_mut()) {
-        let scale = state.height as f32 / REFERENCE_HEIGHT;
-        changed[3] = view.apply(&mut screen.tree, *root, &state.radar, hud, scale);
+        changed[3] = view.apply(&mut screen.tree, *root, &state.radar, hud, unit_scale((state.width, state.height)));
     }
-    // The clickable panels: the class select's, the text window's, the buy menu's, the team
-    // select's, the spectator bar's.
+    // The clickable panels: the class select's, the text window's, the scoreboard's, the buy
+    // menu's, the team select's, the spectator bar's.
     screen.buttons.clear();
     if let (Some(Some(root)), Some(view)) = (elements.get(19), views.class_select.as_mut()) {
         changed[19] = view.apply(hud, &mut screen.tree, *root, &state.class_select, &mut screen.buttons);
@@ -259,7 +290,7 @@ pub fn apply(hud: &mut Panorama, screen: &mut Document, views: &mut Views, state
         changed[2] = state.team_counter.apply(tree, *root, &views.econ);
     }
     if let (Some(Some(root)), Some(view)) = (elements.get(4), views.scoreboard.as_mut()) {
-        changed[4] = view.apply(tree, *root, &state.scoreboard, &localize);
+        changed[4] = view.apply(tree, *root, &state.scoreboard, &localize, &mut screen.buttons);
     }
     if let (Some(Some(root)), Some(view)) = (elements.get(5), views.buy_menu.as_mut()) {
         changed[5] = view.apply(tree, *root, &state.buy_menu, &localize, &mut screen.buttons);

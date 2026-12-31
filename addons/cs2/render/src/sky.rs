@@ -98,7 +98,7 @@ impl Skybox {
         let (vs, ps) = (shader.vs.combo(&features)?, shader.ps.combo(&features)?);
         // The plain sky: no fog.
         let combos = Combos { vs: (vs, 0), ps: (ps, shader.ps.dynamic_combo(ps, &[])?) };
-        let target = Target { format: Some(FORMAT), blend: None, write: wgpu::ColorWrites::ALL, extra: Vec::new(), topology: wgpu::PrimitiveTopology::TriangleList, cull: None, depth: None, samples: 1, encode: false, unfilterable: &[] };
+        let target = Target { format: Some(FORMAT), blend: None, write: wgpu::ColorWrites::ALL, extra: Vec::new(), topology: wgpu::PrimitiveTopology::TriangleList, cull: None, depth: None, samples: 1, unfilterable: &[] };
         let vertex = |_: &[cs2_assets::spirv::Input]| vec![(16, wgpu::VertexStepMode::Vertex, vec![wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 }])];
         let pipe = Pipe::build(device, &cs2.library, "sky", &shader, combos, vertex, &target).map_err(|e| log::warn!("CS2 sky shader: {e}")).ok()?;
         // A cube of the caller's is shown as it is: none of the material's tint or exposure bias.
@@ -116,7 +116,7 @@ impl Skybox {
         let mut seen = Vec::new();
         for label in ["cs2 sky view", "cs2 sky mirrored view"] {
             let view = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: u64::from(size), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            let blocks = |set: u32, binding: u32| (set == VIEW_SET && binding == VIEW_BINDING).then(|| view.clone());
+            let blocks = |set: u32, binding: u32| (set == VIEW_SET && binding == VIEW_BINDING).then(|| view.clone().into());
             let (vpk, textures) = (&cs2.vpk, &mut cs2.textures);
             let mut solid_textures = Textures::new(device);
             let mut texture = |v: &cs2_assets::vcs::Variable, _cube: bool| match cube.filter(|_| v.name == "g_tSkyTexture") {

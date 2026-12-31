@@ -16,7 +16,8 @@ use glam::{Mat4, Vec3};
 use gs_render::LayerDraw;
 
 use crate::loader::{Loader, locked};
-use crate::{Layer, charm, weapons};
+use crate::modules::{self, Modules};
+use crate::{Layer, Shown, charm, weapons, world};
 
 /// The model's sequence the preview entity plays for a gun or knife inspected, and the
 /// gloves' loop.
@@ -47,10 +48,10 @@ pub struct InspectFrame<'a> {
 
 /// An item loaded to inspect: its model, its bones as posed (model space) and their skinning
 /// matrices, its twist constraints (gloves' wrists follow their hands), the animation posing it
-/// each frame (from the time of its first frame, into its pose), its charm, and a uniform each
-/// for it and the charm.
+/// each frame (from the time of its first frame, into its pose), its charm, its counter and
+/// name tag, and a uniform each for it, the charm and those.
 pub(crate) struct Inspected {
-    model: Arc<GpuModel>,
+    pub(crate) model: Arc<GpuModel>,
     /// Its bones' bind poses' inverses.
     inverse_bind: Vec<Mat4>,
     posed: Vec<Mat4>,
@@ -58,7 +59,8 @@ pub(crate) struct Inspected {
     palette: Vec<Mat4>,
     playing: Option<(Animation, Option<f64>, Vec<Transform>)>,
     charm: Option<charm::Charm>,
-    instances: [Arc<Instance>; 2],
+    pub(crate) modules: Modules,
+    instances: [Arc<Instance>; 2 + modules::MOST],
 }
 
 impl Layer {
@@ -66,11 +68,11 @@ impl Layer {
     /// (loaded at its first frame: seconds of work); `None` when it cannot be loaded.
     pub fn inspected(&mut self, device: &wgpu::Device, team: usize, item: &InspectItem, f: &InspectFrame) -> Option<Arc<dyn LayerDraw>> {
         let key = (team.min(1), item.clone());
-        if self.inspected.as_ref().is_none_or(|(loaded, _)| *loaded != key) {
-            let loaded = self.load_inspected(device, &key).map_err(|e| log::warn!("CS2 inspect {item:?}: {e}")).ok();
-            self.inspected = Some((key, loaded));
+        if self.inspected.as_ref().is_none_or(|shown| shown.outdated || shown.key != key) {
+            let it = self.load_inspected(device, &key).map_err(|e| log::warn!("CS2 inspect {item:?}: {e}")).ok();
+            self.inspected = Some(Shown { key, it, outdated: false });
         }
-        let it = self.inspected.as_mut()?.1.as_mut()?;
+        let it = self.inspected.as_mut()?.it.as_mut()?;
         if let Some((anim, started, pose)) = &mut it.playing {
             let t = (f.time - *started.get_or_insert(f.time)) as f32;
             anim.sample(t, true, pose);
@@ -98,12 +100,14 @@ impl Layer {
             let world = Placement { transform: Mat4::IDENTITY, ..at };
             posed.push((Arc::clone(&it.instances[1]), Arc::clone(&charm.model), charm.model.pose(&world, &palette)));
         }
+        let modules = it.modules.pose(&it.model, &it.posed, &at, self.counter.counts());
+        posed.extend(it.instances[2..].iter().zip(modules).map(|(instance, (model, bytes))| (Arc::clone(instance), model, bytes)));
         Some(cs2_goldsrc::layer(Arc::new(self.pipeline.draw_instances(posed))))
     }
 
     fn load_inspected(&mut self, device: &wgpu::Device, (team, item): &(usize, InspectItem)) -> cs2_assets::Result<Inspected> {
         let missing = |what: String| cs2_assets::Error::NotFound(what);
-        let instances = [Arc::new(self.pipeline.instance(device, "cs2 inspected item")), Arc::new(self.pipeline.instance(device, "cs2 inspected charm"))];
+        let instances = ["cs2 inspected item", "cs2 inspected charm", "cs2 inspected module", "cs2 inspected module"].map(|label| Arc::new(self.pipeline.instance(device, label)));
         let worn = self.loadout.teams[*team].clone();
         let key = match item {
             InspectItem::Gloves => {
@@ -113,7 +117,7 @@ impl Layer {
                 log::info!("CS2 inspect: {path} as team {team} wears them");
                 let inverse_bind = bind_pose(&model.bones).iter().map(Mat4::inverse).collect();
                 let twists = twist::resolve(&model.bones, &model.constraints);
-                return Ok(Inspected { model, inverse_bind, posed: Vec::new(), twists, palette: Vec::new(), playing: Some((anim, None, Vec::new())), charm: None, instances });
+                return Ok(Inspected { model, inverse_bind, posed: Vec::new(), twists, palette: Vec::new(), playing: Some((anim, None, Vec::new())), charm: None, modules: Modules::default(), instances });
             }
             InspectItem::Knife => weapons::KNIFE,
             InspectItem::Gun(name) => {
@@ -125,7 +129,8 @@ impl Layer {
                     .ok_or_else(|| missing(format!("a CS2 weapon for {name}")))?
             }
         };
-        let (model, path, charm) = locked(&self.loader).inspected(&worn, key)?;
+        let (weapon, charm) = locked(&self.loader).inspected(&worn, *team, key)?;
+        let world::WorldWeapon { path, model, modules, .. } = weapon;
         let anim = cs2_assets::embedded::read(&read_resource(&self.vpk, &path)?, POSE)?;
         let inverse_bind: Vec<Mat4> = bind_pose(&model.bones).iter().map(Mat4::inverse).collect();
         let (mut posed_bones, mut palette) = (Vec::new(), Vec::new());
@@ -137,20 +142,17 @@ impl Layer {
         skinned(&inverse_bind, &posed_bones, &mut palette);
         let posed = posed_bones;
         log::info!("CS2 inspect: {path} as team {team} wears it");
-        Ok(Inspected { model, inverse_bind, posed, twists, palette, playing: None, charm, instances })
+        Ok(Inspected { model, inverse_bind, posed, twists, palette, playing: None, charm, modules, instances })
     }
 }
 
 impl Loader {
-    /// The CS2 weapon engine view model `key` names, as [`Loader::world`] skins it, its model's
-    /// path, and the charm the team's loadout hangs on it.
-    pub(crate) fn inspected(&mut self, team: &TeamLoadout, key: &str) -> cs2_assets::Result<(Arc<GpuModel>, String, Option<charm::Charm>)> {
-        let weapon = self.world(team, key)?;
-        let catalog = self.catalog();
-        let item = catalog.as_ref().and_then(|c| c.item_by_model(&weapon.path)).map(|i| i.name.clone());
-        let legacy = item.as_deref().and_then(|i| self.skin_plan(catalog.as_deref(), team, i)).is_some_and(|s| s.legacy);
-        let charm = item.as_deref().and_then(|i| self.charm(catalog.as_deref(), team, i, legacy));
-        Ok((weapon.model, weapon.path, charm))
+    /// The CS2 weapon engine view model `key` names, as [`Loader::world`] skins it, and the
+    /// charm the loadout of the team (`t`) hangs on it.
+    pub(crate) fn inspected(&mut self, team: &TeamLoadout, t: usize, key: &str) -> cs2_assets::Result<(world::WorldWeapon, Option<charm::Charm>)> {
+        let weapon = self.world(team, t, key)?;
+        let charm = self.charm(self.catalog().as_deref(), team, weapon.modules.item(), weapon.legacy);
+        Ok((weapon, charm))
     }
 
     /// The gloves the team's loadout chose (else item `default`), skinned as it says, and their

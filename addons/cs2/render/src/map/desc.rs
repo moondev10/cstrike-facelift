@@ -25,7 +25,8 @@ pub struct Desc {
 
 /// A place a menu's scene names (`cam_default`, `vanity_character`): a camera
 /// (`point_camera_vertical_fov`) with its vertical field of view, or where a preview model
-/// stands (`csgo_player_previewmodel`, `csgo_item_previewmodel`).
+/// stands (`csgo_player_previewmodel`, `csgo_item_previewmodel`); or, by its class, where the
+/// player's chicken does (`cs_pet_placement`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
     pub name: String,
@@ -59,7 +60,8 @@ pub struct Vertex {
     /// A world mesh's paint (`TEXCOORD4`: the layers' blend in red, the puddles' in blue and
     /// their softness in alpha).
     pub paint: [u8; 4],
-    /// The second UV set (`TEXCOORD1`).
+    /// The second UV set (`TEXCOORD1`); of a surface that scrolls ([`Placed::scroll`], the
+    /// generic shader's), in X the U it moves by for each unit of it.
     pub uv2: [f32; 2],
     /// The vertex colour (`COLOR`: a tint, its strength in alpha).
     pub color: [u8; 4],
@@ -83,12 +85,20 @@ pub struct Instance {
 }
 
 /// A moving instance's place this frame: model space into the world, and its opacity (below 1
-/// it is blended over what is behind).
+/// it is blended over what is behind). One that does not move may be placed where it is, for its
+/// `scroll`.
 #[derive(Debug, Clone, Copy)]
 pub struct Placed {
     pub instance: u32,
     pub transform: Mat4,
     pub opacity: f32,
+    /// How far its scrolling surfaces' textures have moved ([`Vertex::uv2`]).
+    pub scroll: f32,
+    /// How much nearer than it is it is drawn (clip space z), for one lying flush on another
+    /// surface to show over it.
+    pub lift: f32,
+    /// Its draws show the second of their [`DrawCall::turns`].
+    pub alternate: bool,
 }
 
 /// Indices `first_index..first_index + count` (offset by `base_vertex`) of `instance`, with
@@ -100,6 +110,10 @@ pub struct DrawCall {
     pub count: u32,
     pub base_vertex: i32,
     pub instance: u32,
+    /// Where its material changes with the time: which of the materials the frame is given
+    /// ([`super::Map::draw`]'s `shown`) it has, and which while its instance is
+    /// [`Placed::alternate`]; all of `material`'s shader and pass.
+    pub turns: Option<[u32; 2]>,
 }
 
 /// How a material is lit: by the lightmaps (csgo_lightmappedgeneric), by the light probe
@@ -258,6 +272,8 @@ pub struct Image {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     Rgba8 { srgb: bool },
+    /// A normal's two channels alone (its map's roughness, where a material reads it, 0).
+    Rg8,
     /// Linear light in half floats.
     Rgba16Float,
 }
@@ -485,6 +501,14 @@ pub struct Bloom {
     pub skybox: f32,
     pub weights: [f32; 5],
     pub tints: [[f32; 3]; 5],
+}
+
+impl Bloom {
+    /// CS2's usual (de_dust2's `.vpost`'s): screened, its five levels even and untinted.
+    pub const USUAL: Bloom = Bloom { screen: 0.184, add: 0.0, blur: 0.0, threshold: 1.974, width: 2.364, skybox: 0.9994, weights: [0.2; 5], tints: [[1.0; 3]; 5] };
+    /// [`Bloom::USUAL`] over a frame that is not CS2's light: what the effects draw into the
+    /// bloom ([`crate::post::Glow`]) alone, the frame's own light never past the threshold.
+    pub const OF_EFFECTS: Bloom = Bloom { threshold: 1e9, width: 1.0, ..Bloom::USUAL };
 }
 
 impl Default for Bloom {

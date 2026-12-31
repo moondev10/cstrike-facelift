@@ -6,9 +6,9 @@
 //! is checked against those the renderer has been tried with ([`tested`]): one CS2 compiled
 //! otherwise (an update) is told in a window, and still drawn.
 
+pub mod alter;
 pub mod bind;
 pub mod cache;
-pub mod encode;
 pub mod tested;
 pub mod textures;
 
@@ -181,10 +181,9 @@ pub type VertexBuffer = (u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>);
 
 /// What a pipeline draws into: the target's format (none: the program writes depth alone), the
 /// blend and the channels written, the colour targets after it (a program writing several, as
-/// CS2's MBOIT moments), the primitives, the pass's depth (tested as it says) and its samples,
-/// and whether it holds display values (the game's frame, gamma-encoded: the shader's light is
-/// encoded, [`encode`]). `unfilterable` names the textures (shader variables) bound to depth
-/// targets, read as numbers: bound unfiltered, the samplers reading them nearest.
+/// CS2's MBOIT moments), the primitives, the pass's depth (tested as it says) and its samples.
+/// `unfilterable` names the textures (shader variables) bound to depth targets, read as numbers:
+/// bound unfiltered, the samplers reading them nearest.
 pub struct Target {
     pub format: Option<wgpu::TextureFormat>,
     pub blend: Option<wgpu::BlendState>,
@@ -195,8 +194,16 @@ pub struct Target {
     pub cull: Option<wgpu::Face>,
     pub depth: Option<wgpu::DepthStencilState>,
     pub samples: u32,
-    pub encode: bool,
     pub unfilterable: &'static [&'static str],
+}
+
+/// What a pixel program is altered by as it is built ([`alter`]).
+enum Altered<'a> {
+    No,
+    /// Nothing drawn where the texture variable holds 0 in the component.
+    Masked(&'a str, u32),
+    /// Its colour as [`alter::tone_binding`]'s constants have it.
+    Toned,
 }
 
 /// A built pipeline: its bind group layouts by descriptor set, its stages, and its samplers
@@ -213,25 +220,50 @@ impl Pipe {
     /// Shader `name`'s pipeline for `combos`, its vertex buffers laid out by `vertex` from the
     /// vertex stage's inputs, drawing into `target`.
     pub fn build(device: &wgpu::Device, library: &Library, name: &str, shader: &Shader, combos: Combos, vertex: impl FnOnce(&[spirv::Input]) -> Vec<VertexBuffer>, target: &Target) -> Result<Pipe, String> {
-        Self::build_with(device, library, (name, shader, combos), vertex, target, false)
+        Self::build_with(device, library, (name, shader, combos), vertex, target, false, &Altered::No)
+    }
+
+    /// The same for a program with nothing to draw where its texture variable `mask` holds 0 in
+    /// the component given: it leaves those pixels before it starts ([`alter::masked`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_masked(device: &wgpu::Device, library: &Library, name: &str, shader: &Shader, combos: Combos, vertex: impl FnOnce(&[spirv::Input]) -> Vec<VertexBuffer>, target: &Target, mask: (&str, u32)) -> Result<Pipe, String> {
+        Self::build_with(device, library, (name, shader, combos), vertex, target, false, &Altered::Masked(mask.0, mask.1))
     }
 
     /// The same with its constant blocks bound at dynamic offsets: a group of one buffer's
-    /// blocks serves every draw whose blocks are in that buffer.
-    pub fn build_dynamic(device: &wgpu::Device, library: &Library, name: &str, shader: &Shader, combos: Combos, vertex: impl FnOnce(&[spirv::Input]) -> Vec<VertexBuffer>, target: &Target) -> Result<Pipe, String> {
-        Self::build_with(device, library, (name, shader, combos), vertex, target, true)
+    /// blocks serves every draw whose blocks are in that buffer. `toned`: its colour goes through
+    /// a tone of its own block ([`alter::toned`], among its stage's bindings with the rest).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_dynamic(device: &wgpu::Device, library: &Library, name: &str, shader: &Shader, combos: Combos, vertex: impl FnOnce(&[spirv::Input]) -> Vec<VertexBuffer>, target: &Target, toned: bool) -> Result<Pipe, String> {
+        Self::build_with(device, library, (name, shader, combos), vertex, target, true, if toned { &Altered::Toned } else { &Altered::No })
     }
 
-    fn build_with(device: &wgpu::Device, library: &Library, (name, shader, combos): (&str, &Shader, Combos), vertex: impl FnOnce(&[spirv::Input]) -> Vec<VertexBuffer>, target: &Target, dynamic: bool) -> Result<Pipe, String> {
+    fn build_with(device: &wgpu::Device, library: &Library, (name, shader, combos): (&str, &Shader, Combos), vertex: impl FnOnce(&[spirv::Input]) -> Vec<VertexBuffer>, target: &Target, dynamic: bool, altered: &Altered) -> Result<Pipe, String> {
         let (vs_words, vs) = library.module(&shader.vs, combos.vs)?;
-        let (ps_words, ps) = library.module(&shader.ps, combos.ps)?;
+        let (ps_words, mut ps) = library.module(&shader.ps, combos.ps)?;
+        if matches!(altered, Altered::Toned) {
+            ps.reflection.bindings.push(alter::tone_binding());
+        }
         let (sets, nearest) = layout_entries(&[(&vs, &shader.vs, wgpu::ShaderStages::VERTEX), (&ps, &shader.ps, wgpu::ShaderStages::FRAGMENT)], target.unfilterable, dynamic)?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let groups: Vec<wgpu::BindGroupLayout> = sets.iter().map(|entries| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries })).collect();
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name), bind_group_layouts: &groups.iter().map(Some).collect::<Vec<_>>(), immediate_size: 0 });
         let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: source(&shader.name, "vs", &shader.vs, combos.vs, &vs, 0, vs_words) });
         let ps_source = source(&shader.name, "ps", &shader.ps, combos.ps, &ps, 0, ps_words);
-        let ps_source = if target.encode { wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(encode::encoded(&ps_source)?)) } else { ps_source };
+        let ps_source = match *altered {
+            Altered::Masked(texture, component) => {
+                let at = ps.layout.resources.iter().find(|r| shader.ps.variables.get(r.variable).is_some_and(|v| v.name == texture)).map(|r| (r.set, r.slot + bind::TEXTURE_BINDING));
+                match at.ok_or_else(|| "it reads no such texture".to_owned()).and_then(|at| alter::masked(&ps_source, at, component)) {
+                    Ok(module) => wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+                    Err(e) => {
+                        log::warn!("CS2 shader {name}: {texture}'s empty pixels not left out: {e}");
+                        ps_source
+                    }
+                }
+            }
+            Altered::Toned => wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(alter::toned(&ps_source)?)),
+            Altered::No => ps_source,
+        };
         let ps_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: ps_source });
         let buffers = vertex(&vs.reflection.inputs);
         let layouts: Vec<Option<wgpu::VertexBufferLayout>> = buffers.iter().map(|(stride, step, attributes)| Some(wgpu::VertexBufferLayout { array_stride: *stride, step_mode: *step, attributes })).collect();
@@ -338,6 +370,7 @@ fn storage_format(format: u32) -> Option<wgpu::TextureFormat> {
         6 => wgpu::TextureFormat::Rg32Float,
         7 => wgpu::TextureFormat::Rg16Float,
         9 => wgpu::TextureFormat::R16Float,
+        30 => wgpu::TextureFormat::Rgba32Uint,
         _ => return None,
     })
 }
@@ -479,6 +512,12 @@ impl Samplers {
 /// bytes apart) at the members' aligned offsets in a buffer of the block's aligned size.
 pub fn aligned_block(size: u32, members: &[spirv::Member], bytes: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; size as usize];
+    align_block(&mut out, members, bytes);
+    out
+}
+
+/// [`aligned_block`] into `out`, the block's place in a buffer of several.
+pub fn align_block(out: &mut [u8], members: &[spirv::Member], bytes: &[u8]) {
     for m in members {
         let len = m.components.min(4) as usize * 4;
         for c in 0..m.columns as usize {
@@ -488,7 +527,6 @@ pub fn aligned_block(size: u32, members: &[spirv::Member], bytes: &[u8]) -> Vec<
             }
         }
     }
-    out
 }
 
 /// A wgpu error with what failed (validation errors say it in their description), on one line.

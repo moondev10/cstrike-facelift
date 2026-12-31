@@ -1,0 +1,10 @@
+[package]
+name = "addon-names"
+description = "What the launcher and the addons call the same: the switches it sets, the files it puts in place"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

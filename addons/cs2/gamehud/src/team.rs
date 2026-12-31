@@ -58,15 +58,16 @@ impl Cs2Team {
         }
     }
 
-    /// The menu while it is `open`, drawn unless `covered` (the scoreboard in its place, which
-    /// does not show it anew).
-    pub(crate) fn state(&mut self, open: bool, covered: bool, cx: Context) -> TeamSelect {
+    /// The menu while it is `open`, drawn (from what `context` gives) unless `covered` (the
+    /// scoreboard in its place, which does not show it anew).
+    pub(crate) fn state(&mut self, open: bool, covered: bool, context: impl FnOnce() -> Context) -> TeamSelect {
         if !open {
             self.shown = None;
         }
         if !open || covered {
             return TeamSelect::default();
         }
+        let cx = context();
         let now = Instant::now();
         let shown = *self.shown.get_or_insert(now);
         self.team = cx.team;

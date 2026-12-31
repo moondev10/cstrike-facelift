@@ -395,7 +395,7 @@ mod tests {
         }
 
         fn material(&mut self, path: &str) -> Option<Material> {
-            let mut m = Material { name: path.into(), shader: String::new(), textures: vec![], ints: vec![], floats: vec![], vectors: vec![], strings: vec![], int_attributes: vec![], float_attributes: vec![] };
+            let mut m = Material { name: path.into(), shader: String::new(), textures: vec![], ints: vec![], floats: vec![], vectors: vec![], dynamic: vec![], strings: vec![], int_attributes: vec![], float_attributes: vec![] };
             match path {
                 "paint.vmat" => {
                     m.shader = "csgo_customweapon.vfx".into();
@@ -428,7 +428,7 @@ mod tests {
         let skin = CompositeMaterial {
             procedures: vec![Procedure { includes: vec!["shared.vcompmat".into()], containers: vec![Container { alias: "paint".into(), source: Source::Material("paint.vmat".into()) }], ..Procedure::default() }],
         };
-        let mut target = Material { name: "gun.vmat".into(), shader: "csgo_weapon.vfx".into(), textures: vec![("g_tColor".into(), "gun_color.vtex".into())], ints: vec![], floats: vec![], vectors: vec![], strings: vec![("composite_inputs".into(), "inputs.vmat".into())], int_attributes: vec![], float_attributes: vec![] };
+        let mut target = Material { name: "gun.vmat".into(), shader: "csgo_weapon.vfx".into(), textures: vec![("g_tColor".into(), "gun_color.vtex".into())], ints: vec![], floats: vec![], vectors: vec![], dynamic: vec![], strings: vec![("composite_inputs".into(), "inputs.vmat".into())], int_attributes: vec![], float_attributes: vec![] };
         let mut made = Recorder::default();
         let out = apply(&skin, &target, Instance { seed: 7, wear: 0.25 }, &mut Files, &mut made).expect("applies");
         assert_eq!(out.get("g_tColor"), Some(&Prop::Texture(Tex::Generated(0))));

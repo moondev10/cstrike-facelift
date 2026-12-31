@@ -94,6 +94,13 @@ impl Kill {
 /// `g_LowHealthPercent`; the clip's share is assumed to match).
 const LOW_SHARE: f32 = 0.2;
 
+/// The player watched while spectating: their name, and their health where the server told it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Watched {
+    pub name: String,
+    pub health: Option<i32>,
+}
+
 /// The health, armour and ammunition bar (`CSGOHudHealthAmmoCenter`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HealthAmmo {
@@ -108,8 +115,8 @@ pub struct HealthAmmo {
     pub ammo: Ammo,
     /// This round's kills, in order (the flags over the centre).
     pub kills: Vec<Kill>,
-    /// The player watched while spectating: its name (its team is [`HealthAmmo::team`]).
-    pub spectated: Option<String>,
+    /// The player watched while spectating (their team is [`HealthAmmo::team`]).
+    pub spectated: Option<Watched>,
     /// The spectator bar shows over it ([`crate::specbar`]).
     pub bar: bool,
 }
@@ -132,11 +139,19 @@ impl HealthAmmo {
     /// whether it changed.
     pub fn apply(&self, tree: &mut Tree, root: usize, before: &HealthAmmo) -> bool {
         // Spectating, the panel shows for the player watched (`HudSpecplayerRoot--visible`): its
-        // name and team; its numbers, which the game does not have, are left out.
+        // name, its team and its health where the server told it; its other numbers, which the
+        // game does not have, are left out.
         let spectating = (self.spectated.is_some() || self.bar) && !self.active;
+        let health = self.health_shown();
         let mut changed = class(tree, root, "HUD--HA--active", self.active || spectating);
         changed |= class(tree, root, "HUD--spectating-target", self.spectated.is_some());
         for p in tree.listeners(root, "hud-HA") {
+            changed |= tree.set_hidden(p, spectating && self.spectated.is_none());
+        }
+        for p in tree.listeners(root, "hud-HA-main-container") {
+            changed |= tree.set_hidden(p, health.is_none());
+        }
+        for p in tree.listeners(root, "hud-HA-armor").into_iter().chain(tree.find(root, "hud-WPN-main")) {
             changed |= tree.set_hidden(p, spectating);
         }
         if let Some(spec) = tree.find(root, "jsHudSpecplayer__Bg") {
@@ -146,7 +161,7 @@ impl HealthAmmo {
                     changed |= tree.set_hidden(p, true);
                 }
             }
-            let name = self.spectated.as_deref().unwrap_or("");
+            let name = self.spectated.as_ref().map_or("", |w| w.name.as_str());
             for (class_name, text) in [("HudSpecplayer__player-name", name), ("HudSpecplayer__player-clan", "")] {
                 for p in tree.listeners(spec, class_name) {
                     changed |= tree.set_literal(p, text);
@@ -155,7 +170,8 @@ impl HealthAmmo {
         }
         changed |= class(tree, root, "HUD--team--terrorist", self.team == Team::Terrorist);
         changed |= class(tree, root, "HUD--team--ct", self.team == Team::Ct);
-        let health_low = self.health as f32 <= 100.0 * LOW_SHARE;
+        let health = health.unwrap_or(self.health);
+        let health_low = health as f32 <= 100.0 * LOW_SHARE;
         changed |= class(tree, root, "HUD--health--low", health_low);
         changed |= class(tree, root, "hud-HA--critical", health_low);
         if let Some(main) = tree.find(root, "hud-HA-main") {
@@ -175,12 +191,12 @@ impl HealthAmmo {
         let clip_low = max_clip > 0 && clip as f32 <= max_clip as f32 * LOW_SHARE;
         changed |= class(tree, root, "HUD--ammo-clip--low", clip_low && icon.is_some());
         changed |= class(tree, root, "HUD--ammo-reserve--low", icon.is_some() && reserve < max_clip);
-        changed |= tree.set_var("health", self.health.max(0).to_string());
+        changed |= tree.set_var("health", health.max(0).to_string());
         changed |= tree.set_var("armor", self.armor.max(0).to_string());
         changed |= tree.set_var("ammo_clip", clip.max(0).to_string());
         changed |= tree.set_var("ammo_reserve", reserve.max(0).to_string());
         if let Some(bar) = tree.find(root, "HealthBar") {
-            changed |= tree.set_value(bar, self.health as f32 / 100.0);
+            changed |= tree.set_value(bar, health as f32 / 100.0);
             // The panel code marks the health bar (`.hud-HA-bar--health`) and colours it with
             // the HUD (CS2 draws it in the HUD colour, the layout leaves it white).
             changed |= class(tree, bar, "hud-HA-bar--health", true);
@@ -204,7 +220,10 @@ impl HealthAmmo {
         self.kill_effects(tree, root, before);
         // The events, from what changed.
         let mut events = Vec::new();
-        if self.active && before.active && self.health < before.health {
+        if self.same_player(before)
+            && let (Some(health), Some(was)) = (self.health_shown(), before.health_shown())
+            && health < was
+        {
             events.push("HUD--health--on-damage");
         }
         if self.weapon != before.weapon && self.weapon != 0 {
@@ -226,6 +245,23 @@ impl HealthAmmo {
             trigger(tree, root, event);
         }
         changed || !events.is_empty()
+    }
+
+    /// Both show the same player: the local one, or the one watched.
+    fn same_player(&self, other: &HealthAmmo) -> bool {
+        fn watched(s: &HealthAmmo) -> Option<&str> {
+            s.spectated.as_ref().map(|w| w.name.as_str())
+        }
+        self.active == other.active && watched(self) == watched(other)
+    }
+
+    /// The health the panel shows: the player's, or the one watched's where the server told it.
+    fn health_shown(&self) -> Option<i32> {
+        match &self.spectated {
+            _ if self.active => Some(self.health),
+            Some(watched) => watched.health,
+            None => (!self.bar).then_some(self.health),
+        }
     }
 
     /// The round's kill flags: one per kill up to five (each with its kind's pip), else the
@@ -265,7 +301,7 @@ impl HealthAmmo {
     /// both (`StopParticlesImmediately`).
     fn kill_effects(&self, tree: &mut Tree, root: usize, before: &HealthAmmo) {
         let (Some(streak_fx), Some(special_fx)) = (tree.find(root, "hud-HA__kills--fx"), tree.find(root, "hud-HA__Specialkills--fx")) else { return };
-        if self.spectated != before.spectated || self.active != before.active {
+        if !self.same_player(before) {
             tree.stop_particles(streak_fx);
             tree.stop_particles(special_fx);
             return;
@@ -307,10 +343,10 @@ fn special(kind: Kill) -> Option<&'static str> {
     }
 }
 
-/// The HUD's root (`CSGOHud`, panel 0): the team, and the HUD colour (`cl_hud_color`: 0 the
+/// The HUD's root (`CSGOHud`, panel 0): the team, the HUD colour (`cl_hud_color`: 0 the
 /// team's, as `.csgo-hud__color-0.HUD--team--ct .hud-colorize-wash` makes it; 1–11 the sheets'
-/// `color-hud-N`); whether it changed.
-pub fn hud_root(tree: &mut Tree, team: Team, color: u8) -> bool {
+/// `color-hud-N`), and whether the team or the class is being chosen; whether it changed.
+pub fn hud_root(tree: &mut Tree, team: Team, color: u8, choosing: bool) -> bool {
     let color = color.min(11);
     let mut changed = false;
     for n in 0..=11u8 {
@@ -318,6 +354,7 @@ pub fn hud_root(tree: &mut Tree, team: Team, color: u8) -> bool {
     }
     changed |= class(tree, 0, "HUD--team--ct", team == Team::Ct);
     changed |= class(tree, 0, "HUD--team--terrorist", team == Team::Terrorist);
+    changed |= class(tree, 0, "HUD--team-select-menu-is-open", choosing);
     changed
 }
 
@@ -552,10 +589,9 @@ fn fill_avatar(tree: &mut Tree, panel: usize, p: &CounterPlayer, econ: &crate::e
         changed |= switch_class(tree, icon, &["Avatar__Bot--CT", "Avatar__Bot--T"], p.bot.then_some(if p.ct { "Avatar__Bot--CT" } else { "Avatar__Bot--T" }));
     }
     if let (Some(visible), Some(invisible)) = (tree.find(panel, "Visible"), tree.find(panel, "Invisible")) {
-        for (id, on) in [("Skull", skull), ("Bot", p.bot), ("Dominated", false), ("Nemesis", false), ("C4", p.c4), ("DefuseKit", p.defuser), ("Sound", p.speaking)] {
-            if let Some(icon) = tree.find(panel, id) {
-                changed |= tree.reparent(icon, if on { visible } else { invisible }, None);
-            }
+        let icons = [("Skull", skull), ("Bot", p.bot), ("Dominated", false), ("Nemesis", false), ("C4", p.c4), ("DefuseKit", p.defuser), ("Sound", p.speaking)].map(|(id, on)| (tree.find(panel, id), on));
+        for (holder, shown) in [(visible, true), (invisible, false)] {
+            changed |= tree.place_last(holder, icons.iter().filter(|(_, on)| *on == shown).filter_map(|(icon, _)| *icon));
         }
     }
     let kills = usize::try_from(p.kills).ok().filter(|&k| k > 0).map(|k| KILL_CLASSES[k.min(KILL_CLASSES.len()) - 1]);
@@ -656,6 +692,34 @@ mod tests {
     }
 
     #[test]
+    fn a_watched_players_health_shows_where_it_is_told() {
+        let tree = |class: &str| panel("Panel", "", class, vec![]);
+        let health = vec![panel("ProgressBar", "HealthBar", "HUD--health--on-damage--listener", vec![]), tree("hud-HA-armor")];
+        let numbers = vec![panel("Panel", "", "hud-HA-main-container", health), panel("Panel", "hud-WPN-main", "", vec![])];
+        let root = panel("CSGOHudHealthAmmoCenter", "", "", vec![panel("Panel", "", "hud-HA", numbers)]);
+        let mut tree = Tree::new(&root, &[], Default::default());
+        let hidden = |tree: &Tree| ["hud-HA", "hud-HA-main-container", "hud-HA-armor"].map(|class| tree.panels[tree.listeners(0, class)[0]].hidden);
+        let alive = HealthAmmo { active: true, health: 100, armor: 100, ..HealthAmmo::default() };
+        alive.apply(&mut tree, 0, &HealthAmmo::default());
+        assert_eq!(hidden(&tree), [false; 3]);
+        // Watched, their health not told yet; then told; then hit.
+        let watching = |health| HealthAmmo { active: false, health: 0, spectated: Some(Watched { name: "Moe".into(), health }), ..HealthAmmo::default() };
+        let mut before = alive;
+        for (health, shown) in [(None, None), (Some(64), Some("64")), (Some(37), Some("37"))] {
+            let now = watching(health);
+            now.apply(&mut tree, 0, &before);
+            assert_eq!(hidden(&tree), [false, shown.is_none(), true]);
+            if let Some(shown) = shown {
+                assert_eq!(tree.vars.get("health").map(String::as_str), Some(shown));
+            }
+            before = now;
+        }
+        let bar = tree.find(0, "HealthBar").expect("bar");
+        assert_eq!(tree.panels[bar].value, 0.37);
+        assert!(tree.panels[bar].classes.iter().any(|c| c == "HUD--health--on-damage"), "the hit shakes it");
+    }
+
+    #[test]
     fn a_kill_starts_its_streak_and_kind_effects_and_another_player_stops_them() {
         let mut tree = health_ammo_tree();
         let (streak, special) = (tree.find(0, "hud-HA__kills--fx").expect("streak"), tree.find(0, "hud-HA__Specialkills--fx").expect("special"));
@@ -673,9 +737,24 @@ mod tests {
         seventh.apply(&mut tree, 0, &HealthAmmo { kills: vec![Kill::Slash; 6], ..before.clone() });
         assert_eq!(calls(&mut tree), [(streak, None), (special, None)]);
         // Dead and watching another: both stop, however the kills changed.
-        let watching = HealthAmmo { active: false, spectated: Some("Moe".into()), kills: vec![Kill::Default; 3], ..before.clone() };
+        let watching = HealthAmmo { active: false, spectated: Some(Watched { name: "Moe".into(), health: None }), kills: vec![Kill::Default; 3], ..before.clone() };
         watching.apply(&mut tree, 0, &before);
         assert_eq!(calls(&mut tree), [(streak, None), (special, None)]);
+    }
+
+    #[test]
+    fn an_avatars_overlays_move_only_as_they_change() {
+        let icons = ["Skull", "Bot", "Dominated", "Nemesis", "C4", "DefuseKit", "Sound"].map(|id| panel("Panel", id, "", vec![])).to_vec();
+        let mut tree = Tree::new(&panel("Panel", "", "", vec![panel("Panel", "Visible", "", vec![]), panel("Panel", "Invisible", "", icons)]), &[], Default::default());
+        let econ = crate::econ::Econ::default();
+        let shown = |tree: &Tree| tree.panels[tree.find(0, "Visible").expect("visible")].children.iter().filter_map(|&c| tree.panels[c].id.clone()).collect::<Vec<_>>();
+        let speaking = CounterPlayer { speaking: true, ..CounterPlayer::default() };
+        assert!(fill_avatar(&mut tree, 0, &speaking, &econ));
+        assert_eq!(shown(&tree), ["Sound"]);
+        let carrying = CounterPlayer { c4: true, ..speaking };
+        assert!(fill_avatar(&mut tree, 0, &carrying, &econ));
+        assert_eq!(shown(&tree), ["C4", "Sound"], "in CS2's order, whichever came first");
+        assert!(!fill_avatar(&mut tree, 0, &carrying, &econ), "nothing changed");
     }
 
     #[test]

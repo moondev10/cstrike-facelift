@@ -13,12 +13,18 @@ use cs2_panorama::css::PanelState;
 use cs2_panorama::layout::Node;
 use cs2_panorama::tree::{DROPDOWN_LABEL, Tree};
 use cs2_panorama::ui::Event;
+use gs_fs::FileSystem;
+
+use crate::crosshair_code::{self, Crosshair};
+use crate::spray::Spray;
 
 pub const LAYOUT: &str = "panorama/layout/settings/settings.vxml";
 const SLIDER: &str = "panorama/layout/settings/settings_slider.vxml";
 const KEY_BINDER: &str = "panorama/layout/settings/settings_keybinder.vxml";
 
-/// CS2's bound commands the game has, and the game's for them (`+left` strafes in CS2).
+/// CS2's bound commands the game has, and the game's for them (`+left` strafes in CS2; its
+/// inspect is on the flashlight's command, F's in both games, which with the layer on inspects
+/// the gun as `+lookatweapon` does).
 const BINDS: &[(&str, &str)] = &[
     ("+forward", "+forward"),
     ("+back", "+back"),
@@ -35,7 +41,8 @@ const BINDS: &[(&str, &str)] = &[
     ("invnext", "invnext"),
     ("lastinv", "lastinv"),
     ("drop", "drop"),
-    ("+lookatweapon", "+lookatweapon"),
+    ("+lookatweapon", "impulse 100"),
+    ("switchhands", "switchhands"),
     ("buymenu", "buy"),
     ("autobuy", "autobuy"),
     ("rebuy", "rebuy"),
@@ -55,6 +62,15 @@ const BINDS: &[(&str, &str)] = &[
     ("messagemode2", "messagemode2"),
     ("+voicerecord", "+voicerecord"),
 ];
+
+/// The bound commands (of the game's) that another does the same as: its keys are theirs too.
+const SAME: &[(&str, &str)] = &[("impulse 100", "+lookatweapon")];
+
+/// The keys bound to `command` and to what does the same, by the keys bound to a command.
+pub(crate) fn keys_of(command: &str, keys: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
+    let same = SAME.iter().filter(|(own, _)| *own == command).flat_map(|(_, same)| keys(same));
+    keys(command).into_iter().chain(same).collect()
+}
 
 /// The tabs: their radio button and layout.
 pub const TABS: [(&str, &str); 5] = [
@@ -78,6 +94,15 @@ pub fn tokens() -> Vec<&'static str> {
 
 /// The crosshair preview's backgrounds (`SettingsMenuShared.ChangeBackground`'s classes).
 const BACKDROPS: &[&str] = &["bkg-dust2", "bkg-nuke", "bkg-mirage", "bkg-ancient", "bkg-anubis", "bkg-cache", "bkg-inferno"];
+
+/// The variable of the music kit chosen (its name, `valve_cs2_01`; empty for none), a drop-down
+/// at the head of CS2's music section, its options filled by [`Settings::set_music_kits`]
+/// [not CS2's: its kit is the inventory's]; and the interface's sound its choice plays: the
+/// kit's preview.
+pub const MUSIC_KIT: &str = "cs2_music_kit";
+const MUSIC_SECTION: &str = "SettingsMusicSettings";
+const NO_KIT: &str = "#CS2Port_MusicKit_Off";
+const KIT_PREVIEW: &str = "Music.MVPPreview.";
 
 /// The video backend's row label (the original's video page's).
 pub const RENDERER_LABEL: &str = "#GameUI_Renderer";
@@ -112,8 +137,8 @@ struct VideoRows {
 const LEFT_OUT: &[&str] = &["SearchRadio", "PromotedSettingsRadio", "advanced_video", "AdvancedVideoSettingsRadio"];
 const LEFT_OUT_CLASSES: &[&str] = &["content-controls-actions-bar"];
 
-/// A section of the plugin's own switches (variables on at 1, off at 0) and choices in a tab,
-/// after one of CS2's sections, with a jump to it after that one's.
+/// A section of the plugin's own switches (variables on at 1, off at 0), choices and sliders in
+/// a tab, after one of CS2's sections, with a jump to it after that one's.
 #[derive(Debug)]
 pub struct Switches {
     /// The CS2 section (its panel's id) it follows, and its own panel's id.
@@ -126,6 +151,18 @@ pub struct Switches {
     pub rows: &'static [(&'static str, &'static str)],
     /// The variables picked from options, after the switches.
     pub choices: &'static [Choice],
+    /// The variables on sliders, after those.
+    pub sliders: &'static [Slider],
+}
+
+/// A variable on a slider: its label, its range and the decimals shown.
+#[derive(Debug)]
+pub struct Slider {
+    pub cvar: &'static str,
+    pub label: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub decimals: usize,
 }
 
 /// A variable picked from options: its label, and the options' text and value.
@@ -137,7 +174,7 @@ pub struct Choice {
 }
 
 /// The class of a [`Switches`]' note (kept, though no row).
-const NOTE: &str = "switches-note";
+pub(crate) const NOTE: &str = "switches-note";
 
 /// The id of tab `n`'s panel.
 fn tab_id(n: usize) -> String {
@@ -154,6 +191,10 @@ pub fn node(settings: Node, tabs: Vec<Node>, slider: &Node, key_binder: &Node, p
             tab.attrs.push(("id".to_owned(), tab_id(n)));
             content.children.push(tab);
         }
+    }
+    if let Some(list) = find(&mut root, MUSIC_SECTION).and_then(|s| s.children.iter_mut().find(|c| c.attr("class").is_some_and(|k| k.contains("top-bottom-flow")))) {
+        let row = crate::legacy::Row { section: MUSIC_SECTION, label: "#LoadoutSlot_MusicKit", kind: crate::legacy::Kind::Choice(MUSIC_KIT, &[(NO_KIT, "")]) };
+        list.children.splice(0..0, crate::legacy::nodes(&row));
     }
     // The original's options CS2's lack, at the end of their sections; the video backend
     // beside the display mode, which offers no borderless window.
@@ -173,6 +214,9 @@ pub fn node(settings: Node, tabs: Vec<Node>, slider: &Node, key_binder: &Node, p
         }
         for c in s.choices {
             rows.extend(crate::legacy::nodes(&crate::legacy::Row { section: s.id, label: c.label, kind: crate::legacy::Kind::Choice(c.cvar, c.options) }));
+        }
+        for v in s.sliders {
+            rows.extend(crate::legacy::nodes(&crate::legacy::Row { section: s.id, label: v.label, kind: crate::legacy::Kind::Slider(v.cvar, v.min, v.max, v.decimals) }));
         }
         let title = crate::legacy::node("Panel", &[("class", "SettingsSectionTitleContianer")], vec![crate::legacy::node("Label", &[("class", "SettingsSectionTitleLabel"), ("text", s.title)], Vec::new())]);
         let section = crate::legacy::node("Panel", &[("id", s.id), ("class", "SettingsBackground")], vec![title, crate::legacy::node("Panel", &[("class", "top-bottom-flow full-width")], rows)]);
@@ -258,7 +302,8 @@ fn walk(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
 
 /// A row's control.
 enum Control {
-    Slider { slider: usize, value: usize, min: f32, max: f32, invert: bool, percent: bool, precision: usize },
+    /// (`gain`: an `audiogain` one, whose place is the square root of the volume it sets.)
+    Slider { slider: usize, value: usize, min: f32, max: f32, invert: bool, percent: bool, gain: bool, precision: usize },
     Enum { dropdown: usize, values: Vec<String> },
     /// A key binding: the binder, its key's label and box, its cross; index in
     /// [`Settings::binds`].
@@ -294,14 +339,16 @@ pub struct Settings {
     /// Every section, and the jumps to them.
     sections: Vec<usize>,
     jumps: Vec<Jump>,
-    /// The variables its rows set.
+    /// The variables its rows set, and their values as last told.
     pub cvars: Vec<String>,
+    values: Vec<Option<String>>,
     /// The commands its bindings bind, and the keys bound to each.
     pub binds: Vec<String>,
     keys: Vec<Vec<String>>,
     /// The binding waiting for a key.
     waiting: Option<usize>,
     video: VideoRows,
+    spray: Spray,
     /// The crosshair preview and its tab's own; the preview's background and the one shown.
     preview: Option<usize>,
     xhair: Xhair,
@@ -363,8 +410,9 @@ struct Xhair {
 }
 
 impl Settings {
-    /// Settings as built in `doc` (under content panel `content`).
-    pub fn new(doc: &mut Document, content: usize) -> Settings {
+    /// Settings as built in `doc` (under content panel `content`); the original's files in `fs`,
+    /// CS2's names in `language`.
+    pub fn new(doc: &mut Document, content: usize, fs: Option<FileSystem>, language: &str) -> Settings {
         let tree = &mut doc.tree;
         for id in LEFT_OUT {
             if let Some(p) = tree.find(content, id) {
@@ -403,11 +451,13 @@ impl Settings {
         if let Some(apply) = video.apply {
             tree.panels[apply].attrs.retain(|(k, _)| k != "disabled");
         }
-        let video_rows = [video.resolution, video.display, video.renderer];
+        let spray = Spray::new(tree, content, fs, language);
+        // The rows filled here, of no variable of their own.
+        let video_rows = [video.resolution, video.display, video.renderer, spray.list()];
         let mut cvars: Vec<String> = Vec::new();
         let mut rows = Vec::new();
-        // Drop-downs of no variable (a key's binding) are left out, but the video tab's and the
-        // mouse's reversal.
+        // Drop-downs of no variable (a key's binding) are left out, but the video tab's, the
+        // spray's and the mouse's reversal.
         for i in 0..tree.panels.len() {
             if tree.panels[i].kind == "DropDown" && tree.attr(i, "convar").is_none() && is_under(tree, i, content) && !video_rows.contains(&Some(i)) {
                 let row = tree.panels[i].parent.unwrap_or(i);
@@ -453,7 +503,7 @@ impl Settings {
                     }
                     let num = |k: &str, d: f32| tree.attr(i, k).and_then(|v| v.parse().ok()).unwrap_or(d);
                     let percent = tree.attr(i, "percentage") == Some("true");
-                    Control::Slider { slider, value, min: num("min", 0.0), max: num("max", 1.0), invert: tree.attr(i, "invert") == Some("true"), percent, precision: num("displayprecision", 2.0) as usize }
+                    Control::Slider { slider, value, min: num("min", 0.0), max: num("max", 1.0), invert: tree.attr(i, "invert") == Some("true"), percent, gain: is_gain(&cvar, tree.attr(i, "audiogain")), precision: num("displayprecision", 2.0) as usize }
                 }
                 "DropDown" => {
                     let values = tree.panels[i].children.iter().filter_map(|&c| tree.attr(c, "value").map(str::to_owned)).collect();
@@ -492,7 +542,7 @@ impl Settings {
                 kept.extend(row_panels(tree, row));
             }
         }
-        for name in COLOR_CVARS.iter().flatten() {
+        for name in COLOR_CVARS.iter().flatten().chain(&Spray::CVARS).chain(&crosshair_code::CVARS) {
             cvar_index(&mut cvars, name);
         }
         for &s in &sections {
@@ -526,7 +576,7 @@ impl Settings {
             animate: true,
             params: None,
         };
-        let mut s = Settings { content, tabs, rows, sections, jumps, cvars, binds, keys, waiting: None, video, preview, xhair, backdrop, backdrop_at: 0, open: false };
+        let mut s = Settings { content, tabs, rows, sections, jumps, cvars, values: Vec::new(), binds, keys, waiting: None, video, spray, preview, xhair, backdrop, backdrop_at: 0, open: false };
         s.show_tab(doc, FIRST_TAB);
         s.set_values(doc, vec![None; s.cvars.len()]);
         s
@@ -568,8 +618,9 @@ impl Settings {
             }
             let Some(v) = value else { continue };
             match &row.control {
-                Control::Slider { slider, value, min, max, invert, percent, precision } => {
+                Control::Slider { slider, value, min, max, invert, percent, gain, precision } => {
                     let x: f32 = v.trim().parse().unwrap_or(*min);
+                    let x = if *gain { x.max(0.0).sqrt() } else { x };
                     let mut t = if max > min { (x - min) / (max - min) } else { 0.0 };
                     if *invert {
                         t = 1.0 - t;
@@ -598,6 +649,7 @@ impl Settings {
             }
         }
         self.crosshair_rows(doc, &values);
+        self.spray.set_values(doc, &|name| self.cvars.iter().position(|c| c == name).and_then(|k| values.get(k).cloned().flatten()));
         // Sections with no rows left go too, with their jumps (the video tab's own rows stay).
         let video: Vec<usize> = [self.video.resolution, self.video.display, self.video.renderer, self.preview].into_iter().flatten().filter_map(|d| ancestor_with_class(&doc.tree, d, "SettingsBackground")).collect();
         for &s in &self.sections {
@@ -608,7 +660,45 @@ impl Settings {
             let hidden = doc.tree.panels[j.section].hidden;
             doc.tree.set_hidden(j.button, hidden);
         }
+        self.values = values;
         doc.touch(self.content);
+    }
+
+    /// The music kits offered (each one's name and its name as shown), after none.
+    pub fn set_music_kits(&mut self, doc: &mut Document, kits: &[(String, String)]) {
+        let at = self.cvars.iter().position(|c| c == MUSIC_KIT);
+        let Some((d, options)) = self.rows.iter_mut().filter(|r| at.is_some() && r.cvar == at).find_map(|r| if let Control::Enum { dropdown, values } = &mut r.control { Some((*dropdown, values)) } else { None }) else { return };
+        // Texts that show as they are, but the first's.
+        let texts: Vec<String> = std::iter::once(NO_KIT.to_owned()).chain(kits.iter().map(|(_, shown)| shown.clone())).collect();
+        fill_options(doc, d, &texts);
+        if let Some(&none) = cs2_panorama::ui::options(&doc.tree, d).first() {
+            doc.tree.set_text(none, NO_KIT);
+        }
+        *options = std::iter::once(String::new()).chain(kits.iter().map(|(name, _)| name.clone())).collect();
+        let values = std::mem::take(&mut self.values);
+        self.set_values(doc, values);
+    }
+
+    /// The code of the crosshair as the game has it.
+    pub fn crosshair_code(&self) -> String {
+        Crosshair::from_cvars(&|name| self.value(name)?.trim().parse().ok()).encode()
+    }
+
+    /// The variables making the game's crosshair `crosshair`, with their values: those of its
+    /// variables the game has.
+    pub fn import(&self, crosshair: &Crosshair) -> Vec<(&'static str, String)> {
+        crosshair_code::CVARS.into_iter().zip(crosshair.values()).filter(|(name, _)| self.value(name).is_some()).collect()
+    }
+
+    /// Variable `name`'s value, when the game has it.
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(self.cvars.iter().position(|c| c == name)?)?.as_deref()
+    }
+
+    /// While they are open: the spray's row brought to the spray picked; its file when it was
+    /// picked just now, to be written.
+    pub fn refresh(&mut self, doc: &mut Document, pano: &mut cs2_panorama::Panorama) -> Option<Vec<u8>> {
+        if self.open { self.spray.refresh(doc, pano) } else { None }
     }
 
     /// The video setup: the modes, windows and backends offered, the running one shown; the
@@ -784,7 +874,7 @@ impl Settings {
             self.show_tab(doc, n);
             return true;
         }
-        if self.video_event(doc, e, out) {
+        if self.video_event(doc, e, out) || self.spray.event(e, out) {
             return true;
         }
         // The dynamic preview turned on or off, its label telling which.
@@ -842,27 +932,31 @@ impl Settings {
         for row in &self.rows {
             let Some(name) = row.cvar.map(|c| &self.cvars[c]) else { continue };
             match (&row.control, e) {
-                (Control::Slider { slider, value, min, max, invert, percent, precision }, Event::Slid(p, t) | Event::SlideEnded(p, t)) if p == *slider => {
+                (Control::Slider { slider, value, min, max, invert, percent, gain, precision }, Event::Slid(p, t) | Event::SlideEnded(p, t)) if p == *slider => {
                     let t = if *invert { 1.0 - t } else { t };
                     let x = min + t * (max - min);
                     doc.tree.set_literal(*value, &shown(x, *percent, *precision));
                     doc.touch(*value);
                     if matches!(e, Event::SlideEnded(..)) {
-                        out.push(set(name, &format!("{x:.prec$}", prec = (*precision).max(2))));
+                        out.push(if *gain { set(name, &format!("{:.4}", x * x)) } else { set(name, &format!("{x:.prec$}", prec = (*precision).max(2))) });
                     }
                     return true;
                 }
-                (Control::Slider { value, min, max, percent, .. }, Event::Submitted(p)) if p == *value => {
+                (Control::Slider { value, min, max, percent, gain, .. }, Event::Submitted(p)) if p == *value => {
                     let typed = doc.tree.panels[*value].text.clone().unwrap_or_default();
                     if let Ok(x) = typed.trim().trim_end_matches('%').parse::<f32>() {
                         let x = if *percent { x / 100.0 } else { x };
-                        out.push(set(name, &format!("{}", x.clamp(min.min(*max), max.max(*min)))));
+                        let x = x.clamp(min.min(*max), max.max(*min));
+                        out.push(set(name, &if *gain { format!("{:.4}", x * x) } else { x.to_string() }));
                     }
                     return true;
                 }
                 (Control::Enum { dropdown, values }, Event::Chose(p, k)) if p == *dropdown => {
                     if let Some(v) = values.get(k) {
                         out.push(set(name, v));
+                        if name == MUSIC_KIT && !v.is_empty() {
+                            doc.tree.sounds.push(format!("{KIT_PREVIEW}{v}"));
+                        }
                     }
                     return true;
                 }
@@ -906,13 +1000,20 @@ fn cvar_index(cvars: &mut Vec<String>, cvar: &str) -> usize {
     })
 }
 
+/// Slider of variable `cvar` sets a gain (CS2's `audiogain`: the variable is the square of the
+/// slider's place [INFERENCE: its defaults are squares of whole tenths and twentieths, 0.04,
+/// 0.16, 0.0225]); not the original's own `volume`, which its slider sets as it is.
+fn is_gain(cvar: &str, attr: Option<&str>) -> bool {
+    attr == Some("true") && cvar != "volume"
+}
+
 /// The console text setting variable `name` to `value`.
-fn set(name: &str, value: &str) -> String {
+pub(crate) fn set(name: &str, value: &str) -> String {
     format!("{name} \"{value}\"")
 }
 
 /// The panels a row takes: it, and the separator after it.
-fn row_panels(tree: &Tree, row: usize) -> Vec<usize> {
+pub(crate) fn row_panels(tree: &Tree, row: usize) -> Vec<usize> {
     let mut panels = vec![row];
     if let Some(parent) = tree.panels[row].parent {
         let siblings = &tree.panels[parent].children;

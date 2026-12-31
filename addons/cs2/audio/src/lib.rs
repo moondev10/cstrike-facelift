@@ -9,6 +9,7 @@
 //!   occlusion filter, the distance EQ), mixed into the stream;
 //! - [`vmix`]: CS2's mix graphs run as vmix runs them (the main graph: the reverb presets, the
 //!   deafening's filters, the final compressor);
+//! - [`music`]: a music kit's cues as the `csgo_music` stack plays them;
 //! - [`player`]: all of it together, CS2's sound events started by name and followed while
 //!   they play.
 
@@ -16,6 +17,7 @@ pub mod bank;
 pub mod ffi;
 pub mod mix;
 pub mod mixgroups;
+pub mod music;
 pub mod player;
 pub mod stack;
 pub mod vmix;

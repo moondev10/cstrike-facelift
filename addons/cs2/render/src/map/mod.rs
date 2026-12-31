@@ -10,6 +10,7 @@ pub mod cables;
 pub mod complex;
 mod cs2;
 mod decals;
+mod dlights;
 pub mod effects;
 pub mod environment;
 pub mod environment_blend;
@@ -22,18 +23,22 @@ pub mod vertexlit;
 pub mod water;
 pub mod wind;
 pub mod scene;
+mod styles;
 mod desc;
 mod resources;
 
 pub use self::cs2::{Baking, lighting_of};
 pub use self::decals::{Impact, Projected};
 pub use self::desc::*;
+pub use self::dlights::{DynamicLight, LightCurve};
 pub use self::resources::frame_post;
 use self::resources::*;
+pub use self::styles::{NO_STYLE, STYLES, Styled, StyledFace, Values, relit};
+use self::styles::{Relight, luminance};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use cs2_assets::texture::{Format, Mips};
@@ -87,6 +92,10 @@ struct InstanceRow {
     tint: [f32; 4],
     /// Its environment map ([`NO_ENV`]: its pixels blend those they are in).
     env: u32,
+    /// [`Placed::scroll`].
+    scroll: f32,
+    /// [`Placed::lift`].
+    lift: f32,
 }
 
 /// An instance's environment map when none is bound to it.
@@ -233,11 +242,36 @@ impl Pass {
 }
 
 struct GpuMaterial {
-    /// Its constants and textures; another's put in by [`Map::replace_material`].
+    /// Its constants and textures; another's put in by [`Replacer::replace`].
     group: RwLock<wgpu::BindGroup>,
     pass: Pass,
     /// Its shader's index in [`Gpu::programs`].
     program: usize,
+}
+
+/// What puts other materials into a map that is drawn, from any thread: making one, its textures'
+/// mips above all, takes tens of milliseconds. It keeps nothing of the map alive.
+#[derive(Clone)]
+pub struct Replacer(Weak<Gpu>);
+
+impl Replacer {
+    /// The map is gone.
+    pub fn over(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+
+    /// Material `index` drawn as `material` from now on: its constants and textures (read from
+    /// `vpk`); its shader and pass must stay the described one's, another's is refused.
+    pub fn replace(&self, queue: &wgpu::Queue, vpk: &Vpk, index: usize, material: &Material) {
+        let Some(gpu) = self.0.upgrade() else { return };
+        let Some(old) = gpu.materials.get(index) else { return };
+        let new = material_group(&mut Uploader::new(&gpu.device, queue, vpk), &gpu.layouts, &mut HashMap::new(), material);
+        if (new.pass, new.program) != (old.pass, old.program) {
+            log::warn!("CS2 map material {index}: another shader or pass refused");
+            return;
+        }
+        *old.group.write().unwrap_or_else(PoisonError::into_inner) = new.group.into_inner().unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// A map shader's pipelines: the frame's (opaque, blended, two-sided opaque, additive, mod2x,
@@ -254,12 +288,15 @@ struct Program {
 
 struct Gpu {
     device: wgpu::Device,
-    /// The frame's and each shader's material group's layouts ([`Map::replace_material`]).
+    /// The frame's and each shader's material group's layouts ([`Replacer::replace`]).
     layouts: Layouts,
     /// Each shader's pipelines ([`Shader::program`]).
     programs: Vec<Program>,
     frame: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
+    /// The engine's dynamic lights and its light curve ([`dlights`]).
+    dynamic: wgpu::Buffer,
+    curve: wgpu::Buffer,
     mirror: Mirror,
     /// The frame's post-processing constants ([`frame_post`]).
     post: shadows::FramePost,
@@ -327,6 +364,15 @@ pub struct Map {
     wind: RefCell<Option<wind::Wind>>,
     /// The light a model in the map is drawn in ([`Map::model_light`]).
     model_light: crate::models::Light,
+    /// The engine's dynamic lights from the next frame, as the shaders read them, and what
+    /// makes them so (`None`: a map with none; [`Map::set_dynamic_lights`]).
+    dynamic: RefCell<Vec<[f32; 4]>>,
+    curve: Option<LightCurve>,
+    /// The baked light the shaders read, what draws it under its light styles (`None`: it has
+    /// none but style 0), and what style 0's value makes of the rest.
+    irradiance: wgpu::TextureView,
+    relight: Option<Arc<Relight>>,
+    plain: std::cell::Cell<Plain>,
     /// CS2's projected decals placed in it ([`decals`]).
     decals: Arc<decals::Decals>,
     /// What its world particles read besides the frame's lights ([`Map::draw`]'s
@@ -403,6 +449,10 @@ struct FrameData {
     /// The moving instances' rows this frame, and every instance's opacity (0 hidden).
     moved: Vec<(u32, InstanceRow)>,
     opacity: Vec<f32>,
+    /// The materials the turning draws have this frame, and the instances placed alternate
+    /// ([`DrawCall::turns`]).
+    shown: Vec<usize>,
+    alternate: Vec<u32>,
     /// The lights lighting the view this frame, the atlas squares of those shadowing, and per
     /// square the draws standing in its light's box.
     lights: Vec<LightRow>,
@@ -415,6 +465,25 @@ struct FrameData {
     seen: Vec<u8>,
     /// The world particles' cull bits and barn lights this frame, into their buffers.
     particle_upload: ParticleUpload,
+    /// The engine's dynamic lights this frame ([`dlights::dynamic_rows`]), into theirs.
+    dynamic: Vec<[f32; 4]>,
+    /// What draws the baked light under changed light styles.
+    relight: Option<Arc<Relight>>,
+}
+
+/// What a GoldSrc map's light style 0 makes of the light that is not drawn anew under it.
+#[derive(Debug, Clone, Copy)]
+struct Plain {
+    /// The baked light's (`shading.wgsl`'s `Frame::counts`' w), 1 where [`Relight`] draws it.
+    baked: f32,
+    /// The light around where no probe volume reaches.
+    ambient: f32,
+    /// The fogs' colours, the light in the air between.
+    fog: f32,
+}
+
+impl Plain {
+    const NORMAL: Plain = Plain { baked: 1.0, ambient: 1.0, fog: 1.0 };
 }
 
 /// [`FrameData::particle_upload`]: the buffers and what goes into them.
@@ -434,6 +503,13 @@ const SEEN_CASCADE: u8 = 4;
 impl FrameData {
     fn opacity(&self, d: &DrawCall) -> f32 {
         self.opacity.get(d.instance as usize).copied().unwrap_or(0.0)
+    }
+
+    /// The material `d` is drawn with this frame.
+    fn shown(&self, d: &DrawCall) -> usize {
+        let Some(turns) = d.turns else { return d.material };
+        let turn = turns[usize::from(self.alternate.contains(&d.instance))];
+        self.shown.get(turn as usize).copied().unwrap_or(d.material)
     }
 
     /// The sky's light (`target`, made for the view the frame's group sets) drawn behind.
@@ -459,15 +535,16 @@ impl FrameData {
                 pass.set_bind_group(2, &gpu.shadows.group(), &[]);
                 bound = true;
             }
-            let m = &gpu.materials[d.material];
+            let shown = self.shown(d);
+            let m = &gpu.materials[shown];
             if program != Some((m.program, m.pass)) {
                 let Some(p) = gpu.programs.get(m.program) else { continue };
                 pass.set_pipeline(pipeline(p, m.pass));
                 program = Some((m.program, m.pass));
             }
-            if material != Some(d.material) {
+            if material != Some(shown) {
                 pass.set_bind_group(1, &*m.group.read().unwrap_or_else(PoisonError::into_inner), &[]);
-                material = Some(d.material);
+                material = Some(shown);
             }
             pass.draw_indexed(d.first_index..d.first_index + d.count, d.base_vertex, d.instance..d.instance + 1);
         }
@@ -625,6 +702,12 @@ impl Draw for MapDraw {
         if !up.barn.is_empty() {
             write(&up.barn_lights, 0, &up.barn);
         }
+        if !data.dynamic.is_empty() {
+            write(&data.gpu.dynamic, 0, bytemuck::cast_slice(&data.dynamic));
+        }
+        if let Some(relight) = &data.relight {
+            relight.upload(write);
+        }
         for (i, row) in &data.moved {
             write(&data.gpu.instances, u64::from(*i) * size_of::<InstanceRow>() as u64, bytemuck::bytes_of(row));
         }
@@ -636,6 +719,9 @@ impl Draw for MapDraw {
         }
         let data = &*self.data;
         let gpu = &data.gpu;
+        if let Some(relight) = &data.relight {
+            relight.record(encoder);
+        }
         // The draws in cast order ([`Gpu::cast_order`]): a run next to each other in the index
         // buffer, of one instance and base vertex, goes as one draw.
         let cast = |pass: &mut wgpu::RenderPass<'_>, draws: &mut dyn Iterator<Item = &DrawCall>| {
@@ -669,7 +755,7 @@ impl Draw for MapDraw {
                 gpu.shadows.cast_others(k, &mut pass);
             }
         }
-        {
+        if !data.tiles.is_empty() {
             let mut pass = gpu.shadows.atlas_pass(encoder, true);
             for (k, (tile, draws)) in data.tiles.iter().zip(&data.tile_draws).enumerate() {
                 if gpu.shadows.tile(&mut pass, tile, k, 0) {
@@ -786,7 +872,7 @@ impl Map {
     /// The map `desc` describes, drawn into `targets`; its resources (textures, the sky) read
     /// from `vpk`; the sun's shadows of the frame drawn into and read from `shadows`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, targets: Targets, vpk: &Vpk, desc: Desc, shadows: Arc<Shadows>) -> Self {
-        let mut uploader = Uploader { device, queue, vpk, textures: Textures::new(device), bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) };
+        let mut uploader = Uploader::new(device, queue, vpk);
         let layouts = Layouts::new(device);
         let mut samplers = HashMap::new();
         let materials: Vec<GpuMaterial> = desc.materials.iter().map(|m| material_group(&mut uploader, &layouts, &mut samplers, m)).collect();
@@ -798,7 +884,7 @@ impl Map {
         let caster = caster_pipeline(device, &shadows);
         let reflection = Targets { color: REFLECTION_COLOR, depth: REFLECTION_DEPTH, samples: 1 };
         let module = |label: &str, own: &str| {
-            let source = format!("{}{own}{}", shader!("map/shading.wgsl"), crate::shadows::receiver(2));
+            let source = format!("{}{}{own}{}", shader!("map/shading.wgsl"), shader!("map/curve.wgsl"), crate::shadows::receiver(2));
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
         };
         let shader = module("cs2 map", shader!("map/map.wgsl"));
@@ -883,7 +969,7 @@ impl Map {
             .iter()
             .map(|i| {
                 let rows = i.transform.transpose().to_cols_array_2d();
-                InstanceRow { rows: [rows[0], rows[1], rows[2]], tint: i.tint, env: i.env.unwrap_or(NO_ENV) }
+                InstanceRow { rows: [rows[0], rows[1], rows[2]], tint: i.tint, env: i.env.unwrap_or(NO_ENV), scroll: 0.0, lift: 0.0 }
             })
             .collect();
         log::info!("CS2 map: {} draws, {} materials, {} vertices, {} instances, {} water planes", draws.len(), materials.len(), desc.vertices.len(), instances.len(), mirror.planes.len());
@@ -895,6 +981,8 @@ impl Map {
             programs,
             frame: groups.main.1,
             frame_group: groups.main.0,
+            dynamic: groups.dynamic,
+            curve: groups.curve,
             mirror,
             post: frame_post(&desc.lighting.post),
             auto: desc.lighting.post.auto,
@@ -965,24 +1053,65 @@ impl Map {
             sun_scale: std::cell::Cell::new(1.0),
             wind: RefCell::new(desc.lighting.wind.map(wind::Wind::new)),
             model_light,
+            dynamic: RefCell::new(Vec::new()),
+            curve: None,
+            irradiance: groups.irradiance,
+            relight: None,
+            plain: std::cell::Cell::new(Plain::NORMAL),
             decals,
             particles,
         }
     }
 
-    /// Material `index` drawn as `material` from now on: its constants and textures (read from
-    /// `vpk`); its shader and pass must stay the described one's, another's is refused.
-    pub fn replace_material(&self, queue: &wgpu::Queue, vpk: &Vpk, index: usize, material: &Material) {
-        let gpu = &self.gpu;
-        let Some(old) = gpu.materials.get(index) else { return };
-        let device = &gpu.device;
-        let mut uploader = Uploader { device, queue, vpk, textures: Textures::new(device), bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) };
-        let new = material_group(&mut uploader, &gpu.layouts, &mut HashMap::new(), material);
-        if (new.pass, new.program) != (old.pass, old.program) {
-            log::warn!("CS2 map material {index}: another shader or pass refused");
-            return;
+    /// What the map's engine shows for the light summed on a luxel, which its dynamic lights are
+    /// added by.
+    pub fn set_light_curve(&mut self, queue: &wgpu::Queue, curve: LightCurve) {
+        queue.write_buffer(&self.gpu.curve, 0, bytemuck::bytes_of(&curve.constants()));
+        // (The white also without dynamic lights: the baked light brightens up to it.)
+        queue.write_buffer(&self.gpu.dynamic, 0, bytemuck::bytes_of(&curve.white.extend(0.0).to_array()));
+        self.curve = Some(curve);
+    }
+
+    /// The baked light (an [`ImageFormat::Rgba16Float`] image) split by its light styles, for
+    /// [`Map::set_light_styles`]; not needed where all of it is style 0's. Its [`LightCurve`]
+    /// set first.
+    pub fn set_styled(&mut self, queue: &wgpu::Queue, styled: &Styled) {
+        self.relight = self.curve.as_ref().map(|curve| Arc::new(Relight::new(&self.gpu.device, queue, self.irradiance.clone(), styled, curve)));
+    }
+
+    /// The light styles' values from the next frame on: the baked light under them, the sun, the
+    /// lights drawn per pixel, the light around and the fogs by style 0's. (The sky stays as it
+    /// is, as the engine's does; the fogs' colours, light in the map's air, do not [INFERENCE].)
+    pub fn set_light_styles(&self, values: &Values) {
+        // Past white from any level, for a value under none.
+        const WHITE: f32 = 1e6;
+        let Some(curve) = &self.curve else { return };
+        let value = values.levels[0];
+        let ambient = Vec3::from(self.frame.ambient.map(|row| row[3]));
+        let left = luminance(curve.under(ambient, value)) / luminance(ambient).max(1e-6);
+        let baked = match value {
+            _ if self.relight.is_some() => 1.0,
+            v if v < 0.0 => WHITE,
+            v if v > 1.0 => v,
+            _ => values.around,
+        };
+        self.plain.set(Plain { baked, ambient: left, fog: values.around });
+        if let Some(relight) = &self.relight {
+            relight.set(values);
         }
-        *old.group.write().unwrap_or_else(PoisonError::into_inner) = new.group.into_inner().unwrap_or_else(PoisonError::into_inner);
+        self.sun_scale.set(values.sun);
+        self.light_scales.borrow_mut().iter_mut().flatten().for_each(|s| *s = values.around);
+    }
+
+    /// The engine's dynamic lights from the next frame on (the first 32), once the map has its
+    /// [`LightCurve`].
+    pub fn set_dynamic_lights(&self, lights: &[DynamicLight]) {
+        *self.dynamic.borrow_mut() = self.curve.as_ref().map(|curve| dlights::dynamic_rows(lights, curve)).unwrap_or_default();
+    }
+
+    /// What puts other materials in while it is drawn, from any thread.
+    pub fn replacer(&self) -> Replacer {
+        Replacer(Arc::downgrade(&self.gpu))
     }
 
     /// The sky drawn behind the map from now on: CS2's sky material `material` (none without),
@@ -1049,9 +1178,7 @@ impl Map {
 
     /// Loads CS2's decal groups and their materials (from `vpk`) for [`Map::place_decal`].
     pub fn load_decals(&self, queue: &wgpu::Queue, vpk: &Vpk) {
-        let device = &self.gpu.device;
-        let mut uploader = Uploader { device, queue, vpk, textures: Textures::new(device), bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) };
-        self.decals.load(&mut uploader);
+        self.decals.load(&mut Uploader::new(&self.gpu.device, queue, vpk));
     }
 
     /// A decal of `impact`'s group placed where it says (CS2's client's placement); false
@@ -1063,8 +1190,7 @@ impl Map {
     /// The materials particles throw onto the map from the next frame on (till the next call):
     /// a material is read from `vpk` at its first use.
     pub fn project(&self, queue: &wgpu::Queue, vpk: &Vpk, list: &[Projected]) {
-        let device = &self.gpu.device;
-        self.decals.project(list, &mut || Uploader { device, queue, vpk, textures: Textures::new(device), bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) });
+        self.decals.project(list, &mut || Uploader::new(&self.gpu.device, queue, vpk));
     }
 
     /// Every decal placed gone.
@@ -1073,17 +1199,19 @@ impl Map {
     }
 
     /// The map seen by `camera`, its moving instances where `placed` puts them (the others of
-    /// them hidden).
-    pub fn draw(&self, camera: &Camera, placed: &[Placed]) -> Draws {
+    /// them hidden), the draws whose material changes ([`DrawCall::turns`]) with those of
+    /// `shown` (indices into the materials described).
+    pub fn draw(&self, camera: &Camera, placed: &[Placed], shown: Vec<usize>) -> Draws {
         let mut opacity: Vec<f32> = self.gpu.rows.iter().map(|(_, moving)| if *moving { 0.0 } else { 1.0 }).collect();
         let mut moved = Vec::new();
         for p in placed {
-            let Some((row, true)) = self.gpu.rows.get(p.instance as usize) else { continue };
+            let Some((row, _)) = self.gpu.rows.get(p.instance as usize) else { continue };
             let o = p.opacity.clamp(0.0, 1.0);
             opacity[p.instance as usize] = o;
             let rows = p.transform.transpose().to_cols_array_2d();
-            moved.push((p.instance, InstanceRow { rows: [rows[0], rows[1], rows[2]], tint: [row.tint[0], row.tint[1], row.tint[2], row.tint[3] * o], env: row.env }));
+            moved.push((p.instance, InstanceRow { rows: [rows[0], rows[1], rows[2]], tint: [row.tint[0], row.tint[1], row.tint[2], row.tint[3] * o], env: row.env, scroll: p.scroll, lift: p.lift }));
         }
+        let alternate = placed.iter().filter(|p| p.alternate).map(|p| p.instance).collect();
         // The water mirrored in: of the water planes drawn, the nearest within reach that the
         // eye is above (each where its instance is this frame).
         let row_of = |i: u32| moved.iter().rev().find(|(m, _)| *m == i).map(|(_, r)| *r).or_else(|| self.gpu.rows.get(i as usize).map(|(r, _)| *r));
@@ -1110,6 +1238,17 @@ impl Map {
         let up = at(0.0, 1.0, 0.0) - at(0.0, 0.0, 0.0);
         let up = (up - forward * up.dot(forward)).normalize_or_zero();
         let wind = self.wind.borrow_mut().as_mut().map_or(WIND, |w| w.at(camera.time as f32));
+        // (Their white, then two rows a light.)
+        let dynamic = self.dynamic.borrow().clone();
+        let view = [VIEW[0], VIEW[1], (dynamic.len() / 2) as f32, VIEW[3]];
+        let [u, v, volumes, _] = self.frame.counts;
+        let plain = self.plain.get();
+        let counts = [u, v, volumes, plain.baked];
+        let ambient = self.frame.ambient.map(|row| row.map(|c| c * plain.ambient));
+        // (The sky mirrored in water by its own brightness.)
+        let fog = fog_under(self.frame.fog, plain.fog);
+        let fog = [fog[0], fog[1], fog[2], [fog[3][0], fog[3][1], self.frame.fog[3][0], fog[3][3]]];
+        let gradient_fog = gradient_fog_under(self.frame.gradient_fog, plain.fog);
         let frame = FrameUniform {
             view_proj: camera.view_proj.to_cols_array_2d(),
             eye: eye(camera.eye),
@@ -1119,6 +1258,11 @@ impl Map {
             forward: forward.extend(0.0).to_array(),
             up: up.extend(0.0).to_array(),
             cables: [cable_pixel_radius(camera), 0.0, 0.0, 0.0],
+            counts,
+            ambient,
+            fog,
+            gradient_fog,
+            view,
             wind,
             sun_color: self.frame.sun_color.map(|c| c * self.sun_scale.get()),
             ..self.frame
@@ -1129,6 +1273,11 @@ impl Map {
             eye: eye(e),
             mirror: [h, 1.0, 0.0, 0.0],
             screen: [1.0 / REFLECTION.0 as f32, 1.0 / REFLECTION.1 as f32, 0.0, 0.0],
+            counts,
+            ambient,
+            fog,
+            gradient_fog,
+            view,
             wind,
             sun_color: self.frame.sun_color.map(|c| c * self.sun_scale.get()),
             ..self.frame
@@ -1148,6 +1297,9 @@ impl Map {
         });
         let cascades = self.sun.map_or_else(Cascades::off, |towards| Cascades::new(camera.view_proj, camera.eye, towards));
         let (lights, tiles, tile_draws, barn) = self.frame_lights(camera);
+        if !tiles.is_empty() {
+            self.gpu.shadows.make_atlas(&self.gpu.device);
+        }
         let water = self.gpu.has_water.then(|| {
             let refraction = self.gpu.shadows.refraction(&self.gpu.device, camera.size);
             let mut kept = self.water_view.borrow_mut();
@@ -1166,9 +1318,10 @@ impl Map {
         // The view's near and far planes, along its middle ray.
         let to_world = camera.view_proj.inverse();
         let (near, far) = ((to_world.project_point3(Vec3::ZERO) - camera.eye).length(), (to_world.project_point3(Vec3::Z) - camera.eye).length());
+        let particle_fog = crate::particle_scene::ViewFog { gradient: p.fog.gradient.map(|f| gradient_fog_under(f, plain.fog)), cube: p.fog.cube.map(|f| fog_under(f, plain.fog)) };
         let particles = Arc::new(crate::particle_scene::ParticleScene {
-            csgo: crate::particle_scene::csgo_constants(near, far, p.fog),
-            lighting: crate::particle_scene::lighting_constants(p.ambient, p.sun_color * self.sun_scale.get(), lights.len()),
+            csgo: crate::particle_scene::csgo_constants(near, far, particle_fog),
+            lighting: crate::particle_scene::lighting_constants(p.ambient.map(|row| row.map(|c| c * plain.ambient)), p.sun_color * self.sun_scale.get(), lights.len()),
             cull_bits: p.cull_bits.clone(),
             barn_lights: p.barn_lights.clone(),
             shadow_depth: self.gpu.shadows.atlas(),
@@ -1177,7 +1330,7 @@ impl Map {
             probes: p.probes.clone(),
         });
         let particle_upload = ParticleUpload { cull_bits: p.cull_bits.clone(), barn_lights: p.barn_lights.clone(), cull, barn };
-        let data = Arc::new(FrameData { gpu: Arc::clone(&self.gpu), frame, mirrored, cascades, sky, moved, opacity, lights, tiles, tile_draws, water, seen, particle_upload });
+        let data = Arc::new(FrameData { gpu: Arc::clone(&self.gpu), frame, mirrored, cascades, sky, moved, opacity, shown, alternate, lights, tiles, tile_draws, water, seen, particle_upload, dynamic, relight: self.relight.clone() });
         self.decals.frame(camera);
         Draws {
             opaque: Arc::new(MapDraw { data: Arc::clone(&data), layer: Layer::Opaque }),

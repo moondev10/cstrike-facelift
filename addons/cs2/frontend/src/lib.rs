@@ -12,6 +12,8 @@ mod inspect;
 mod intro;
 mod vanity;
 
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use cs_plugin::{GameMenu, Host, MenuScene};
@@ -25,12 +27,20 @@ use gs_draw::Screen;
 use gs_fs::PathId;
 use gs_render::Renderer;
 use winit::event::{ElementState, WindowEvent};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
 /// The loadout file in the game's config folder (the menu saves it): `cs2_loadout.txt`, or the
 /// one `CS2_LOADOUT` names (test runs, which leave the player's own alone).
 pub fn loadout_file() -> String {
     std::env::var("CS2_LOADOUT").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "cs2_loadout.txt".to_owned())
+}
+
+/// The StatTrak™ kills' file beside it: `cs2_stattrak.txt`; a test run's loadout has its own.
+pub fn counts_file() -> String {
+    match std::env::var("CS2_LOADOUT").ok().filter(|n| !n.is_empty()) {
+        Some(name) => format!("{}_stattrak.txt", name.trim_end_matches(".txt")),
+        None => "cs2_stattrak.txt".to_owned(),
+    }
 }
 
 /// `cl_skip_loading_screen` (on by default) and its label's token: on, the game starts at its
@@ -58,11 +68,13 @@ pub fn register(console: &mut Console) {
 pub struct Frontend {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// The loadout menu (F6), and its frames as last drawn.
+    /// The loadout menu, and its frames as last drawn.
     loadout: cs2_menu::Menu,
     loadout_frames: Frames,
-    /// Open or close the loadout menu at the next frame (as F6).
+    /// Open or close the loadout menu at the next frame.
     toggle_loadout: bool,
+    /// The loadout worn is one the menu showed as a slider moved and has not saved.
+    unsaved: bool,
     /// CS2's main and pause menu in place of GameUI's game menu, and its frames as last drawn.
     game: cs2_menu::game::GameMenu,
     game_frames: Frames,
@@ -71,6 +83,8 @@ pub struct Frontend {
     game_frame: bool,
     game_up: bool,
     game_dialog: bool,
+    /// It was the main menu's (no level, none loading), last frame.
+    main_menu: bool,
     /// CS2's intro movie over the main menu the game starts at, and whether the start was seen
     /// (the movie plays at it or never).
     intro: Option<intro::Intro>,
@@ -110,11 +124,13 @@ impl Frontend {
             loadout: cs2_menu::Menu::new(language),
             loadout_frames: Frames::new(host.device, host.queue, cs2_menu::ELEMENTS.len()),
             toggle_loadout: false,
-            game: cs2_menu::game::GameMenu::new(language, switches),
+            unsaved: false,
+            game: cs2_menu::game::GameMenu::new(language, switches, host.fs),
             game_frames: Frames::new(host.device, host.queue, cs2_menu::game::ELEMENTS.len()),
             game_frame: false,
             game_up: false,
             game_dialog: false,
+            main_menu: false,
             intro: None,
             intro_asked: false,
             vanity: None,
@@ -137,9 +153,28 @@ impl Frontend {
         self.dynamic_preview
     }
 
-    /// Opens or closes the loadout menu at the next frame (F6, `cs2_menu`).
+    /// A level is about to load: the scene behind the main menu and its agent are let go, some
+    /// hundreds of megabytes of video memory nothing shows of in a level; the main menu reads
+    /// them again as it comes back, in a second.
+    pub fn level(&mut self, host: &Host, layer: &mut Layer) {
+        self.let_scenes_go(host, layer);
+        self.vanity_pick = None;
+    }
+
+    fn let_scenes_go(&mut self, host: &Host, layer: &mut Layer) {
+        (self.vanity, self.inspect_scene) = (None, None);
+        layer.forget_menu_agent();
+        layer.shadows().let_atlas_go(host.device);
+    }
+
+    /// Opens or closes the loadout menu at the next frame (`cs2_menu`).
     pub fn toggle_loadout(&mut self) {
         self.toggle_loadout = true;
+    }
+
+    /// The main menu shows, the intro movie over.
+    pub fn main_menu(&self) -> bool {
+        self.game_up && self.main_menu && self.intro.is_none()
     }
 
     /// The loadout menu is open (it has the mouse).
@@ -188,7 +223,7 @@ impl Frontend {
         // loadout changes.
         if let Some(&(_, (team, weapon))) = self.vanity_pick.as_ref().filter(|_| self.scene) {
             let worn = &layer.loadout().teams[team.min(1)];
-            if self.picker.as_ref().is_none_or(|((t, w, l), _)| (*t, *w) != (team, weapon) || l != worn) {
+            if self.picker.as_ref().is_none_or(|((t, w, l), _)| (*t, *w) != (team, weapon) || !l.same_names(worn)) {
                 let worn = worn.clone();
                 let catalog = layer.catalog();
                 let picked = vanity::picker(catalog.as_deref(), &worn, team, weapon);
@@ -213,12 +248,22 @@ impl Frontend {
                 }
                 cs2_menu::game::Action::Loadout => self.toggle_loadout = true,
                 cs2_menu::game::Action::DynamicPreview(on) => self.dynamic_preview = on,
+                cs2_menu::game::Action::Crosshair(values) => host.command(&cs2_gamehud::crosshair::import(&values, size.1)),
+                cs2_menu::game::Action::Copy(text) => cs2_menu::set_clipboard(&text),
+                // The original's spray file: sent at the next connection, as the original's.
+                cs2_menu::game::Action::Spray(wad) => {
+                    let written = host.fs.write_path(cs2_menu::spray::TEMPDECAL, PathId::GameConfig).map_err(|e| e.to_string()).and_then(|path| replace(&path, &wad).map_err(|e| e.to_string()));
+                    if let Err(e) = written {
+                        log::warn!("{}: {e}", cs2_menu::spray::TEMPDECAL);
+                    }
+                }
             }
         }
         // CS2's loading screen in place of the loading dialog once drawn (not under the loadout).
         menu.loading_shown = self.game.loading_shown() && !self.loadout.is_open();
         self.game_frame = true;
         self.game_dialog = menu.dialog;
+        self.main_menu = main_menu;
     }
 
     /// The game menu as last drawn, the loadout menu opened from it in its place, and the
@@ -292,11 +337,12 @@ impl Frontend {
     }
 
     /// The window's `event`, `key` the key it presses as `bind` names it, `cursor` where it
-    /// leaves the pointer on the screen: taken by the intro movie while it plays (Enter, Space
-    /// or Escape ends it; the other keys go on to the game, the console's opening it over the
-    /// movie; nothing while a GameUI dialog is over it), by the loadout menu while it is open,
-    /// by the game menu while it shows with no GameUI dialog over it.
-    pub fn input(&mut self, event: &WindowEvent, key: Option<&str>, cursor: (i32, i32)) -> bool {
+    /// leaves the pointer on the screen, `modifiers` the modifier keys held: taken by the intro
+    /// movie while it plays (Enter, Space or Escape ends it; the other keys go on to the game,
+    /// the console's opening it over the movie; nothing while a GameUI dialog is over it), by
+    /// the loadout menu while it is open, by the game menu while it shows with no GameUI dialog
+    /// over it.
+    pub fn input(&mut self, event: &WindowEvent, key: Option<&str>, cursor: (i32, i32), modifiers: ModifiersState) -> bool {
         if let Some(movie) = self.intro.as_mut().filter(|m| m.playing())
             && !self.game_dialog
         {
@@ -311,10 +357,10 @@ impl Frontend {
                 _ => {}
             }
         }
-        if self.loadout.on_event(event, cursor) {
+        if self.loadout.on_event(event, cursor, modifiers) {
             return true;
         }
-        self.game_up && !self.game_dialog && self.game.on_event(event, key, cursor)
+        self.game_up && !self.game_dialog && self.game.on_event(event, key, cursor, modifiers)
     }
 
     /// The frame's end: the loadout menu's state (the game's loadout and team to it; a
@@ -322,6 +368,8 @@ impl Frontend {
     /// drawn in), and the scene's sound while the scene shows, which is what this gives.
     pub fn overlay(&mut self, host: &Host, layer: &mut Layer) -> Option<String> {
         self.game_up = std::mem::take(&mut self.game_frame);
+        self.game_frames.trim();
+        self.loadout_frames.trim();
         let sound = std::mem::take(&mut self.scene_drawn).then(|| self.vanity.as_ref().map(|v| v.sound.clone())).flatten();
         if std::mem::take(&mut self.toggle_loadout) {
             self.loadout.toggle();
@@ -330,14 +378,16 @@ impl Frontend {
         if self.loadout.opening() || self.loadout.is_open() {
             self.update_vanity_choice(host, layer);
         }
-        let worn = cs2_menu::Worn { catalog, loadout: layer.loadout(), team: layer.team(), vanity: &self.vanity_choice };
+        let worn = cs2_menu::Worn { catalog, loadout: layer.loadout(), counts: layer.counts(), team: layer.team(), vanity: &self.vanity_choice };
         for change in self.loadout.sync(worn, host.size) {
             match change {
                 cs2_menu::Change::Loadout(loadout) => {
-                    let file = loadout_file();
-                    if let Err(e) = host.fs.write(&file, PathId::GameConfig, loadout.to_text().as_bytes()) {
-                        log::warn!("{file}: {e}");
-                    }
+                    save(host, &loadout);
+                    self.unsaved = false;
+                    layer.set_loadout(*loadout);
+                }
+                cs2_menu::Change::Preview(loadout) => {
+                    self.unsaved = true;
                     layer.set_loadout(*loadout);
                 }
                 cs2_menu::Change::Inspect(Some((team, slot))) => self.inspect = inspect_of(host, layer, team, &slot, self.vanity_choice.team),
@@ -396,23 +446,53 @@ impl Frontend {
                         }
                     }
                 }
-                cs2_menu::Change::Scenery(map) => host.command(&format!("{} {map}", vanity::INSPECT_MAP.0)),
+                cs2_menu::Change::ResetCount(item, finish) => layer.reset_count(&item, finish.as_deref()),
+                cs2_menu::Change::Scenery(map) => host.command(&format!("{} {}", vanity::INSPECT_MAP.0, gs_common::token::quoted(&map))),
             }
         }
-        // The menu shut (F6): its popup with it.
+        // The menu shut: its popup with it, and a slider held is as let go.
         if !self.loadout.is_open() {
             self.inspect = None;
+            // (The scenes its popup showed in a level too.)
+            if !self.main_menu && (self.vanity.is_some() || self.inspect_scene.is_some()) {
+                self.let_scenes_go(host, layer);
+            }
+            if std::mem::take(&mut self.unsaved) {
+                save(host, layer.loadout());
+            }
         }
         sound
     }
 }
 
+/// The file at `path` made `data`, the old one there until the new one is whole on the disk
+/// (under a name of this process's own).
+fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let new = path.with_extension(format!("{}.new", std::process::id()));
+    let write = || {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&new, path)
+    };
+    write().inspect_err(|_| _ = std::fs::remove_file(&new))
+}
+
+/// `loadout` into its file.
+fn save(host: &Host, loadout: &cs2_items::Loadout) {
+    let file = loadout_file();
+    if let Err(e) = host.fs.write(&file, PathId::GameConfig, loadout.to_text().as_bytes()) {
+        log::warn!("{file}: {e}");
+    }
+}
+
 impl Frontend {
-    /// The main menu's agent as its settings choose it, made again as they or the loadout
-    /// change.
+    /// The main menu's agent as its settings choose it, made again as they or the loadout's
+    /// weapons' names change (not as a sticker is dragged).
     fn update_vanity_choice(&mut self, host: &Host, layer: &mut Layer) {
         let named = [vanity::TEAM, vanity::WEAPON[0], vanity::WEAPON[1]];
-        let stale = self.vanity_choice_of.as_ref().is_none_or(|(by, worn)| by.iter().zip(named).any(|(v, n)| v != host.cvars.string(n)) || worn != layer.loadout());
+        let stale = self.vanity_choice_of.as_ref().is_none_or(|(by, worn)| by.iter().zip(named).any(|(v, n)| v != host.cvars.string(n)) || worn.teams.iter().zip(&layer.loadout().teams).any(|(a, b)| !a.same_names(b)));
         if !stale {
             return;
         }

@@ -178,14 +178,17 @@ impl Match {
         self.round_over
     }
 
-    /// The rounds played; the last one's living counts filled with `living` (CT, T) when it
-    /// just ended.
-    pub(crate) fn rounds(&mut self, living: (u8, u8)) -> &[RoundResult] {
+    /// Fills the last round's living counts with `living` (CT, T) when it just ended.
+    pub(crate) fn count_living(&mut self, living: impl FnOnce() -> (u8, u8)) {
         if std::mem::take(&mut self.count_living)
             && let Some(last) = self.rounds.last_mut()
         {
-            last.alive = living;
+            last.alive = living();
         }
+    }
+
+    /// The rounds played.
+    pub(crate) fn rounds(&self) -> &[RoundResult] {
         &self.rounds
     }
 
@@ -231,10 +234,12 @@ mod tests {
     fn rounds_record_the_winner_how_and_the_living_at_the_end() {
         let mut m = Match::default();
         m.message("TextMsg", b"\x04#Target_Bombed\0");
-        assert_eq!(m.rounds((1, 3)), [RoundResult { winner: Some(Team::Terrorist), end: RoundEnd::Bomb, alive: (1, 3) }]);
-        assert_eq!(m.rounds((5, 5))[0].alive, (1, 3), "counted once, at the end");
+        m.count_living(|| (1, 3));
+        assert_eq!(m.rounds(), [RoundResult { winner: Some(Team::Terrorist), end: RoundEnd::Bomb, alive: (1, 3) }]);
+        m.count_living(|| (5, 5));
+        assert_eq!(m.rounds()[0].alive, (1, 3), "counted once, at the end");
         m.message("TextMsg", b"\x04#Round_Draw\0");
         m.message("TextMsg", b"\x04#Game_Commencing\0");
-        assert!(m.rounds((0, 0)).is_empty());
+        assert!(m.rounds().is_empty());
     }
 }

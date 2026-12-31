@@ -5,15 +5,17 @@
 //!    colour buffer's tonemap space, exposed, dithered, into R11G11B10; the auto exposure's
 //!    histogram counted alongside ([`crate::exposure`]).
 //! 2. "Downsample and BloomThreshold" (`sub_1811FD680`): the quarter-size bright light (and,
-//!    with the local contrast, the quarter-size light).
+//!    with the local contrast, the quarter-size light), what the effects draw into the bloom
+//!    alone ("Effects Bloom", [`Glow`]) added to it.
 //! 3. "Gaussian Bloom" (`CGaussianBloomBlurRenderer`, its first level skipped): four levels
 //!    blurred and combined, each weighted and tinted, into the bloom buffer; the same for the
 //!    local contrast's quarter-size light.
 //! 4. "PostProcessing" (`CCsgoPostProcessRenderer`): the bloom, local contrast, filmic curve,
 //!    screened bloom, colour correction, vignette, fade and gamma into the frame.
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::exposure::{Exposure, MIN_LOG, RANGE};
@@ -38,8 +40,8 @@ pub fn set_samples(samples: u32) {
 }
 
 /// The bloom's and local contrast's textures' fraction of the frame (`sub_1811FD680`'s 4,
-/// `CCsgoPostProcessRenderer`'s 4).
-const QUARTER: u32 = 4;
+/// `CCsgoPostProcessRenderer`'s 4), and the effects' bloom's (`sub_1811CD6F0`'s 4).
+pub const QUARTER: u32 = 4;
 /// The blur's levels: five, less the first `CGaussianBloomBlurRenderer` skips (its quarter-size
 /// source is its first level).
 const LEVELS: u32 = 4;
@@ -51,28 +53,48 @@ const DITHER: f32 = 4.0 / 255.0;
 const BLUE_NOISE: &str = "textures/dev/blue_noise_256.vtex";
 /// `r_fullscreen_gamma` (rendersystemvulkan's default).
 const FULLSCREEN_GAMMA: f32 = 2.2;
+/// The most light [`FORMAT`] holds.
+const BRIGHTEST: f32 = 65504.0;
 
-/// The light `post.wgsl` shows as each display level under `tonemap`
-/// ([`FramePost::tonemap`]), the auto exposure's `scale` and the fullscreen `gamma`: back through
-/// the gamma, the sRGB encoding, Hable's curve (`y (x (A x + B) + D F) = x (A x + C B) + D E`
-/// for `x`, the root that is no less than 0) and the exposure. The bloom, the local contrast,
-/// the colour correction and the vignette are the frame's own look and stay on top.
-pub fn display_levels(tonemap: &[[f32; 4]; 3], scale: f32, gamma: f32) -> [f32; 256] {
-    let [[bias, a, b, c], [d, e, f, white], [to_white, ..]] = *tonemap;
-    std::array::from_fn(|i| {
-        let shown = (i as f32 / 255.0).powf(1.0 / (gamma * 0.454_545_44));
-        let linear = if shown <= 0.040_45 { shown / 12.92 } else { ((shown + 0.055) / 1.055).powf(2.4) };
-        let y = linear / to_white + e / f;
-        let (qa, qb, qc) = (a * (y - 1.0), b * (y - c), d * (f * y - e));
-        let x = if qa.abs() < 1e-9 {
-            -qc / qb
-        } else {
-            let root = (qb * qb - 4.0 * qa * qc).max(0.0).sqrt();
-            ((-qb + root) / (2.0 * qa)).max((-qb - root) / (2.0 * qa))
-        };
-        let light = x.clamp(0.0, white) / 2.8 / (scale * bias);
-        if light.is_finite() { light } else { 0.0 }
-    })
+/// The light `post.wgsl` shows as each display level under a tonemap
+/// ([`FramePost::tonemap`]) and a fullscreen gamma: back through the gamma, the sRGB encoding
+/// and Hable's curve (`y (x (A x + B) + D F) = x (A x + C B) + D E` for `x`, the root that is no
+/// less than 0), and then through the frame's exposure ([`Levels::exposed`]). The bloom, the
+/// local contrast, the colour correction and the vignette are the frame's own look and stay on
+/// top.
+#[derive(Debug)]
+struct Levels {
+    tonemap: [[f32; 4]; 3],
+    light: [f32; 256],
+}
+
+impl Levels {
+    fn new(tonemap: [[f32; 4]; 3], gamma: f32) -> Levels {
+        let [[_, a, b, c], [d, e, f, white], [to_white, ..]] = tonemap;
+        let light = std::array::from_fn(|i| {
+            let shown = (i as f32 / 255.0).powf(1.0 / (gamma * 0.454_545_44));
+            let linear = if shown <= 0.040_45 { shown / 12.92 } else { ((shown + 0.055) / 1.055).powf(2.4) };
+            let y = linear / to_white + e / f;
+            let (qa, qb, qc) = (a * (y - 1.0), b * (y - c), d * (f * y - e));
+            let x = if qa.abs() < 1e-9 {
+                -qc / qb
+            } else {
+                let root = (qb * qb - 4.0 * qa * qc).max(0.0).sqrt();
+                ((-qb + root) / (2.0 * qa)).max((-qb - root) / (2.0 * qa))
+            };
+            x.clamp(0.0, white) / 2.8
+        });
+        Levels { tonemap, light }
+    }
+
+    /// The levels' light in a frame exposed by the tonemap's bias and the auto exposure's `scale`.
+    fn exposed(&self, scale: f32) -> [f32; 256] {
+        let exposure = scale * self.tonemap[0][0];
+        self.light.map(|light| {
+            let light = light / exposure;
+            if light.is_finite() { light } else { 0.0 }
+        })
+    }
 }
 
 /// The resolved light's and the bloom's format: CS2's R11G11B10 where the device renders it.
@@ -100,6 +122,34 @@ fn stored_format(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Te
 /// WGSL's name of a storage format the resolve stores in.
 fn storage_name(format: wgpu::TextureFormat) -> &'static str {
     if format == wgpu::TextureFormat::Rg11b10Ufloat { "rg11b10ufloat" } else { "rgba16float" }
+}
+
+/// What a frame's effects draw into its bloom alone (CS2's "EffectsBloom" layer,
+/// `sub_1811CD6F0`), into [`glow_targets`]: the glow of the shot of the gun in hand, which
+/// nothing stands before, and the world's.
+#[derive(Debug, Default)]
+pub struct Glow {
+    pub held: Option<Arc<dyn crate::Draw>>,
+    pub world: Option<Arc<dyn crate::Draw>>,
+}
+
+/// What [`Glow`] is drawn into: "QuarterResEffectsColor" against "QuarterResDepth", each a
+/// [`QUARTER`] of the frame's size.
+pub fn glow_targets(device: &wgpu::Device) -> crate::Targets {
+    crate::Targets { color: resolved_format(device), depth: crate::mboit::DEPTH, samples: 1 }
+}
+
+/// "QuarterResDepth"'s program (`sub_1811D1B10`): the frame's depth prepass brought to the
+/// glow's size, the farthest of what a texel stands for.
+struct GlowDepth {
+    depths: crate::mboit::Depths,
+    samplers: crate::vfx::Samplers,
+}
+
+impl std::fmt::Debug for GlowDepth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlowDepth").finish_non_exhaustive()
+    }
 }
 
 /// `post.wgsl`'s view constants.
@@ -201,13 +251,21 @@ struct Frame {
     quarter: (u32, u32),
     bright: wgpu::TextureView,
     unthresholded: wgpu::TextureView,
-    /// `g_tQuarterResEffectsColor` (black: nothing is drawn into it).
+    /// `g_tQuarterResEffectsColor`, the depth its draws are tested against, and whether there is
+    /// anything but black in it.
     effects: wgpu::TextureView,
+    effects_depth: wgpu::TextureView,
+    glowing: Cell<bool>,
     threshold_group: wgpu::BindGroup,
+    /// The blurred bright light, and whether there may be anything but black in it.
     bloom: wgpu::TextureView,
+    blooming: Cell<bool>,
     blurred: wgpu::TextureView,
     bloom_passes: Vec<BlurPass>,
     contrast_passes: Vec<BlurPass>,
+    /// What the blurs' constants were last written for: the levels' tints
+    /// ([`FramePost::tints`]), and whether the local contrast's were too.
+    blurs: Cell<Option<([[f32; 4]; 5], bool)>>,
 }
 
 #[derive(Debug)]
@@ -245,11 +303,19 @@ pub struct Post {
     /// The view's depth of field over the resolved light ([`Post::set_dof`]), and the frame's
     /// view ([`Post::prepare`]'s camera: its projection and eye).
     dof: Mutex<Dof>,
+    /// What shines into the next frame's bloom ([`Post::set_glow`]), and what it is hidden by
+    /// (`None`: it cannot be built, and nothing hides it).
+    glow: Mutex<Glow>,
+    glow_depth: Mutex<Option<GlowDepth>>,
     camera: Mutex<Option<(glam::Mat4, glam::Vec3)>>,
     exposure: Exposure,
     /// The auto exposure's scale this frame, once asked for ([`Post::display_levels`]): the
     /// resolve's too.
     scale: Mutex<Option<f32>>,
+    /// The last tonemap's display levels ([`Post::display_levels`]).
+    levels: Mutex<Option<Levels>>,
+    /// The scale stays as it is ([`Post::hold_exposure`]).
+    exposure_held: AtomicBool,
     /// The frame's passes before its own pass (the depth prepass, the AO proxies).
     passes: crate::aoproxy::Passes,
     /// This frame's water's view of the frame, when water is drawn: its light copied in the
@@ -302,6 +368,7 @@ const MAX_BLURS: u64 = 2 * (LEVELS as u64 * 4);
 impl Post {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, shadows: Arc<Shadows>) -> Post {
         let samples = samples();
+        let glow_depth = crate::mboit::Depths::new(device, &mut crate::vfx::Library::new(), samples, &[QUARTER]).map(|depths| GlowDepth { depths, samplers: Default::default() });
         let resolved_format = resolved_format(device);
         let stored_format = stored_format(device, resolved_format);
         let (source_type, load) = if samples > 1 { ("texture_multisampled_2d<f32>", "textureLoad(source, p, s)") } else { ("texture_2d<f32>", "textureLoad(source, p, 0)") };
@@ -457,9 +524,13 @@ impl Post {
             scope: Mutex::new(Scope::default()),
             flash: Mutex::new(Flash::default()),
             dof: Mutex::new(Dof::default()),
+            glow: Mutex::new(Glow::default()),
+            glow_depth: Mutex::new(glow_depth.map_err(|e| log::warn!("CS2 effects' bloom: {e}")).ok()),
             camera: Mutex::new(None),
             exposure: Exposure::new(device),
             scale: Mutex::new(None),
+            levels: Mutex::new(None),
+            exposure_held: AtomicBool::new(false),
             passes,
             refraction: Mutex::new(None),
             random: AtomicU32::new(0x9E37_79B9),
@@ -504,7 +575,7 @@ impl Post {
         let contrast = post.contrast[1][1] > 0.5;
         // This frame's constants: the auto exposure's scale from the averages read back so far
         // (the one the display levels' light was given by, where it was asked for).
-        let scale = self.scale.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| self.exposure.scale(auto));
+        let scale = self.scale.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| self.exposure.scale(auto, self.exposure_held.load(Ordering::Relaxed)));
         let (qw, qh) = (f.quarter.0 as f32, f.quarter.1 as f32);
         let noise = self.blue_noise.texture().width().max(1) as f32;
         let view = View {
@@ -527,12 +598,18 @@ impl Post {
         };
         self.queue.write_buffer(&self.constants, self.blur_stride * MAX_BLURS, bytemuck::bytes_of(&Constants { post, view }));
         let passes: Vec<&BlurPass> = f.bloom_passes.iter().chain(f.contrast_passes.iter().filter(|_| contrast)).collect();
-        for (k, pass) in passes.iter().enumerate() {
-            let blur = Blur { prev_tint: pass.prev.of(&post), curr_tint: pass.curr.of(&post), ..pass.blur };
-            self.queue.write_buffer(&self.constants, self.blur_stride * k as u64, bytemuck::bytes_of(&blur));
+        if f.blurs.replace(Some((post.tints, contrast))) != Some((post.tints, contrast)) {
+            for (k, pass) in passes.iter().enumerate() {
+                let blur = Blur { prev_tint: pass.prev.of(&post), curr_tint: pass.curr.of(&post), ..pass.blur };
+                self.queue.write_buffer(&self.constants, self.blur_stride * k as u64, bytemuck::bytes_of(&blur));
+            }
         }
-        // 1. The resolve and the histogram.
-        self.exposure.clear(encoder);
+        // 1. The resolve and the histogram (whose average nothing asks for where the exposure has
+        // one scale alone).
+        let adapts = auto.min != auto.max || auto.compensation > 0.0;
+        if adapts {
+            self.exposure.clear(encoder);
+        }
         let resolve_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cs2 resolve"),
             layout: &self.resolve_layout,
@@ -551,7 +628,9 @@ impl Post {
             pass.set_bind_group(1, &resolve_group, &[]);
             pass.dispatch_workgroups(size.0.div_ceil(16), size.1.div_ceil(16), 1);
         }
-        self.exposure.average(encoder, size);
+        if adapts {
+            self.exposure.average(encoder, size);
+        }
         // The view's depth of field over the resolved light: what follows reads the blurred.
         let blurred = {
             let mut dof = self.dof.lock().unwrap_or_else(PoisonError::into_inner);
@@ -577,8 +656,13 @@ impl Post {
                 ],
             })
         });
-        // 2. The quarter-size bright light (and light, for the local contrast).
-        {
+        // 2. The quarter-size bright light (and light, for the local contrast), with what the
+        // effects draw into it. (Over the engine's world no light of the frame's own is past the
+        // threshold: with nothing drawn into it either the bloom is black, and stays so.)
+        let glows = self.draw_glow(encoder, f);
+        let blooms = glows || BRIGHTEST * scale * post.threshold[1] + post.threshold[0] > 0.0;
+        let blurs = f.blooming.replace(blooms) || blooms || contrast;
+        if blurs {
             let targets: &[&wgpu::TextureView] = if contrast { &[&f.bright, &f.unthresholded] } else { &[&f.bright] };
             let mut pass = begin(encoder, "cs2 downsample and bloom threshold", targets, false);
             pass.set_pipeline(if contrast { &self.threshold_contrast } else { &self.threshold });
@@ -587,7 +671,7 @@ impl Post {
             pass.draw(0..3, 0..1);
         }
         // 3. The bloom's blur, and the local contrast's: one compute pass, a dispatch each.
-        if !passes.is_empty() {
+        if blurs && !passes.is_empty() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cs2 gaussian bloom"), timestamp_writes: None });
             for (k, p) in passes.iter().enumerate() {
                 pass.set_pipeline(&self.blur[p.kind as usize]);
@@ -655,6 +739,55 @@ impl Post {
         }
     }
 
+    /// Records what the effects draw into the frame's bloom, over black ("EffectsBloom"), hidden
+    /// by what the frame's depth holds; whether there is any.
+    fn draw_glow(&self, encoder: &mut wgpu::CommandEncoder, f: &Frame) -> bool {
+        let Glow { held, world } = std::mem::take(&mut *self.glow.lock().unwrap_or_else(PoisonError::into_inner));
+        if held.is_none() && world.is_none() {
+            // (What the last frame drew, away.)
+            if f.glowing.replace(false) {
+                drop(begin(encoder, "EffectsBloom", &[&f.effects], false));
+            }
+            return false;
+        }
+        f.glowing.set(true);
+        let mut hidden = false;
+        if world.is_some()
+            && let (Some(depth), Some(GlowDepth { depths, samplers })) = (self.passes.prepass(), self.glow_depth.lock().unwrap_or_else(PoisonError::into_inner).as_mut())
+        {
+            for groups in depths.bind(&self.device, samplers, &depth, [f.quarter]) {
+                depths.record(encoder, 0, &groups, &f.effects_depth, None);
+                hidden = true;
+            }
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("EffectsBloom"),
+            color_attachments: &[crate::mboit::attached(&f.effects, Some(wgpu::Color::BLACK))],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &f.effects_depth,
+                depth_ops: Some(wgpu::Operations { load: if hidden { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let (w, h) = (f.quarter.0 as f32, f.quarter.1 as f32);
+        // The gun in hand's at the near plane: before all the world.
+        for (draw, far) in [(world, 1.0), (held, 0.0)] {
+            if let Some(draw) = draw {
+                pass.set_viewport(0.0, 0.0, w, h, 0.0, far);
+                draw.draw(&mut pass);
+            }
+        }
+        true
+    }
+
+    /// What shines into the bloom of the next frame resolved alone.
+    pub fn set_glow(&self, glow: Glow) {
+        *self.glow.lock().unwrap_or_else(PoisonError::into_inner) = glow;
+    }
+
     /// The view's depth of field over the frames resolved from now on ([`crate::dof`]), or none.
     pub fn set_dof(&self, lens: Option<crate::dof::Lens>) {
         self.dof.lock().unwrap_or_else(PoisonError::into_inner).lens = lens;
@@ -676,6 +809,12 @@ impl Post {
         *self.grade.lock().unwrap_or_else(PoisonError::into_inner) = grade;
     }
 
+    /// Holds the auto exposure's scale as it is from now on, or lets it adapt again: a light the
+    /// player turns on to see by (the night vision's) would be adapted away.
+    pub fn hold_exposure(&self, held: bool) {
+        self.exposure_held.store(held, Ordering::Relaxed);
+    }
+
     /// The share of the frame's width and height the light is drawn at from now on (the
     /// player's render scale, a quarter to all of it); the resolve brings it to the frame's.
     pub fn set_render_scale(&self, scale: f32) {
@@ -689,14 +828,18 @@ impl Post {
     }
 
     /// The light this frame's post-processing shows as each display level (0, 1/255 … 1 of a
-    /// channel): its exposure, filmic curve and gamma undone ([`display_levels`]), for what is
+    /// channel): its exposure, filmic curve and gamma undone ([`Levels`]), for what is
     /// drawn into the frame in display colours (the engine's own draws) to come out as drawn.
     /// Asked after the frame's draws were uploaded (their constants are this frame's).
     pub fn display_levels(&self) -> [f32; 256] {
         let (post, auto, _) = self.shadows.post();
-        let scale = self.exposure.scale(auto);
+        let scale = self.exposure.scale(auto, self.exposure_held.load(Ordering::Relaxed));
         *self.scale.lock().unwrap_or_else(PoisonError::into_inner) = Some(scale);
-        display_levels(&post.tonemap, scale, FULLSCREEN_GAMMA)
+        let mut levels = self.levels.lock().unwrap_or_else(PoisonError::into_inner);
+        match levels.as_ref().filter(|l| l.tonemap == post.tonemap) {
+            Some(levels) => levels.exposed(scale),
+            None => levels.insert(Levels::new(post.tonemap, FULLSCREEN_GAMMA)).exposed(scale),
+        }
     }
 
     /// A frame's draw for a frame no map's post-processing volume reaches: CS2's
@@ -735,8 +878,9 @@ impl Post {
         let bright = quarter_texture(device, "cs2 quarter-size bright light", quarter, format, 1);
         let unthresholded = quarter_texture(device, "cs2 quarter-size light", quarter, format, 1);
         // `g_tQuarterResEffectsColor`: what the effects drawn at a quarter of the size add to the
-        // bright light (none drawn into it yet: black).
+        // bright light ([`Post::draw_glow`]).
         let effects = quarter_texture(device, "cs2 quarter-size effects", quarter, format, 1);
+        let effects_depth = crate::mboit::target(device, quarter, "cs2 quarter-size effects' depth", glow_targets(device).depth).create_view(&Default::default());
         let threshold_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cs2 bloom threshold"),
             layout: &self.threshold_layout,
@@ -748,7 +892,7 @@ impl Post {
         });
         let (bloom, bloom_passes) = self.blur_passes(&bright, quarter, "cs2 bloom");
         let (blurred, contrast_passes) = self.blur_passes(&unthresholded, quarter, "cs2 local contrast blur");
-        Frame { size, resolved, quarter, bright, unthresholded, effects, threshold_group, bloom, blurred, bloom_passes, contrast_passes }
+        Frame { size, resolved, quarter, bright, unthresholded, effects, effects_depth, glowing: Cell::new(false), threshold_group, bloom, blooming: Cell::new(true), blurred, bloom_passes, contrast_passes, blurs: Cell::new(None) }
     }
 
     /// `CGaussianBloomBlurRenderer`'s passes over `source` (`quarter` in size) into a new output
@@ -832,15 +976,15 @@ impl Post {
     }
 }
 
-/// A frame without a map: CS2's post-processing without a volume, and none of a map's sun
-/// cascades or per-pixel lights (else the last map frame's stay bound, cast from where the eye
-/// was then).
+/// A frame without a map: CS2's post-processing without a volume, but for the bloom of what the
+/// effects draw into it alone ([`Glow`]), and none of a map's sun cascades or per-pixel lights
+/// (else the last map frame's stay bound, cast from where the eye was then).
 #[derive(Debug)]
 struct NoVolume(Arc<Shadows>);
 
 impl crate::Draw for NoVolume {
     fn upload(&self, write: &mut dyn FnMut(&wgpu::Buffer, u64, &[u8])) {
-        self.0.set_post(&crate::map::frame_post(&crate::map::Post::default()), AutoExposure::default(), None);
+        self.0.set_post(&crate::map::frame_post(&crate::map::Post { bloom: crate::map::Bloom::OF_EFFECTS, ..Default::default() }), AutoExposure::default(), None);
         self.0.upload(&crate::shadows::Cascades::off(), write);
         self.0.upload_lights(&[], &[], write);
     }
@@ -917,12 +1061,22 @@ mod tests {
     }
 
     #[test]
+    fn over_the_engines_world_only_what_the_effects_draw_blooms_and_as_in_cs2s() {
+        let of = |bloom| crate::map::frame_post(&crate::map::Post { bloom, ..Default::default() });
+        let (engine, cs2) = (of(crate::map::Bloom::OF_EFFECTS), of(crate::map::Bloom::USUAL));
+        let past = |post: &FramePost, light: f32| light * post.threshold[1] + post.threshold[0] > 0.0;
+        assert!(!past(&engine, BRIGHTEST) && past(&cs2, 2.0), "no light of the frame's own is bright enough");
+        assert_eq!((engine.bloom, engine.tints), (cs2.bloom, cs2.tints), "the effects' glow is as strong");
+        assert_ne!(engine.tints[0], [0.0; 4], "and there is some");
+    }
+
+    #[test]
     fn the_display_levels_light_is_shown_as_those_levels() {
         // Hable's own constants to a white point of 11.2, half a stop of bias.
         let curve = |x: f32| (x * (x * 0.15 + 0.1 * 0.5) + 0.2 * 0.02) / (x * (x * 0.15 + 0.5) + 0.2 * 0.3) - 0.02 / 0.3;
         let tonemap = [[1.414, 0.15, 0.5, 0.1], [0.2, 0.02, 0.3, 11.2], [1.0 / curve(11.2), 0.0, 0.0, 0.0]];
         for (scale, gamma) in [(1.0, 2.2), (0.37, 2.2), (4.0, 2.4)] {
-            let levels = display_levels(&tonemap, scale, gamma);
+            let levels = Levels::new(tonemap, gamma).exposed(scale);
             assert_eq!(levels[0], 0.0, "black is no light");
             for (i, light) in levels.iter().enumerate() {
                 let back = shown(&tonemap, scale, gamma, *light) * 255.0;

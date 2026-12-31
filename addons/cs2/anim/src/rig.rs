@@ -51,6 +51,12 @@ impl Rig {
         Self { attach: body.bone(attach_bone), arms: body.clone(), weapon }
     }
 
+    /// A skeleton by itself (`body`, in the `arms`' place), holding nothing.
+    pub fn alone(body: Skeleton) -> Self {
+        let nothing = Skeleton { id: String::new(), bones: Vec::new(), parents: Vec::new(), reference: Vec::new(), secondary: Vec::new(), masks: Vec::new() };
+        Self { arms: body, weapon: nothing, attach: None }
+    }
+
     /// The skeleton a weapon's view model clips (`folder` under `animation/anims/viewmodel/`)
     /// move it by, which its clips for a character move it by too.
     pub fn weapon_skeleton(vpk: &Vpk, folder: &str) -> cs2_assets::Result<Skeleton> {
@@ -91,6 +97,11 @@ impl Rig {
         let arms = chain(&self.arms, &locals.arms, Mat4::IDENTITY);
         let base = self.attach.and_then(|a| arms.get(a)).copied().unwrap_or(Mat4::IDENTITY);
         Globals { weapon: chain(&self.weapon, &locals.weapon, base), arms }
+    }
+
+    /// Where the character's bone `i` is in the model: one bone's of [`Self::globals`].
+    pub fn position(&self, locals: &Locals, i: usize) -> Vec3 {
+        model_frame(&self.arms, &locals.arms, i).position
     }
 }
 
@@ -205,6 +216,29 @@ pub fn two_bone_ik(skeleton: &Skeleton, locals: &mut [Transform], effector: usiz
     locals[effector] = lower.local(end).transform();
     locals[mid] = upper.local(lower).transform();
     locals[top] = base.local(upper).transform();
+}
+
+/// `CNmChainLookatNode`'s: the chain of `shares.len()` bones down to `effector` turned so that the
+/// effector's `forward` axis (in its own space) looks at `target` (model space), `weight` of the
+/// way: from the chain's root down each bone takes its share of the turn still left
+/// [INFERENCE: how CS2 shares it is not decompiled].
+pub fn chain_lookat(skeleton: &Skeleton, locals: &mut [Transform], effector: usize, forward: Vec3, target: Vec3, shares: &[f32], weight: f32) {
+    let parent = |i: usize| skeleton.parents.get(i).copied().flatten();
+    if effector >= locals.len() {
+        return;
+    }
+    let mut chain: Vec<usize> = std::iter::successors(Some(effector), |&b| parent(b)).take(shares.len()).collect();
+    chain.reverse();
+    let mut left: f32 = shares.iter().sum();
+    for (&bone, &share) in chain.iter().zip(shares) {
+        let end = model_frame(skeleton, locals, effector);
+        let (Some(looks), Some(wanted), true) = ((end.rotation * forward).try_normalize(), (target - end.position).try_normalize(), left > 0.0) else { return };
+        let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(looks, wanted), (share / left).clamp(0.0, 1.0) * weight);
+        left -= share;
+        let base = parent(bone).map_or(Frame::IDENTITY, |p| model_frame(skeleton, locals, p));
+        let own = base.then(Frame::of(&locals[bone]));
+        locals[bone] = base.local(Frame { rotation: turn * own.rotation, ..own }).transform();
+    }
 }
 
 /// `CNmSnapWeaponTask` (client.dll `sub_180703B50`): the weapon's root bone (`wpn`) moved under
@@ -347,6 +381,29 @@ mod tests {
         let mut still = skel.reference.clone();
         two_bone_ik(&skel, &mut still, 3, 4, 0.0);
         assert!(model_frame(&skel, &still, 3).position.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-4));
+    }
+
+    #[test]
+    fn a_neck_turns_the_head_to_what_it_looks_at_each_bone_a_share() {
+        // Three bones up a neck, the head's forward along its own X.
+        let skel = skeleton(&[("root", None, Vec3::ZERO), ("low", Some(0), Vec3::Z * 5.0), ("high", Some(1), Vec3::Z * 2.0), ("head", Some(2), Vec3::Z * 2.0)]);
+        let target = Vec3::new(3.0, 40.0, 20.0);
+        let looks = |locals: &[Transform]| {
+            let head = model_frame(&skel, locals, 3);
+            (head.rotation * Vec3::X).dot((target - head.position).normalize())
+        };
+        let mut locals = skel.reference.clone();
+        chain_lookat(&skel, &mut locals, 3, Vec3::X, target, &[1.0 / 3.0; 3], 1.0);
+        assert!(looks(&locals) > 0.9999, "{}", looks(&locals));
+        let turned: Vec<f32> = locals.iter().zip(&skel.reference).map(|(a, b)| a.rotation.angle_between(b.rotation).to_degrees()).collect();
+        assert!(turned[0] < 0.1 && turned[1..].iter().all(|t| (15.0..45.0).contains(t)), "{turned:?}");
+        // Half of the way, and none of it.
+        let mut half = skel.reference.clone();
+        chain_lookat(&skel, &mut half, 3, Vec3::X, target, &[1.0 / 3.0; 3], 0.5);
+        assert!(looks(&half) > looks(&skel.reference) + 0.1 && looks(&half) < 0.99);
+        let mut still = skel.reference.clone();
+        chain_lookat(&skel, &mut still, 3, Vec3::X, target, &[1.0 / 3.0; 3], 0.0);
+        assert!(still.iter().zip(&skel.reference).all(|(a, b)| a.rotation.angle_between(b.rotation) < 1e-3));
     }
 
     #[test]

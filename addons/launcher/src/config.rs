@@ -3,8 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use texture_upscale::names::{CVAR, DEFAULT_RELIEF, RELIEF_CVAR};
-
 pub const FILE: &str = "cstrike-launcher.cfg";
 /// The game beside the launcher.
 pub const GAME: &str = "cstrike-game.exe";
@@ -12,6 +10,11 @@ pub const GAME: &str = "cstrike-game.exe";
 pub const LOG: &str = "cstrike-game.log";
 /// Below the Counter-Strike 2 folder: what tells it is one.
 const CS2_PACKAGE: &str = "game/csgo/pak01_dir.vpk";
+/// The Vulkan loader's variable naming the layers it leaves out, and its name for those other
+/// programs put into every Vulkan program by themselves (overlays, captures): one of them that
+/// fails (RivaTuner's) takes the game down at its start.
+const LAYERS_DISABLE: &str = "VK_LOADER_LAYERS_DISABLE";
+const OTHER_PROGRAMS: &str = "~implicit~";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -19,28 +22,36 @@ pub struct Config {
     pub half_life: String,
     /// The Counter-Strike 2 folder (`Counter-Strike Global Offensive`).
     pub cs2: String,
-    /// The CS2 layer: its models, HUD, menus and world.
-    pub cs2_look: bool,
-    /// The map's textures upscaled, and the relief the CS2 world takes from them.
-    pub upscale: bool,
-    pub relief: bool,
     /// Connect tickets from the running Steam client (`--steam_auth`); off, the game's own
     /// non-Steam ticket.
     pub steam_auth: bool,
+    /// Other programs' Vulkan layers kept out of the game ([`LAYERS_DISABLE`]).
+    pub no_layers: bool,
+    /// Plugins are being written: the game takes in every build by itself, those of the folder
+    /// they are built in too (none: only the plugins' own).
+    pub dev_plugins: bool,
+    pub dev_dir: String,
     /// More engine parameters (`-windowed -w 1920`), split at spaces.
     pub extra: String,
 }
 
 impl Config {
-    /// Where the games are found, both switches of the upscaler on, the CS2 look on where CS2 is.
+    /// Where the games are found, the rest as it comes.
     pub fn detected() -> Config {
         let half_life = gs_fs::default_base_dir().map(|p| shown(&p)).unwrap_or_default();
         // `game/csgo/pak01_dir.vpk` three folders below the game's; Steam's when `$CS2_DIR`
         // names none.
         let package = cs2_assets::install::main_package().or_else(cs2_assets::install::steam_main_package);
         let cs2 = package.and_then(|p| Some(shown(p.parent()?.parent()?.parent()?))).unwrap_or_default();
-        let cs2_look = cs2_found(&cs2);
-        Config { half_life, cs2, cs2_look, upscale: true, relief: true, steam_auth: false, extra: String::new() }
+        Config {
+            half_life,
+            cs2,
+            steam_auth: false,
+            no_layers: true,
+            dev_plugins: false,
+            dev_dir: String::new(),
+            extra: String::new(),
+        }
     }
 
     /// The saved settings over `defaults` (each key it has).
@@ -51,10 +62,10 @@ impl Config {
             match key.trim() {
                 "half_life" => c.half_life = value.trim().to_owned(),
                 "cs2" => c.cs2 = value.trim().to_owned(),
-                "cs2_look" => c.cs2_look = on,
-                "upscale" => c.upscale = on,
-                "relief" => c.relief = on,
                 "steam_auth" => c.steam_auth = on,
+                "no_layers" => c.no_layers = on,
+                "dev_plugins" => c.dev_plugins = on,
+                "dev_dir" => c.dev_dir = value.trim().to_owned(),
                 "extra" => c.extra = value.trim().to_owned(),
                 _ => {}
             }
@@ -65,23 +76,21 @@ impl Config {
     pub fn text(&self) -> String {
         let b = |v: bool| u8::from(v);
         format!(
-            "half_life={}\ncs2={}\ncs2_look={}\nupscale={}\nrelief={}\nsteam_auth={}\nextra={}\n",
+            "half_life={}\ncs2={}\nsteam_auth={}\nno_layers={}\ndev_plugins={}\ndev_dir={}\nextra={}\n",
             self.half_life,
             self.cs2,
-            b(self.cs2_look),
-            b(self.upscale),
-            b(self.relief),
             b(self.steam_auth),
+            b(self.no_layers),
+            b(self.dev_plugins),
+            self.dev_dir,
             self.extra
         )
     }
 
     /// The game's arguments: its Half-Life folder, the window (straight to `server` when
     /// given, as `nick` when one is given; Steam's tickets when asked and `steam` runs), and
-    /// after `--` the engine's parameters (the upscaler's cvars as `+` commands, which the
-    /// engine runs at start).
+    /// after `--` the engine's parameters.
     pub fn arguments(&self, server: Option<&str>, steam: bool, nick: Option<&str>) -> Vec<String> {
-        let relief = if self.relief { DEFAULT_RELIEF } else { "0" };
         let mut args = vec!["--basedir".to_owned(), self.half_life.clone(), "play".to_owned()];
         args.extend(server.map(str::to_owned));
         if let Some(nick) = nick {
@@ -90,17 +99,28 @@ impl Config {
         if self.steam_auth && steam {
             args.push("--steam_auth".to_owned());
         }
+        if self.dev_plugins {
+            args.push(if self.dev_dir.is_empty() { "--dev-plugins".to_owned() } else { format!("--dev-plugins={}", self.dev_dir) });
+        }
         args.push("--".to_owned());
-        args.extend([format!("+{CVAR}"), u8::from(self.upscale).to_string(), format!("+{RELIEF_CVAR}"), relief.to_owned()]);
         args.extend(self.extra.split_whitespace().map(str::to_owned));
         args
     }
 
-    /// The game's environment: the CS2 layer on or off, and where CS2 is.
+    /// The game's environment: where CS2 is; other programs' Vulkan layers left out, unless the
+    /// player's own environment says which are.
     pub fn environment(&self) -> Vec<(&'static str, String)> {
-        let mut env = vec![("CS2_MODELS", u8::from(self.cs2_look).to_string())];
-        if self.cs2_look && !self.cs2.is_empty() {
+        self.environment_over(std::env::var_os(LAYERS_DISABLE).is_some())
+    }
+
+    /// [`Config::environment`], `own_layers`: [`LAYERS_DISABLE`] is set already.
+    fn environment_over(&self, own_layers: bool) -> Vec<(&'static str, String)> {
+        let mut env = Vec::new();
+        if !self.cs2.is_empty() {
             env.push(("CS2_DIR", self.cs2.clone()));
+        }
+        if self.no_layers && !own_layers {
+            env.push((LAYERS_DISABLE, OTHER_PROGRAMS.to_owned()));
         }
         env
     }
@@ -153,27 +173,38 @@ mod tests {
     use super::*;
 
     fn config() -> Config {
-        Config { half_life: "Z:/Half-Life".into(), cs2: "Z:/CS2".into(), cs2_look: true, upscale: false, relief: true, steam_auth: true, extra: "-windowed  -w 1600".into() }
+        Config { half_life: "Z:/Half-Life".into(), cs2: "Z:/CS2".into(), steam_auth: true, no_layers: false, dev_plugins: true, dev_dir: "Z:/frags/target/release".into(), extra: "-windowed  -w 1600".into() }
     }
 
     #[test]
     fn what_is_saved_comes_back_and_a_missing_key_keeps_its_default() {
         let c = config();
-        let other = Config { half_life: String::new(), cs2: String::new(), cs2_look: false, upscale: true, relief: false, steam_auth: false, extra: String::new() };
+        let other = Config { half_life: String::new(), cs2: String::new(), steam_auth: false, no_layers: true, dev_plugins: false, dev_dir: String::new(), extra: String::new() };
         assert_eq!(Config::parse(&c.text(), other), c);
-        let partial = Config::parse("upscale=1\nunknown=x\n", c.clone());
-        assert_eq!(partial, Config { upscale: true, ..c });
+        let partial = Config::parse("no_layers=1\nunknown=x\n", c.clone());
+        assert_eq!(partial, Config { no_layers: true, ..c });
     }
 
     #[test]
-    fn the_folder_goes_before_the_subcommand_and_the_cvars_after_the_separator() {
-        let args = config().arguments(None, false, None);
-        let want: Vec<&str> = ["--basedir", "Z:/Half-Life", "play", "--", "+upscale", "0", "+upscale_relief", "deepbump256.onnx", "-windowed", "-w", "1600"].into();
-        assert_eq!(args, want, "no Steam tickets without Steam running");
-        assert_eq!(config().arguments(Some("203.0.113.5:27015"), true, Some("Gordon Freeman"))[..8], ["--basedir", "Z:/Half-Life", "play", "203.0.113.5:27015", "--nick", "Gordon Freeman", "--steam_auth", "--"]);
+    fn the_folder_goes_before_the_subcommand_and_the_parameters_after_the_separator() {
+        let args = Config { dev_plugins: false, ..config() }.arguments(None, false, None);
+        assert_eq!(args, ["--basedir", "Z:/Half-Life", "play", "--", "-windowed", "-w", "1600"], "no Steam tickets without Steam running");
+        let joined = config().arguments(Some("203.0.113.5:27015"), true, Some("Gordon Freeman"));
+        assert_eq!(joined, ["--basedir", "Z:/Half-Life", "play", "203.0.113.5:27015", "--nick", "Gordon Freeman", "--steam_auth", "--dev-plugins=Z:/frags/target/release", "--", "-windowed", "-w", "1600"]);
         assert!(!Config { steam_auth: false, ..config() }.arguments(None, true, None).contains(&"--steam_auth".to_owned()));
-        let env = Config { cs2_look: false, ..config() }.environment();
-        assert_eq!(env, [("CS2_MODELS", "0".to_owned())], "no CS2 folder without the CS2 look");
+        assert!(Config { dev_dir: String::new(), ..config() }.arguments(None, false, None).contains(&"--dev-plugins".to_owned()));
+        let env = Config { cs2: String::new(), no_layers: false, ..config() }.environment();
+        assert_eq!(env, [], "no CS2 folder without one");
+    }
+
+    #[test]
+    fn other_programs_vulkan_layers_stay_out_unless_switched_off_or_the_player_named_theirs() {
+        let named = |c: &Config, own| c.environment_over(own).into_iter().find(|(k, _)| *k == "VK_LOADER_LAYERS_DISABLE").map(|(_, v)| v);
+        // A launcher updated: its saved settings lack the switch.
+        let c = Config::parse("steam_auth=1\n", Config::detected());
+        assert_eq!(named(&c, false).as_deref(), Some("~implicit~"), "by default");
+        assert_eq!(named(&c, true), None, "the player's own value is left alone");
+        assert_eq!(named(&Config::parse("no_layers=0\n", c), false), None, "switched off");
     }
 
     #[test]

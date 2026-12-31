@@ -8,8 +8,10 @@ publish.workspace = true
 
 [dependencies]
 cs2-assets.workspace = true
+cs2-items.workspace = true
 cs2-panorama.workspace = true
 log.workspace = true
+wgpu.workspace = true
 # The radar's map.
 tiny-skia.workspace = true
 # hudshot's output, and the original's overviews (8-bit BMPs) it puts under the radar.

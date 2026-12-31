@@ -20,6 +20,10 @@ use crate::vmix::{Context, Instance};
 pub const BLOCK: usize = 256;
 /// The ramp of a cut voice (vmix ramps a voice it stops).
 pub const CUT_FADE: f32 = 0.01;
+/// The bit of a music piece's id ([`crate::music`]), and how long everything stopping takes the
+/// music to fade.
+pub(crate) const MUSIC: u64 = 1 << 63;
+const MUSIC_FADE: f32 = 1.0;
 /// A voice whose file is not loaded after this long is dropped.
 const LOAD_WAIT: f32 = 0.5;
 
@@ -109,27 +113,59 @@ struct Voice {
     done: bool,
 }
 
-/// The voices, which the main thread sets and the device's thread plays.
+impl Voice {
+    /// Fades out over `secs`, unless it already fades.
+    fn stop(&mut self, secs: f32, rate: f32) {
+        self.stop.get_or_insert(1.0 / (secs * rate));
+    }
+}
+
+/// Each voice's own of a frame's `params` and `stops`.
+fn tell(voices: &mut [Voice], params: &[(u64, Params)], stops: &[(u64, f32)], rate: f32) {
+    for v in voices {
+        if let Some(&(_, p)) = params.iter().find(|(id, _)| *id == v.id) {
+            v.params = p;
+        }
+        if let Some(&(_, secs)) = stops.iter().find(|(id, _)| *id == v.id) {
+            v.stop(secs.max(CUT_FADE), rate);
+        }
+    }
+}
+
+/// Every voice cut; the music fades.
+fn cut(voices: &mut [Voice], rate: f32) {
+    for v in voices {
+        v.stop(if v.id & MUSIC != 0 { MUSIC_FADE } else { CUT_FADE }, rate);
+    }
+}
+
+/// What the main thread tells the device's between two blocks, and is told by it. The voices are
+/// the mixer's own: neither thread waits while the other works on one.
 #[derive(Default)]
 struct State {
-    voices: Vec<Voice>,
+    /// The voices started, with what they were told since.
+    started: Vec<Voice>,
+    /// For the voices the mixer has: the last frame's parameters, the stops, and whether all were
+    /// cut after those.
+    params: Vec<(u64, Params)>,
+    stops: Vec<(u64, f32)>,
+    cut: bool,
     /// Voices played out or dropped since the main thread last looked.
     finished: Vec<u64>,
     settings: Option<Settings>,
     /// Transient inputs of the main graph to fire at the next block.
     triggers: Vec<&'static str>,
-    /// Steam Audio once loaded, and whether its HRTF renders (else a panner).
+    /// Steam Audio and the main graph once loaded, for the device's thread to take.
     steam: Option<Arc<SteamAudio>>,
-    voice_graph: Option<Arc<VoiceGraph>>,
-    /// The main graph, for the device's thread to take.
     graph: Option<MainGraph>,
 }
 
 /// The main thread's handle on the voices.
-#[derive(Clone)]
 pub struct Voices {
     state: Arc<Mutex<State>>,
     rate: u32,
+    /// The voice graph's filters, once loaded.
+    graph: Option<VoiceGraph>,
 }
 
 /// The frame's mix settings.
@@ -156,10 +192,9 @@ impl Voices {
     }
 
     /// The voice graph's filters and the main graph, once loaded.
-    pub fn set_graphs(&self, voice: VoiceGraph, main: Option<MainGraph>) {
-        let mut st = self.state();
-        st.voice_graph = Some(Arc::new(voice));
-        st.graph = main;
+    pub fn set_graphs(&mut self, voice: VoiceGraph, main: Option<MainGraph>) {
+        self.graph = Some(voice);
+        self.state().graph = main;
     }
 
     /// Fires the main graph's transient input `name` (`control.deafen…`) at the next block.
@@ -170,39 +205,33 @@ impl Voices {
     /// Starts a voice of `slot`'s file after `delay` seconds.
     pub fn start(&self, id: u64, slot: Arc<Slot>, params: Params, delay: f32) {
         let rate = self.rate as f32;
-        let mut st = self.state();
-        let Some(graph) = st.voice_graph.clone() else { return };
+        let Some(graph) = &self.graph else { return };
         let lowpass = Chain::new(&Desc { cutoff: params.occlusion.0, ..graph.occlusion }, rate, 2);
         let delay = (delay.max(0.0) * rate) as usize;
         let voice = Voice { id, slot, params, delay, waited: 0, pos: 0.0, sends: None, stop: None, fade: 1.0, binaural: None, eq: Chain::of(graph.eq.clone(), 2), lowpass, occlusion: graph.occlusion, cutoff: params.occlusion.0, done: false };
-        st.voices.push(voice);
+        self.state().started.push(voice);
     }
 
-    /// The frame's parameters of the voices, `stops` faded out over their seconds (at least a
-    /// cut's ramp), and the settings; the voices finished since the last call.
+    /// The frame's parameters of every voice that plays, `stops` faded out over their seconds (at
+    /// least a cut's ramp), and the settings; the voices finished since the last call.
     pub fn update(&self, params: &[(u64, Params)], stops: &[(u64, f32)], settings: Settings) -> Vec<u64> {
-        let rate = self.rate as f32;
         let mut st = self.state();
-        for v in &mut st.voices {
-            if let Some(&(_, p)) = params.iter().find(|(id, _)| *id == v.id) {
-                v.params = p;
-            }
-            if v.stop.is_none()
-                && let Some(&(_, secs)) = stops.iter().find(|(id, _)| *id == v.id)
-            {
-                v.stop = Some(1.0 / (secs.max(CUT_FADE) * rate));
-            }
+        tell(&mut st.started, params, stops, self.rate as f32);
+        st.params.clear();
+        st.params.extend_from_slice(params);
+        // (After a cut nothing the mixer has is left to stop.)
+        if !st.cut {
+            st.stops.extend_from_slice(stops);
         }
         st.settings = Some(settings);
         std::mem::take(&mut st.finished)
     }
 
-    /// Cuts every voice.
+    /// Cuts every voice; the music fades.
     pub fn stop_all(&self) {
-        let step = 1.0 / (CUT_FADE * self.rate as f32);
-        for v in &mut self.state().voices {
-            v.stop.get_or_insert(step);
-        }
+        let mut st = self.state();
+        cut(&mut st.started, self.rate as f32);
+        st.cut = true;
     }
 }
 
@@ -210,7 +239,16 @@ impl Voices {
 pub struct Mixer {
     state: Arc<Mutex<State>>,
     rate: u32,
-    /// Effects of finished voices, reset, for the next ones.
+    /// The voices playing, in the order they started.
+    voices: Vec<Voice>,
+    /// [`State`]'s lists as taken for a block, empty between two (and handed back so, with their
+    /// room).
+    started: Vec<Voice>,
+    params: Vec<(u64, Params)>,
+    stops: Vec<(u64, f32)>,
+    triggers: Vec<&'static str>,
+    /// Steam Audio, and effects of finished voices, reset, for the next ones.
+    steam: Option<Arc<SteamAudio>>,
     pool: Vec<Binaural>,
     graph: Option<MainGraph>,
     ceiling: Ceiling,
@@ -231,6 +269,12 @@ pub fn mixer(rate: u32) -> (Voices, Mixer) {
     let mixer = Mixer {
         state: Arc::clone(&state),
         rate,
+        voices: Vec::new(),
+        started: Vec::new(),
+        params: Vec::new(),
+        stops: Vec::new(),
+        triggers: Vec::new(),
+        steam: None,
         pool: Vec::new(),
         graph: None,
         ceiling: Ceiling::new(rate as f32),
@@ -241,7 +285,7 @@ pub fn mixer(rate: u32) -> (Voices, Mixer) {
         mono: vec![0.0; BLOCK],
         wet: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
     };
-    (Voices { state, rate }, mixer)
+    (Voices { state, rate, graph: None }, mixer)
 }
 
 /// Channel `c` of `pcm` at frame `i`: 0 outside it, a looped sound wrapping to its loop start.
@@ -274,6 +318,37 @@ fn pan(x: f32) -> [f32; 2] {
 }
 
 impl Mixer {
+    /// What the main thread told since the last block, all of it at once: the voices it started
+    /// and what they and the others were told, the graphs loaded, the triggers (which wait while
+    /// paused); the settings.
+    fn listen(&mut self) -> Settings {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::swap(&mut self.started, &mut st.started);
+        std::mem::swap(&mut self.params, &mut st.params);
+        std::mem::swap(&mut self.stops, &mut st.stops);
+        let all = std::mem::take(&mut st.cut);
+        if let Some(s) = st.steam.take() {
+            self.steam = Some(s);
+        }
+        if let Some(g) = st.graph.take() {
+            self.graph = Some(g);
+        }
+        let settings = st.settings.unwrap_or(Settings { master: 1.0, paused: false, hrtf: true, room: 0, yaw_sin: 0.0 });
+        if !settings.paused {
+            std::mem::swap(&mut self.triggers, &mut st.triggers);
+        }
+        drop(st);
+        let rate = self.rate as f32;
+        tell(&mut self.voices, &self.params, &self.stops, rate);
+        self.params.clear();
+        self.stops.clear();
+        if all {
+            cut(&mut self.voices, rate);
+        }
+        self.voices.append(&mut self.started);
+        settings
+    }
+
     /// Renders the next block into `self.block`.
     fn render(&mut self) {
         self.block.fill([0.0; 2]);
@@ -283,31 +358,24 @@ impl Mixer {
                 c.fill(0.0);
             }
         }
-        let state = Arc::clone(&self.state);
-        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(g) = st.graph.take() {
-            self.graph = Some(g);
-        }
-        let settings = st.settings.unwrap_or(Settings { master: 1.0, paused: false, hrtf: true, room: 0, yaw_sin: 0.0 });
+        let settings = self.listen();
         if settings.paused {
             return;
         }
-        let steam = st.steam.clone().filter(|_| settings.hrtf);
-        let mut voices = std::mem::take(&mut st.voices);
+        let steam = self.steam.clone().filter(|_| settings.hrtf);
+        let mut voices = std::mem::take(&mut self.voices);
         for v in &mut voices {
             self.voice(v, steam.as_ref());
         }
-        for v in voices.iter_mut().filter(|v| v.done) {
-            st.finished.push(v.id);
-            if let Some(mut b) = v.binaural.take() {
+        if voices.iter().any(|v| v.done) {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).finished.extend(voices.iter().filter(|v| v.done).map(|v| v.id));
+            for mut b in voices.iter_mut().filter(|v| v.done).filter_map(|v| v.binaural.take()) {
                 b.reset();
                 self.pool.push(b);
             }
+            voices.retain(|v| !v.done);
         }
-        voices.retain(|v| !v.done);
-        st.voices = voices;
-        let triggers = std::mem::take(&mut st.triggers);
-        drop(st);
+        self.voices = voices;
         match self.graph.as_mut() {
             Some(g) => {
                 for (name, send) in SENDS.iter().zip(&self.sends) {
@@ -328,7 +396,7 @@ impl Mixer {
                 g.instance.set_input("RoomDSP", settings.room);
                 g.instance.set_input("$auto:yaw.sin", settings.yaw_sin.to_bits());
                 g.instance.set_input("MasterVolume", settings.master.to_bits());
-                for t in triggers {
+                for t in self.triggers.drain(..) {
                     g.instance.trigger(t);
                 }
                 let out = g.instance.run(None, &g.cx);
@@ -338,6 +406,7 @@ impl Mixer {
             }
             // Without the main graph (it did not load) the sends play summed.
             None => {
+                self.triggers.clear();
                 for (i, f) in self.block.iter_mut().enumerate() {
                     let l: f32 = self.sends.iter().map(|s| s[0][i]).sum();
                     let r: f32 = self.sends.iter().map(|s| s[1][i]).sum();
@@ -353,6 +422,11 @@ impl Mixer {
 
     /// Adds a block of voice `v` to the sends.
     fn voice(&mut self, v: &mut Voice, steam: Option<&Arc<SteamAudio>>) {
+        // Stopped before it started: nothing to fade out.
+        if v.delay > 0 && v.stop.is_some() {
+            v.done = true;
+            return;
+        }
         let first = v.delay.min(BLOCK);
         v.delay -= first;
         if first == BLOCK {
@@ -479,10 +553,10 @@ mod tests {
     /// its direction without the HRTF, and is reported finished once played out.
     #[test]
     fn voice_plays_out() {
-        let (voices, mut mixer) = mixer(48000);
+        let (mut voices, mut mixer) = mixer(48000);
         voices.set_graphs(VoiceGraph { occlusion: Desc { kind: crate::vmix::filter::Kind::LowPass, slope: 4, gain_db: 0.0, cutoff: 22000.0, q: 0.2, enabled: true }, eq: Vec::new() }, None);
         let slot = Arc::new(Slot::default());
-        slot.set_for_test(Pcm { rate: 24000, channels: 1, samples: vec![8192; 100], loop_start: None });
+        slot.set(Some(Pcm { rate: 24000, channels: 1, samples: vec![8192; 100], loop_start: None }));
         let params = Params { gain: 0.5, pitch: 1.0, hrtf: 0.0, direction: [0.0, 0.0, -1.0], eq: 0.0, occlusion: (22000.0, 0.0), sends: [1.0, 0.0, 0.0, 0.0, 0.0] };
         voices.start(7, Arc::clone(&slot), params, 0.0);
         voices.start(8, slot, Params { hrtf: 1.0, direction: [1.0, 0.0, 0.0], ..params }, 0.0);
@@ -496,5 +570,55 @@ mod tests {
         let mut done = voices.update(&[], &[], Settings { master: 1.0, paused: false, hrtf: true, room: 0, yaw_sin: 0.0 });
         done.sort_unstable();
         assert_eq!(done, vec![7, 8]);
+    }
+
+    /// A voice stopped while it waits for its start (music for its beat) never sounds, however
+    /// long its fade.
+    #[test]
+    fn stopped_before_its_start() {
+        let settings = Settings { master: 1.0, paused: false, hrtf: false, room: 0, yaw_sin: 0.0 };
+        let (mut voices, mut mixer) = mixer(48000);
+        voices.set_graphs(VoiceGraph { occlusion: Desc { kind: crate::vmix::filter::Kind::LowPass, slope: 4, gain_db: 0.0, cutoff: 22000.0, q: 0.2, enabled: true }, eq: Vec::new() }, None);
+        let slot = Arc::new(Slot::default());
+        slot.set(Some(Pcm { rate: 48000, channels: 1, samples: vec![8192; 48000], loop_start: None }));
+        let params = Params { gain: 1.0, pitch: 1.0, hrtf: 0.0, direction: [0.0, 0.0, -1.0], eq: 0.0, occlusion: (22000.0, 0.0), sends: [1.0, 0.0, 0.0, 0.0, 0.0] };
+        voices.start(7, slot, params, 0.05);
+        let mut out = vec![[0.0; 2]; BLOCK];
+        mixer.fill(&mut out);
+        voices.update(&[], &[(7, 3.0)], settings);
+        let mut out = vec![[0.0; 2]; 9600];
+        mixer.fill(&mut out);
+        assert!(out.iter().all(|f| f[0].abs() < 1e-6));
+        assert_eq!(voices.update(&[], &[], settings), vec![7]);
+    }
+
+    /// What is told between two blocks takes effect in its order: a stop's own fade stays over the
+    /// cut after it, which cuts the others, one no block has played yet too, and nothing started
+    /// after it.
+    #[test]
+    fn told_between_two_blocks() {
+        let settings = Settings { master: 1.0, paused: false, hrtf: false, room: 0, yaw_sin: 0.0 };
+        let (mut voices, mut mixer) = mixer(48000);
+        voices.set_graphs(VoiceGraph { occlusion: Desc { kind: crate::vmix::filter::Kind::LowPass, slope: 4, gain_db: 0.0, cutoff: 22000.0, q: 0.2, enabled: true }, eq: Vec::new() }, None);
+        let slot = Arc::new(Slot::default());
+        slot.set(Some(Pcm { rate: 48000, channels: 1, samples: vec![16384; 4096], loop_start: None }));
+        let at = |gain: f32| Params { gain, pitch: 1.0, hrtf: 0.0, direction: [0.0, 0.0, -1.0], eq: 0.0, occlusion: (22000.0, 0.0), sends: [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let mut block = || {
+            let mut out = vec![[0.0; 2]; BLOCK];
+            mixer.fill(&mut out);
+            out[BLOCK - 1][0]
+        };
+        voices.start(1, Arc::clone(&slot), at(0.5), 0.0);
+        voices.start(2, Arc::clone(&slot), at(0.25), 0.0);
+        assert!((block() - 0.375).abs() < 1e-3);
+        voices.start(3, Arc::clone(&slot), at(0.125), 0.0);
+        voices.update(&[(1, at(0.5)), (2, at(0.25)), (3, at(0.125))], &[(1, 1.0)], settings);
+        voices.stop_all();
+        voices.start(4, slot, at(0.0625), 0.0);
+        voices.update(&[(1, at(0.5)), (2, at(0.25)), (3, at(0.125)), (4, at(0.5))], &[(2, 1.0)], settings);
+        let faded = |secs: f32| 1.0 - BLOCK as f32 / (secs * 48000.0);
+        let heard = 0.5 * (0.5 * faded(1.0) + (0.25 + 0.125) * faded(CUT_FADE) + 0.5);
+        let block = block();
+        assert!((block - heard).abs() < 1e-3, "{block} for {heard}");
     }
 }

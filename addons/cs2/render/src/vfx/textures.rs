@@ -1,8 +1,10 @@
 //! CS2 textures on the GPU: the stored mip chain uploaded as is when the device takes block
 //! compression (CS2's textures are BC1–BC7), else decoded to RGBA8; cached by resource, so the
-//! many materials sharing CS2's default textures share one upload.
+//! many materials sharing CS2's default textures share one upload, for as long as something
+//! holds it ([`Textures::let_go`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cs2_assets::texture::{self, Format, Mips};
 use cs2_assets::{Vpk, read_resource};
@@ -13,32 +15,61 @@ const MAX_TEXTURE: u32 = 2048;
 pub struct Textures {
     /// The device takes BC formats.
     bc: bool,
-    /// By resource and colour space; `None` after a failed load (not retried).
-    cache: HashMap<(String, bool), Option<wgpu::TextureView>>,
+    /// By resource and colour space.
+    cache: HashMap<(String, bool), Held>,
+    /// Those got since they were last taken ([`Textures::taken`]).
+    got: Vec<Held>,
     solid: HashMap<[u8; 5], wgpu::TextureView>,
 }
 
+/// A texture read, for as long as what draws it holds this; `None` after a failed load (not
+/// retried).
+pub type Held = Arc<Option<wgpu::TextureView>>;
+
 impl Textures {
     pub fn new(device: &wgpu::Device) -> Self {
-        Self { bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), cache: HashMap::new(), solid: HashMap::new() }
+        Self { bc: device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), cache: HashMap::new(), got: Vec::new(), solid: HashMap::new() }
     }
 
     /// Texture resource `path` (`….vtex`), sRGB-decoded when `srgb`; `None` when it cannot be
     /// read (or is an array: [`Textures::layer`]).
     pub fn get(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vpk: &Vpk, path: &str, srgb: bool) -> Option<wgpu::TextureView> {
+        let held = self.read(device, queue, vpk, path, srgb);
+        let view = held.as_ref().clone();
+        self.got.push(held);
+        view
+    }
+
+    /// [`Textures::get`] for a moment: what another texture is made of, which nothing is to hold
+    /// once that is made.
+    pub fn lend(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vpk: &Vpk, path: &str, srgb: bool) -> Option<wgpu::TextureView> {
+        self.read(device, queue, vpk, path, srgb).as_ref().clone()
+    }
+
+    /// The textures got since this was last asked, for what draws them to hold.
+    pub fn taken(&mut self) -> Vec<Held> {
+        std::mem::take(&mut self.got)
+    }
+
+    /// Lets go the textures nothing holds: those lent, and those whose models are gone.
+    pub fn let_go(&mut self) {
+        self.cache.retain(|_, held| held.is_none() || Arc::strong_count(held) > 1);
+    }
+
+    fn read(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vpk: &Vpk, path: &str, srgb: bool) -> Held {
         let bc = self.bc;
         self.cache
             .entry((path.to_owned(), srgb))
             .or_insert_with(|| {
                 let mips = read_resource(vpk, path).and_then(|r| texture::load(&r, MAX_TEXTURE));
                 let mips = mips.and_then(|m| if m.faces == 1 || m.faces == 6 { Ok(m) } else { Err(cs2_assets::Error::NotFound(format!("{path}: an array of {} layers", m.faces))) });
-                match mips.and_then(|m| upload(device, queue, path, &m, srgb, bc)) {
+                Arc::new(match mips.and_then(|m| upload(device, queue, path, &m, srgb, bc)) {
                     Ok(t) => Some(t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension(&t)), ..Default::default() })),
                     Err(e) => {
                         log::warn!("CS2 texture {path}: {e}");
                         None
                     }
-                }
+                })
             })
             .clone()
     }
@@ -166,6 +197,21 @@ const BAND_BYTES: usize = 256 * 1024;
 /// compressed when `bc` and the size allows it (a compressed volume also needs the device to
 /// take compressed volumes), else it is decoded to RGBA8 level by level.
 pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, mips: &Mips, srgb: bool, bc: bool) -> cs2_assets::Result<wgpu::Texture> {
+    put(device, queue, label, mips, srgb, bc, false)
+}
+
+/// [`upload`]ed to be read both ways: its view as the texels are stored, and as sRGB where their
+/// format has that.
+pub fn upload_both(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, mips: &Mips, bc: bool) -> cs2_assets::Result<(wgpu::Texture, wgpu::TextureView, Option<wgpu::TextureView>)> {
+    let texture = put(device, queue, label, mips, false, bc, true)?;
+    let view = texture.create_view(&Default::default());
+    let srgb = Some(texture.format().add_srgb_suffix()).filter(|f| *f != texture.format());
+    let srgb = srgb.map(|format| texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() }));
+    Ok((texture, view, srgb))
+}
+
+/// [`upload`], or with `both` [`upload_both`]'s texture.
+fn put(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, mips: &Mips, srgb: bool, bc: bool, both: bool) -> cs2_assets::Result<wgpu::Texture> {
     let compressed = mips.format.block_bytes().is_some();
     let volume_ok = mips.depth <= 1 || device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D);
     let keep = !compressed || (bc && volume_ok && mips.width.is_multiple_of(4) && mips.height.is_multiple_of(4));
@@ -177,7 +223,9 @@ pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, mips: &Mi
         wgpu::TextureFormat::Rgba8Unorm
     };
     let stored = if keep { mips.format } else { Format::Rgba8 };
-    let texture = device.create_texture(&texture_desc(label, mips.width, mips.height, (mips.faces, mips.depth), mips.levels.len() as u32, format));
+    let twin = [format.add_srgb_suffix()];
+    let view_formats = if both && twin[0] != format { &twin[..] } else { &[] };
+    let texture = device.create_texture(&wgpu::TextureDescriptor { view_formats, ..texture_desc(label, mips.width, mips.height, (mips.faces, mips.depth), mips.levels.len() as u32, format) });
     for (level, data) in mips.levels.iter().enumerate() {
         let (w, h) = ((mips.width >> level).max(1) as usize, (mips.height >> level).max(1) as usize);
         let face_bytes = mips.format.image_bytes(w, h);

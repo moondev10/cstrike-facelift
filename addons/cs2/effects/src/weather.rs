@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use cs2_assets::Vpk;
 use cs2_level::Scene;
-use cs2_particles::world::{Collide, Definition, Drawn, Effect, Painter};
+use cs2_particles::world::{Collide, Definition, Drawn, Effect, Look, Painter};
 use cs2_render::models;
 use cs_plugin::{Host, RenderFrame};
 use glam::Vec3;
@@ -142,15 +142,24 @@ impl LayerDraw for WeatherDraw {
 }
 
 /// The level's world as CS2's particles meet it (the weather, the shells).
-pub(crate) struct Ground<'a>(pub(crate) &'a Scene);
+pub(crate) struct Ground<'a> {
+    solids: cs2_level::Solids<'a>,
+    light: Arc<cs2_level::SceneLight>,
+}
+
+impl Ground<'_> {
+    pub(crate) fn new(world: &Scene) -> Ground<'_> {
+        Ground { solids: world.solids(), light: world.light() }
+    }
+}
 
 impl Collide for Ground<'_> {
     fn hit(&self, from: [f32; 3], to: [f32; 3]) -> Option<(f32, [f32; 3])> {
-        self.0.hit(from, to)
+        self.solids.hit(from, to)
     }
 
     fn open_sky(&self, p: [f32; 3]) -> bool {
-        self.0.open_sky(p)
+        self.light.open_sky(p)
     }
 }
 
@@ -160,11 +169,41 @@ impl Weather {
         Weather { rain: None, snow: None, running: None, painter, last: None, logged: f64::MIN, now: None, gun: Gun::default() }
     }
 
-    /// The frame: the weather `choice` leaves on the map runs on around the eye in `world` and is
-    /// drawn as the frame's view sees it; the gun takes it, `shots` fired. `None` with nothing to
-    /// draw.
-    pub(crate) fn frame(&mut self, host: &Host, vpk: &Arc<Vpk>, world: &Scene, frame: &RenderFrame, choice: &str, shots: u32) -> Option<Arc<dyn LayerDraw>> {
-        let kind = chosen(choice, frame.weather);
+    /// `kind`'s system read from `vpk` the first time.
+    fn definition(&mut self, vpk: &Arc<Vpk>, kind: Kind) -> Option<&Definition> {
+        let (slot, path) = match kind {
+            Kind::Rain => (&mut self.rain, RAIN),
+            Kind::Snow => (&mut self.snow, SNOW),
+        };
+        slot.get_or_insert_with(|| Definition::load(vpk, path).map_err(|e| log::warn!("CS2 weather {path}: {e}")).ok()).as_ref()
+    }
+
+    /// `kind`'s system and what draws it are loaded now, not in the frame its first drop falls
+    /// in: it is run a moment and drawn as it goes, to nowhere.
+    pub(crate) fn warm(&mut self, host: &Host, vpk: &Arc<Vpk>, kind: Kind) {
+        const STEP: f32 = 0.1;
+        const STEPS: usize = 10;
+        let loaded = matches!((kind, &self.rain, &self.snow), (Kind::Rain, Some(_), _) | (Kind::Snow, _, Some(_)));
+        let Some(definition) = self.definition(vpk, kind).filter(|_| !loaded).cloned() else { return };
+        self.painter.prepare(host.device, host.queue, &definition);
+        let mut effect = Effect::new(&definition, "", 1);
+        for _ in 0..STEPS {
+            effect.step(STEP, None);
+            self.painter.begin_frame();
+            drop(self.painter.draw(host.device, host.queue, &[&effect], &crate::flashes::nowhere(), None, Look::of(crate::flashes::EVERY)));
+        }
+    }
+
+    /// Nothing falls until the next frame: another level.
+    pub(crate) fn clear(&mut self) {
+        self.running = None;
+    }
+
+    /// The frame: the weather the switch ([`SWITCH`]) leaves on the map runs on around the eye in
+    /// `world` and is drawn as the frame's view sees it, in the light of `world` where that lights
+    /// the frame (`lit`); the gun takes it, `shots` fired. `None` with nothing to draw.
+    pub(crate) fn frame(&mut self, host: &Host, vpk: &Arc<Vpk>, world: &Scene, lit: bool, frame: &RenderFrame, shots: u32) -> Option<Arc<dyn LayerDraw>> {
+        let kind = chosen(host.cvars.string(SWITCH.0), frame.weather);
         let dt = self.last.map_or(0.0, |last| (frame.realtime - last).clamp(0.0, MAX_STEP)) as f32;
         self.last = Some(frame.realtime);
         self.now = kind;
@@ -176,13 +215,10 @@ impl Weather {
             return None;
         };
         if self.running.as_ref().is_none_or(|(k, _)| *k != kind) {
-            let (slot, path) = match kind {
-                Kind::Rain => (&mut self.rain, RAIN),
-                Kind::Snow => (&mut self.snow, SNOW),
-            };
-            let definition = slot.get_or_insert_with(|| Definition::load(vpk, path).map_err(|e| log::warn!("CS2 weather {path}: {e}")).ok()).as_ref()?;
-            self.running = Some((kind, Effect::new(definition, "", 1)));
+            let effect = Effect::new(self.definition(vpk, kind)?, "", 1);
+            self.running = Some((kind, effect));
         }
+        let contrast = crate::contrast(host);
         let (_, effect) = self.running.as_mut()?;
         // Over the eye under the sky (or a roof where it is lower).
         let over = if kind == Kind::Rain { RAIN_OVER } else { 0.0 };
@@ -192,7 +228,9 @@ impl Weather {
         for cp in 0..2 {
             effect.place(cp, at, axes);
         }
-        effect.step(dt, Some(&Ground(world)));
+        // (It falls out in the open, wherever it is seen from.)
+        effect.light(crate::flashes::stood_in(&crate::open_light(Some(world).filter(|_| lit)), contrast));
+        effect.step(dt, Some(&Ground::new(world)));
         if frame.realtime >= self.logged + LOG_EVERY {
             self.logged = frame.realtime;
             log::debug!("CS2 {kind:?} at {at:?} (open sky there: {}): particles {:?}, the gun {:?}", world.open_sky(at), effect.counts(), self.gun);
@@ -200,7 +238,7 @@ impl Weather {
         let size = (frame.width, frame.height);
         let seen = crate::flashes::seen(view, gs_render::camera::view_projection(view, size.0, size.1), size);
         self.painter.begin_frame();
-        let drawn = self.painter.draw(host.device, host.queue, &[&*effect], &seen, None);
+        let drawn = self.painter.draw(host.device, host.queue, &[&*effect], &seen, None, Look::of(contrast));
         (!drawn.is_empty()).then(|| Arc::new(WeatherDraw(drawn)) as Arc<dyn LayerDraw>)
     }
 

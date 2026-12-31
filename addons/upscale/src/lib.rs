@@ -15,7 +15,9 @@
 //! a model the textures stay as they are.
 //!
 //! `upscale 0|1` turns it off and on (off puts the originals back), `upscale_model` names the
-//! upscaler's file, `upscale_relief` the relief's (empty or `0` for none), `upscale_relief_scale`
+//! upscaler's file, or several apart by spaces (quoted) that each upscale what the one before
+//! gave (a later one while the image is at most half [`upscale::MAX_SIDE`]),
+//! `upscale_relief` the relief's (empty or `0` for none), `upscale_relief_scale`
 //! makes the relief that many times steeper. All are hidden from the server and privileged.
 
 mod upscale;
@@ -32,30 +34,8 @@ use gs_console::cvar::{Cvars, flags};
 use gs_draw::Screen;
 use gs_render::Renderer;
 
-use names::{CVAR, DEFAULT_MODEL, DEFAULT_RELIEF, DIR, MODEL_CVAR, MODELS, RELIEF_CVAR, RELIEF_SCALE_CVAR};
+use addon_names::upscale::{CVAR, DEFAULT_MODEL, DEFAULT_RELIEF, DIR, MODEL_CVAR, MODELS, RELIEF_CVAR, RELIEF_SCALE_CVAR};
 use worker::{Order, Report, Target, Worker};
-
-/// Where the addon keeps its files and what its cvars are called: for what installs those files
-/// and starts the game with the cvars set (a launcher).
-pub mod names {
-    /// The addon's directory beside the executable, and its models' in it.
-    pub const DIR: &str = "upscale";
-    pub const MODELS: &str = "models";
-    /// ONNX Runtime and the DirectML it runs on, in [`DIR`].
-    pub const RUNTIME: &str = "onnxruntime.dll";
-    pub const DIRECTML: &str = "DirectML.dll";
-    /// Of the upscalers tried on the game's textures, the one that makes up the least: the first
-    /// UltraSharp drew carvings and letters into dust walls, the others grain or blur; its full
-    /// version looks the same at six times the cost.
-    pub const DEFAULT_MODEL: &str = "4x-UltraSharpV2_Lite.onnx";
-    /// DeepBump's: the shapes it sees make stones stand out and letters stand up, where the
-    /// brightness' slope roughens every speck.
-    pub const DEFAULT_RELIEF: &str = "deepbump256.onnx";
-    pub const CVAR: &str = "upscale";
-    pub const MODEL_CVAR: &str = "upscale_model";
-    pub const RELIEF_CVAR: &str = "upscale_relief";
-    pub const RELIEF_SCALE_CVAR: &str = "upscale_relief_scale";
-}
 
 /// DeepBump's normals lean 0.1 to 0.2 on 1.6's textures (the brightness' slope 0.25 to 0.65),
 /// too little to see in the sun: twice that.
@@ -65,9 +45,12 @@ const PER_FRAME: usize = 2;
 /// How long the line at the top stays once the work is over.
 const LINGER: Duration = Duration::from_secs(3);
 
-pub fn load() -> Option<Box<dyn Plugin>> {
-    let dir = std::env::current_exe().ok()?.parent()?.join(DIR);
-    Some(Box::new(Upscale { dir, worker: None, generation: 0, level: Vec::new(), replaced: Vec::new(), sky: Default::default(), sky_replaced: false, ordered: None, progress: Progress::default() }))
+cstrike_engine::plugin!(load = load, "Texture upscaler", "The map's textures and sky made sharper by a neural network");
+
+fn load() -> Result<Box<dyn Plugin>, String> {
+    let game = std::env::current_exe().map_err(|e| format!("where the game is: {e}"))?;
+    let dir = game.parent().unwrap_or(&game).join(DIR);
+    Ok(Box::new(Upscale { dir, worker: None, generation: 0, level: Vec::new(), replaced: Vec::new(), sky: Default::default(), sky_replaced: false, ordered: None, progress: Progress::default() }))
 }
 
 struct Upscale {
@@ -144,12 +127,12 @@ impl Upscale {
             }
             self.worker = Worker::spawn(self.dir.clone());
         }
-        let models = self.dir.join(MODELS);
-        let model = models.join(self.ordered.as_ref().map_or("", |w| w.model.as_str()));
-        let relief = self.ordered.as_ref().and_then(|w| w.relief.as_deref()).map(|r| models.join(r));
+        let dir = self.dir.join(MODELS);
+        let models = self.ordered.as_ref().map(|w| w.model.split_whitespace().map(|m| dir.join(m)).collect()).unwrap_or_default();
+        let relief = self.ordered.as_ref().and_then(|w| w.relief.as_deref()).map(|r| dir.join(r));
         let relief_scale = self.ordered.as_ref().map_or(1.0, |w| w.relief_scale);
         if let Some(worker) = &self.worker {
-            worker.order(Order { generation: self.generation, model, relief, relief_scale, jobs });
+            worker.order(Order { generation: self.generation, models, relief, relief_scale, jobs });
         }
     }
 
@@ -172,10 +155,6 @@ impl Upscale {
 }
 
 impl Plugin for Upscale {
-    fn name(&self) -> &'static str {
-        "texture_upscale"
-    }
-
     fn register(&self, console: &mut Console) {
         console.register_cvar(CVAR, "1", flags::HIDDEN | flags::PRIVILEGED);
         console.register_cvar(MODEL_CVAR, DEFAULT_MODEL, flags::HIDDEN | flags::PRIVILEGED);
@@ -184,31 +163,8 @@ impl Plugin for Upscale {
     }
 
     fn level(&mut self, host: &Host, map: &MapAssets, _renderer: &Renderer) {
-        let textures = map
-            .textures
-            .iter()
-            .enumerate()
-            // The sky's surfaces (`Mod_LoadTextures`: a name starting `sky`) show the skybox.
-            .filter_map(|(i, t)| Some((i, t.as_ref().filter(|t| !t.name.to_ascii_lowercase().starts_with("sky"))?)))
-            .filter_map(|(i, t)| {
-                let data = t.data.as_ref()?;
-                let masked = t.is_masked();
-                let pixels = data.mips[0]
-                    .iter()
-                    .flat_map(|&p| match data.palette.get(usize::from(p)) {
-                        _ if masked && p == 255 => [0; 4],
-                        Some(&[r, g, b]) => [r, g, b, 255],
-                        None => [0, 0, 0, 255],
-                    })
-                    .collect();
-                Some((Target::Texture(i), RgbaImage { width: t.width, height: t.height, pixels }))
-            });
-        // The sky's faces opaque throughout (as the sky draws them).
-        let sky = map.sky.iter().flat_map(|s| s.faces.iter().enumerate()).map(|(n, face)| {
-            let mut face = face.clone();
-            face.pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-            (Target::Sky(n), face)
-        });
+        let textures = (0..map.textures.len()).filter_map(|i| Some((Target::Texture(i), map.texture_image(i)?)));
+        let sky = map.sky_images().into_iter().flatten().enumerate().map(|(n, face)| (Target::Sky(n), face));
         self.level = textures.chain(sky).collect();
         self.replaced.clear();
         self.sky_replaced = false;
@@ -216,10 +172,11 @@ impl Plugin for Upscale {
         self.order();
     }
 
-    fn world_images(&mut self, cvars: &Cvars) -> Vec<WorldImage> {
+    fn world_images(&mut self, cvars: &Cvars, again: bool) -> Vec<WorldImage> {
         let mut out = Vec::new();
         let wanted = Self::wanted(cvars);
-        if wanted != self.ordered {
+        // (Those made already come from the cache.)
+        if wanted != self.ordered || again {
             if wanted.is_none() {
                 out = self.originals();
             }

@@ -128,7 +128,12 @@ pub fn engine_model(id: i32) -> Option<&'static str> {
 /// and its equipment icon (`m4a1_silencer`, `p250`, `hegrenade`), but for the Glock's
 /// (`weapon_glock`, its model in `glock18/`); `None` for what is no gun.
 pub fn stand_in_item(name: &str) -> Option<&'static str> {
-    let folder = stand_in_model(name)?.rsplit('/').nth(1)?;
+    item_of_model(stand_in_model(name)?)
+}
+
+/// The item (its name without `weapon_`) whose model is `model`, one of [`WEAPONS`]'.
+pub(crate) fn item_of_model(model: &'static str) -> Option<&'static str> {
+    let folder = model.rsplit('/').nth(1)?;
     Some(if folder == "glock18" { "glock" } else { folder })
 }
 

@@ -17,6 +17,18 @@ pub enum Image {
 }
 
 impl Image {
+    /// A picture of straight RGBA, `width` × `height`; `None` for bytes of another size.
+    pub fn raster(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Image> {
+        // Premultiplied, as tiny-skia keeps it.
+        for px in rgba.chunks_exact_mut(4) {
+            let a = u16::from(px[3]);
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        Pixmap::from_vec(rgba, IntSize::from_wh(width, height)?).map(|p| Image::Raster(Arc::new(p)))
+    }
+
     /// The size it is drawn at unscaled.
     pub fn natural(&self) -> (f32, f32) {
         match self {
@@ -115,14 +127,5 @@ fn load(vpk: &Vpk, path: &str, limit: u32) -> Result<Image, String> {
         return svg::parse_block(res.block_data(block)).map(|s| Image::Vector(Arc::new(s))).ok_or_else(|| "not an SVG".to_owned());
     }
     let t = cs2_assets::texture::decode(&res, limit).map_err(|e| e.to_string())?;
-    let mut rgba = t.rgba;
-    // Premultiplied, as tiny-skia keeps it.
-    for px in rgba.chunks_exact_mut(4) {
-        let a = u16::from(px[3]);
-        for c in &mut px[..3] {
-            *c = ((u16::from(*c) * a + 127) / 255) as u8;
-        }
-    }
-    let size = IntSize::from_wh(t.width, t.height).ok_or("empty texture")?;
-    Pixmap::from_vec(rgba, size).map(|p| Image::Raster(Arc::new(p))).ok_or_else(|| "bad texture size".to_owned())
+    Image::raster(t.width, t.height, t.rgba).ok_or_else(|| "bad texture size".to_owned())
 }

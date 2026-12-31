@@ -3,6 +3,8 @@
 
 use cs_plugin::SoundFrom;
 
+use crate::hits::CRY;
+
 /// The options the sounds fall under (`cs2_snd_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Opt {
@@ -15,6 +17,8 @@ pub(crate) enum Opt {
     Impacts,
     Ui,
     Radio,
+    Weapon,
+    World,
 }
 
 /// What plays in place of an original sound.
@@ -25,16 +29,68 @@ pub(crate) enum Cue {
     /// The movement's step on a CS2 surface (`Concrete`), at `base`, the movement's volume for a
     /// step there (a quieter one is crouched; a loud one a jump or a landing).
     Step { surface: &'static str, base: f32 },
-    /// A hit on a player: the CS2 event before its `.Victim` / `.Onlooker`.
+    /// A hit on a player: where it struck, as CS2's events name it ([`crate::hits`]).
     Hit(&'static str),
     /// The knife's deploy, which CS2's view model plays itself for the local player.
     KnifeDeploy,
+    /// The planted bomb's sample (0 to 4: `c4_beep1` to `c4_beep5`), for CS2's own beeps
+    /// ([`crate::bomb`]).
+    Beep(usize),
     /// One CS2 event as it is.
     Event(&'static str, Opt),
     /// Nothing: CS2 has no such sound.
     Silent(Opt),
     /// A radio command: what the sender's agent says for the concept (`Radio.CoverMe`).
     Radio(&'static str),
+    /// A weapon picked up or bought, or ammunition (CS2's event for a gun's rounds is silent: only
+    /// a grenade more has a sound of CS2's).
+    Pickup,
+    Ammo,
+    /// A sniper rifle's scope in or out.
+    Zoom,
+    /// A door starting to move: what it is made of by the sample, where its texture does not
+    /// tell; and one arriving, of any kind.
+    Door(Door),
+    DoorStop,
+}
+
+/// The doors CS2 has sounds for: its wooden ones (`Door.wood_*`) and its metal ones
+/// (`Door.de_nuke_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Door {
+    Wood,
+    Metal,
+}
+
+impl Door {
+    /// By the texture type of the door's surface: wood, or metal, a vent, a grate.
+    pub(crate) fn of(texture_type: Option<u8>) -> Option<Door> {
+        match texture_type? {
+            b'W' => Some(Door::Wood),
+            b'M' | b'V' | b'G' => Some(Door::Metal),
+            _ => None,
+        }
+    }
+
+    /// What it plays as it starts to open or to close (a metal one's handle before it opens).
+    pub(crate) fn start(self, opening: bool) -> &'static [&'static str] {
+        match (self, opening) {
+            (Door::Wood, true) => &["Door.wood_start_open"],
+            (Door::Wood, false) => &["Door.wood_start_close"],
+            (Door::Metal, true) => &["Door.de_nuke_unlock_03", "Door.de_nuke_move_03"],
+            (Door::Metal, false) => &["Door.de_nuke_move_03"],
+        }
+    }
+
+    /// What it plays fully open or closed.
+    pub(crate) fn arrive(self, closed: bool) -> &'static str {
+        match (self, closed) {
+            (Door::Wood, true) => "Door.wood_full_close",
+            (Door::Wood, false) => "Door.wood_full_open",
+            (Door::Metal, true) => "Door.de_nuke_full_close_03",
+            (Door::Metal, false) => "Door.de_nuke_full_open_01",
+        }
+    }
 }
 
 /// The original's radio sentences (`sentences.txt`'s `MRAD_*`, as `SendAudio` names them) and
@@ -157,24 +213,97 @@ const EVENTS: &[(&str, &str, Opt)] = &[
     ("weapons/flashbang-", "Flashbang.Explode", Opt::Grenades),
     ("weapons/sg_explode", "BaseSmokeEffect.Sound", Opt::Grenades),
     ("weapons/explode", "BaseGrenade.Explode", Opt::Grenades),
-    ("weapons/c4_beep", "C4.PlantSound", Opt::Bomb),
     ("weapons/c4_plant", "c4.plant", Opt::Bomb),
     ("weapons/c4_disarmed", "c4.disarmfinish", Opt::Bomb),
     ("weapons/c4_disarm", "c4.disarmstart", Opt::Bomb),
     ("weapons/c4_explode", "c4.explode", Opt::Bomb),
-    ("player/die", "Player.Death", Opt::Hits),
-    ("player/death", "Player.Death", Opt::Hits),
+    ("player/die", CRY, Opt::Hits),
+    ("player/death", CRY, Opt::Hits),
     ("player/pl_fallpain", "Player.DamageFall", Opt::Hits),
     ("player/pl_shell", "Bounce.Shell", Opt::Impacts),
     ("weapons/sshell", "Bounce.ShotgunShell", Opt::Impacts),
 ];
 
-/// Hits on players (`bhit_*`, `headshot*`).
-const HITS: &[(&str, &str)] = &[
-    ("player/bhit_flesh", "Player.DamageBody"),
-    ("player/bhit_kevlar", "Player.DamageBodyArmor"),
-    ("player/bhit_helmet", "Player.DamageHeadShotArmor"),
-    ("player/headshot", "Player.DamageHeadShot"),
+/// The game's own samples of one name and its numbers (`debris/bustglass1`–`3`), whole: a
+/// server's or a map's own sample, named much like them, stays. What a player picks up and what
+/// the level has: each as CS2's server plays it for the like (`CItemKevlar`'s and the defuse
+/// kit's `Player.PickupWeapon`; `CBreakable::Die`'s by the material). The machinery's, the
+/// trains' and the lifts' have none.
+const STOCK: &[(&str, Cue)] = &[
+    ("items/gunpickup", Cue::Pickup),
+    ("items/9mmclip", Cue::Ammo),
+    ("items/ammopickup", Cue::Event("Player.PickupWeapon", Opt::Weapon)),
+    ("items/kevlar", Cue::Event("Player.PickupWeapon", Opt::Weapon)),
+    ("weapons/zoom", Cue::Zoom),
+    ("debris/bustglass", Cue::Event("Breakable.Glass", Opt::World)),
+    ("debris/bustcrate", Cue::Event("Breakable.Crate", Opt::World)),
+    ("debris/bustmetal", Cue::Event("Breakable.Metal", Opt::World)),
+    ("debris/bustflesh", Cue::Event("Breakable.Flesh", Opt::World)),
+    ("debris/bustconcrete", Cue::Event("Breakable.Concrete", Opt::World)),
+    ("debris/bustceiling", Cue::Event("Breakable.Ceiling", Opt::World)),
+    ("buttons/latchlocked", Cue::Event("DoorHandles.Locked1", Opt::World)),
+    ("buttons/spark", Cue::Event("Breakable.Spark", Opt::World)),
+    ("hostage/hos", Cue::Event("Hostage.StartFollowCT", Opt::World)),
+];
+
+/// Hits on what breaks, as the server plays them on it (`CBreakable::DamageSound`; the same
+/// samples from client code are bullets' impacts).
+const DAMAGE: &[(&str, &str)] = &[
+    ("debris/glass", "Breakable.MatGlass"),
+    ("debris/wood", "Breakable.MatWood"),
+    ("debris/metal", "Breakable.MatMetal"),
+    ("debris/concrete", "Breakable.MatConcrete"),
+];
+
+/// The two buttons whose samples CS2 still has.
+const BUTTONS: &[(&str, u32, &str)] = &[("buttons/button", 8, "Buttons.snd8"), ("buttons/button", 9, "Buttons.snd9")];
+
+/// A numbered sample's name and number (`doors/doormove10.wav`: `doors/doormove`, 10; 0 without
+/// one).
+fn numbered(sample: &str) -> Option<(&str, u32)> {
+    let stem = sample.strip_suffix(".wav")?;
+    let name = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &stem[name.len()..];
+    Some((name, if number.is_empty() { 0 } else { number.parse().ok()? }))
+}
+
+/// What a door's sample says of it: the squeaky ones (`doormove9`, `10`) hang on hinges, as
+/// wooden doors do, and the snappy one (`doormove8`) is metal [the samples' names in the game's
+/// `.fgd`; INFERENCE: squeaky for wood]. The rest (hydraulics, chains, lifts: seconds long, two
+/// of them looped) are machinery CS2 has no like of, whatever its texture. A stop is a door's
+/// when its start was.
+fn door(name: &str, number: u32) -> Option<Cue> {
+    match (name, number) {
+        ("doors/doormove", 8) => Some(Cue::Door(Door::Metal)),
+        ("doors/doormove", 9 | 10) => Some(Cue::Door(Door::Wood)),
+        ("doors/doorstop", 1..=8) => Some(Cue::DoorStop),
+        _ => None,
+    }
+}
+
+/// The stock samples that stand for one CS2 sound by their whole name.
+fn stock(sample: &str, from: SoundFrom) -> Option<Cue> {
+    let (name, number) = numbered(sample)?;
+    if let Some(&(_, cue)) = STOCK.iter().find(|(n, _)| *n == name) {
+        return Some(cue);
+    }
+    if from == SoundFrom::Server
+        && let Some(&(_, event)) = DAMAGE.iter().find(|(n, _)| *n == name)
+    {
+        return Some(Cue::Event(event, Opt::World));
+    }
+    if let Some(&(_, _, event)) = BUTTONS.iter().find(|(n, k, _)| (*n, *k) == (name, number)) {
+        return Some(Cue::Event(event, Opt::World));
+    }
+    door(name, number)
+}
+
+/// Hits on players (`bhit_*`, `headshot*`): what they struck.
+pub(crate) const HITS: &[(&str, &str)] = &[
+    ("player/bhit_flesh", "Body"),
+    ("player/bhit_kevlar", "BodyArmor"),
+    ("player/bhit_helmet", "HeadShotArmor"),
+    ("player/headshot", "HeadShot"),
 ];
 
 /// The weapon menu's sounds (`CHudAmmo`: open, move, pick, close), which CS2's weapon
@@ -214,6 +343,12 @@ pub(crate) fn classify(sample: &str, from: SoundFrom, entity: i32) -> Option<Cue
     if has("weapons/knife_deploy") {
         return Some(Cue::KnifeDeploy);
     }
+    if let Some(cue) = stock(s, from) {
+        return Some(cue);
+    }
+    if let Some(n) = s.strip_prefix("weapons/c4_beep") {
+        return n.bytes().next().filter(|c| (b'1'..=b'5').contains(c)).map(|c| Cue::Beep(usize::from(c - b'1')));
+    }
     EVENTS.iter().find(|(p, _, _)| has(p)).map(|&(_, e, opt)| Cue::Event(e, opt))
 }
 
@@ -236,9 +371,12 @@ mod tests {
         assert_eq!(c("player/pl_tile5.wav"), Some(Cue::Step { surface: "Tile", base: 0.5 }));
         assert_eq!(c("weapons/knife_hitwall1.wav"), Some(Cue::Event("Weapon_Knife.HitWall", Opt::Knife)));
         assert_eq!(c("weapons/knife_hit3.wav"), Some(Cue::Event("Weapon_Knife.Hit", Opt::Knife)));
+        assert_eq!(c("weapons/c4_beep1.wav"), Some(Cue::Beep(0)));
+        assert_eq!(c("weapons/c4_beep5.wav"), Some(Cue::Beep(4)));
+        assert_eq!(c("weapons/c4_beep_custom.wav"), None, "a server's own sample");
         assert_eq!(c("weapons/c4_disarmed.wav"), Some(Cue::Event("c4.disarmfinish", Opt::Bomb)));
         assert_eq!(c("weapons/c4_disarm.wav"), Some(Cue::Event("c4.disarmstart", Opt::Bomb)));
-        assert_eq!(c("player/headshot2.wav"), Some(Cue::Hit("Player.DamageHeadShot")));
+        assert_eq!(c("player/headshot2.wav"), Some(Cue::Hit("HeadShot")));
         assert_eq!(c("radio/go.wav"), None);
         let hud = |s: &str| classify(s, SoundFrom::Hud, 1);
         assert_eq!(hud("!MRAD_COVERME"), Some(Cue::Radio("Radio.CoverMe")));
@@ -251,5 +389,28 @@ mod tests {
         assert_eq!(classify("weapons/ric_metal-2.wav", SoundFrom::Client, 0), Some(Cue::Event("SolidMetal.BulletImpact", Opt::Impacts)));
         assert_eq!(classify("player/pl_metal2.wav", SoundFrom::Movement, 1), Some(Cue::Step { surface: "SolidMetal", base: 0.5 }));
         assert_eq!(c("weapons/ric_metal-2.wav"), None);
+    }
+
+    #[test]
+    fn what_is_picked_up_and_what_the_level_has() {
+        let c = |s: &str| classify(s, SoundFrom::Server, 40);
+        assert_eq!(c("items/gunpickup2.wav"), Some(Cue::Pickup));
+        assert_eq!(c("items/9mmclip1.wav"), Some(Cue::Ammo));
+        assert_eq!(c("items/kevlar.wav"), Some(Cue::Event("Player.PickupWeapon", Opt::Weapon)));
+        assert_eq!(c("weapons/zoom.wav"), Some(Cue::Zoom));
+        assert_eq!(c("debris/bustglass2.wav"), Some(Cue::Event("Breakable.Glass", Opt::World)));
+        assert_eq!(c("debris/glass2.wav"), Some(Cue::Event("Breakable.MatGlass", Opt::World)), "a hit on what breaks");
+        assert_eq!(classify("debris/glass2.wav", SoundFrom::Client, 0), Some(Cue::Event("Glass.BulletImpact", Opt::Impacts)), "a bullet's own impact");
+        assert_eq!(c("hostage/hos3.wav"), Some(Cue::Event("Hostage.StartFollowCT", Opt::World)));
+        assert_eq!(c("buttons/button9.wav"), Some(Cue::Event("Buttons.snd9", Opt::World)));
+        assert_eq!(c("buttons/button3.wav"), None, "no such button in CS2");
+        assert_eq!(c("doors/doormove10.wav"), Some(Cue::Door(Door::Wood)));
+        assert_eq!(c("doors/doormove8.wav"), Some(Cue::Door(Door::Metal)));
+        assert_eq!(c("doors/doormove7.wav"), None, "a lift's");
+        assert_eq!(c("doors/doorstop8.wav"), Some(Cue::DoorStop));
+        // A map's or a server's own, however alike the name, and what CS2 has nothing for.
+        for own in ["de_custom/doormove1.wav", "doors/doormove_big1.wav", "doors/doormove11.wav", "items/kevlar_gold.wav", "weapons/zoom_v2.wav", "debris/bustglass_long.wav", "hostage/hostile1.wav", "plats/elevmove1.wav", "doors/aliendoor3.wav"] {
+            assert_eq!(c(own), None, "{own}");
+        }
     }
 }

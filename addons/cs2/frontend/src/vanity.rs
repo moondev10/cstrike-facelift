@@ -15,7 +15,10 @@
 //!
 //! The camera's depth of field blurs what is before and past the agent.
 //!
-//! Left out: the panel's mouse parallax, the pets.
+//! The first of the player's chickens ([`chickens`]) is where the map has CS2's pet, passing its
+//! time.
+//!
+//! Left out: the panel's mouse parallax.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -25,7 +28,9 @@ use cs_plugin::{Host, MenuScene, Stage};
 use cs2_particles::world::{Definition, Effect, Painter};
 use cs2_render::map::Map;
 use cs2_items::loadout;
+use cs2_models::chickens::{self, Chicken, ChickenLook, ChickensFrame};
 use cs2_models::{Layer, VanityFrame};
+use gs_common::rng::Rng;
 use gs_render::{LayerDraw, View};
 
 /// CS2's settings of the scene: its map, the agent's team, each team's weapon.
@@ -41,6 +46,8 @@ const _: () = assert!(loadout::T == 0 && loadout::CT == 1);
 /// The panel's `camera` and `playername`.
 const CAMERA: &str = "cam_default";
 const CHARACTER: &str = "vanity_character";
+/// Where the map has the player's pet.
+const PET: &str = "cs_pet_placement";
 /// The camera's far plane (its `ZFar`).
 const FAR: f32 = 10000.0;
 
@@ -59,6 +66,9 @@ pub(crate) struct Vanity {
     pub(crate) sound: String,
     /// The setting's map (`de_dust2`).
     name: String,
+    /// The player's chicken, and the dice it passes its time by.
+    pet: Option<Chicken>,
+    dice: Rng,
 }
 
 impl Vanity {
@@ -76,7 +86,7 @@ impl Vanity {
             let _ = send.send(loaded);
         };
         let loading = std::thread::Builder::new().name("cs2 menu scene".to_owned()).spawn(read).map_err(|e| log::warn!("CS2 menu scene: {e}")).ok().map(|_| loading);
-        Vanity { loading, map: None, effects: None, targets, started: Instant::now(), last: None, sound: format!("UIPanorama.BG_{name}"), name: name.to_owned() }
+        Vanity { loading, map: None, effects: None, targets, started: Instant::now(), last: None, sound: format!("UIPanorama.BG_{name}"), name: name.to_owned(), pet: None, dice: Rng::new(1) }
     }
 
     /// The setting's map it is of (`de_dust2`).
@@ -115,6 +125,25 @@ impl Vanity {
             if let Some(agent) = layer.vanity(host.device, &frame) {
                 layers.push((Stage::Opaque, agent));
             }
+        }
+        let cvar = |name: &str| host.cvars.string(name);
+        if let Some(at) = map.point(PET).filter(|_| chickens::count(cvar) > 0) {
+            let look = ChickenLook::read(cvar, 0);
+            let pet = self.pet.get_or_insert_with(|| Chicken::new(look));
+            pet.dress(look);
+            // What it does goes on to the next; its head follows who looks at it.
+            if pet.over() {
+                pet.start(pet.idles([self.dice.float(0.0, 1.0), self.dice.float(0.0, 1.0)], true));
+            }
+            pet.watch(Some(view.origin), at.origin, at.angles.y);
+            let light = map.model_light();
+            let step = self.last.map_or(0.0, |last| (time - last).clamp(0.0, MAX_STEP)) as f32;
+            let frame = ChickensFrame { view: &view, width: size.0, height: size.1, step, light: &|_| light };
+            if let Some(draw) = layer.chickens(host.device, &frame, std::iter::once((&mut *pet, at.origin, at.angles.y))) {
+                layers.push((Stage::Opaque, draw));
+            }
+            // (Nobody hears it in the menu.)
+            pet.take_sounds();
         }
         Some(self.shoot(host, layer, post, size, (view, camera.lens), layers))
     }
@@ -202,11 +231,13 @@ impl Vanity {
         let targets = self.targets;
         let (Some(map), effects) = (self.map.as_ref(), &mut self.effects) else { return MenuScene { view, layers: own, hdr: None } };
         let effects = effects.get_or_insert_with(|| Effects::of(host, layer.vpk(), map, targets));
-        // The camera's depth of field over the scene; neither a level's scope nor its blinding.
+        // The camera's depth of field over the scene; neither a level's scope nor its blinding,
+        // nor its night vision's exposure.
         post.post.set_dof(lens);
         post.post.set_scope(None);
         post.post.set_flash(None);
-        let draws = map.draw(&cs2_goldsrc::camera(&view, size), &[]);
+        post.post.hold_exposure(false);
+        let draws = map.draw(&cs2_goldsrc::camera(&view, size, view.time), &[], Vec::new());
         let mut layers: Vec<(Stage, Arc<dyn LayerDraw>)> = vec![
             (Stage::World, cs2_goldsrc::layer(draws.opaque)),
             (Stage::World, cs2_goldsrc::layer(draws.decals)),
@@ -229,21 +260,23 @@ impl Vanity {
                 up: up.to_array(),
                 fov: 2.0 * (1.0 / focal).atan().to_degrees(),
                 world_to_clip: view_proj.to_cols_array(),
-                size,
+                size: gs_render::scaled(size, gs_render::HdrResolve::scale(&**post)),
             };
             let all: Vec<&Effect> = effects.effects.iter().collect();
             effects.painter.begin_frame();
-            let drawn = effects.painter.draw(host.device, host.queue, &all, &seen, Some(&draws.particles));
+            let mut drawn = effects.painter.draw(host.device, host.queue, &all, &seen, Some(&draws.particles), cs2_particles::world::Look::CS2);
+            post.post.set_glow(cs2_render::post::Glow { held: None, world: drawn.take_glow() });
             layers.push((Stage::Translucent, Arc::new(Particles(drawn))));
             let models: Vec<cs2_particles::world::ModelDraw> = effects.effects.iter().flat_map(Effect::models).collect();
+            let light = map.model_light();
             let props: Vec<cs2_models::Prop> = models
                 .iter()
                 .map(|m| {
                     let [f, l, u] = m.axes.map(|a| glam::Vec3::from(a) * m.scale);
-                    cs2_models::Prop { model: &m.model, transform: glam::Mat4::from_cols(f.extend(0.0), l.extend(0.0), u.extend(0.0), glam::Vec3::from(m.pos).extend(1.0)) }
+                    cs2_models::Prop { model: &m.model, transform: glam::Mat4::from_cols(f.extend(0.0), l.extend(0.0), u.extend(0.0), glam::Vec3::from(m.pos).extend(1.0)), light }
                 })
                 .collect();
-            if let Some(draw) = layer.props(host.device, &cs2_models::PropsFrame { props: &props, view_proj, eye: view.origin, light: map.model_light() }) {
+            if let Some(draw) = layer.props(host.device, &cs2_models::PropsFrame { props: &props, view_proj, eye: view.origin }) {
                 layers.push((Stage::Opaque, draw));
             }
         }
@@ -377,18 +410,13 @@ pub(crate) fn weapon(host: &Host, team: usize) -> &'static str {
 /// The vanity drop-downs for the agent of `team` holding `weapon` (an engine view model of
 /// [`cs2_models::vanity_weapons`]): the team's weapons, each its setting's value and its name as
 /// CS2's inventory names the loadout's item (`InventoryAPI.GetItemName`, which the vanity
-/// context menu lists: the item's name, then ` | ` and its finish's where `worn` paints it).
+/// context menu lists: as `worn` names it).
 pub(crate) fn picker(catalog: Option<&cs2_items::Catalog>, worn: &cs2_items::TeamLoadout, team: usize, weapon: &str) -> cs2_menu::game::Vanity {
     let weapons = cs2_models::vanity_weapons(team);
     let named = |w: &str| {
         let value = w.trim_start_matches("v_").trim_end_matches(".mdl").to_owned();
         let model = if w == cs2_items::weapons::KNIFE { Some(cs2_items::knife_model(&worn.knife)) } else { cs2_items::weapons::weapon(w).map(|g| g.model.to_owned()) };
-        let name = catalog.zip(model).and_then(|(c, m)| {
-            let item = c.item_by_model(&m)?;
-            let kit = worn.skins.get(&item.name).and_then(|s| c.kit(&s.paint)).map(|k| c.text(&k.tag));
-            let base = c.text(&item.item_name);
-            Some(kit.map_or_else(|| base.to_owned(), |k| format!("{base} | {k}")))
-        });
+        let name = catalog.zip(model).and_then(|(c, m)| Some(c.tagged_name(worn, &c.item_by_model(&m)?.name)));
         (value.clone(), name.unwrap_or_else(|| value.to_ascii_uppercase()))
     };
     cs2_menu::game::Vanity { team, weapons: weapons.iter().map(|w| named(w)).collect(), weapon: weapons.iter().position(|w| *w == weapon).unwrap_or(0) }

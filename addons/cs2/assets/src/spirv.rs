@@ -109,7 +109,7 @@ pub fn reflect(module: &[u8]) -> Result<Reflection> {
 pub fn align_uniforms(module: &[u8]) -> Result<(Vec<u8>, Reflection)> {
     let words: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let words = drop_early_fragment_tests(&words);
-    let split: Vec<u8> = hoist_loop_exits(&zero_base_instance(&split_depth_samplers(&split_comparison_samplers(&words)))).iter().flat_map(|w| w.to_le_bytes()).collect();
+    let split: Vec<u8> = nan_bits(&hoist_loop_exits(&zero_base_instance(&split_depth_samplers(&split_comparison_samplers(&words))))).iter().flat_map(|w| w.to_le_bytes()).collect();
     let (reflection, mut words, moves) = scan(&split)?;
     for (at, offset) in moves {
         if let Some(w) = words.get_mut(at) {
@@ -197,6 +197,93 @@ pub fn zero_base_instance(words: &[u32]) -> Vec<u32> {
     result[3] = bound;
     result.extend(out.into_iter().flatten());
     result
+}
+
+/// `words` with each `OpIsNan` (`cs_compress_bc7`'s, of an axis it could not normalize) a test
+/// of the numbers' bits: WGSL has no such function, and a number compared with itself is what a
+/// compiler may take for always equal.
+pub fn nan_bits(words: &[u32]) -> Vec<u32> {
+    let Some(header) = words.get(..5) else { return words.to_vec() };
+    let mut ins: Vec<&[u32]> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        let Some(i) = words.get(at..at + n).filter(|_| n > 0) else { return words.to_vec() };
+        ins.push(i);
+        at += n;
+    }
+    let op = |i: &[u32]| i[0] & 0xFFFF;
+    // Each test's width: its result's, a vector of booleans or one.
+    let width = |ty: u32| ins.iter().find(|i| op(i) == 23 && i[1] == ty).map_or(1, |i| i[3]);
+    let mut widths: Vec<u32> = ins.iter().filter(|i| op(i) == 156).map(|i| width(i[1])).collect();
+    widths.sort_unstable();
+    widths.dedup();
+    if widths.is_empty() {
+        return words.to_vec();
+    }
+    let mut bound = header[3];
+    let mut id = || {
+        bound += 1;
+        bound - 1
+    };
+    // The 32-bit unsigned type and its vectors, the module's own where it has them, and in each
+    // width the bits but the sign and an infinity's.
+    let mut declared: Vec<u32> = Vec::new();
+    let uint = ins.iter().find(|i| op(i) == 21 && i[2] == 32 && i[3] == 0).map_or_else(
+        || {
+            let t = id();
+            declared.extend([(4 << 16) | 21, t, 32, 0]);
+            t
+        },
+        |i| i[1],
+    );
+    let scalars = [0x7FFF_FFFF, 0x7F80_0000].map(|bits| {
+        let c = id();
+        declared.extend([(4 << 16) | 43, uint, c, bits]);
+        c
+    });
+    let by_width: HashMap<u32, (u32, [u32; 2])> = widths
+        .iter()
+        .map(|&n| {
+            if n == 1 {
+                return (n, (uint, scalars));
+            }
+            let vector = ins.iter().find(|i| op(i) == 23 && i[2] == uint && i[3] == n).map_or_else(
+                || {
+                    let t = id();
+                    declared.extend([(4 << 16) | 23, t, uint, n]);
+                    t
+                },
+                |i| i[1],
+            );
+            let filled = scalars.map(|c| {
+                let v = id();
+                declared.extend([((3 + n) << 16) | 44, vector, v]);
+                declared.extend(std::iter::repeat_n(c, n as usize));
+                v
+            });
+            (n, (vector, filled))
+        })
+        .collect();
+    let mut out = header.to_vec();
+    for i in &ins {
+        // (Before the first function: after every type.)
+        if op(i) == 54 {
+            out.append(&mut declared);
+        }
+        if op(i) != 156 {
+            out.extend_from_slice(i);
+            continue;
+        }
+        let (unsigned, [sign_off, infinity]) = by_width[&width(i[1])];
+        let (bits, magnitude) = (id(), id());
+        // OpBitcast, OpBitwiseAnd, OpUGreaterThan.
+        out.extend([(4 << 16) | 124, unsigned, bits, i[3]]);
+        out.extend([(5 << 16) | 199, unsigned, magnitude, bits, sign_off]);
+        out.extend([(5 << 16) | 172, i[1], i[2], magnitude, infinity]);
+    }
+    out[3] = bound;
+    out
 }
 
 /// `words` with each branch out of a loop from inside a switch construct nested in it (DXC's
@@ -1222,5 +1309,38 @@ mod tests {
         assert_eq!((r.bindings[1].set, r.bindings[1].binding, r.bindings[1].name.as_str()), (1, 30, "g_tColor"));
         assert_eq!(r.bindings[1].kind, BindingKind::Texture { dim: 1, arrayed: false, depth: false, multisampled: false });
         assert_eq!(r.inputs, vec![Input { location: 2, name: "vTexCoord".into(), components: 2 }]);
+    }
+
+    /// The compressor's test for an axis that is no number, as its bits tell it: above an
+    /// infinity's, whatever the sign, in the vector the test was in, everything declared first.
+    #[test]
+    fn a_test_for_nan_reads_the_bits() {
+        let mut w = vec![MAGIC, 0x0001_0500, 0, 20, 0];
+        // %1 bool, %2 bool4, %3 float, %4 float4, %5 uint; the function; %11 = IsNan %10.
+        w.extend(op(20, &[1]));
+        w.extend(op(23, &[2, 1, 4]));
+        w.extend(op(22, &[3, 32]));
+        w.extend(op(23, &[4, 3, 4]));
+        w.extend(op(21, &[5, 32, 0]));
+        w.extend(op(54, &[6, 7, 0, 8]));
+        w.extend(op(156, &[2, 11, 10]));
+        w.extend(op(253, &[]));
+        let out = nan_bits(&w);
+        let mut expected = vec![MAGIC, 0x0001_0500, 0, 27, 0];
+        expected.extend_from_slice(&w[5..w.len() - 5 - 4 - 1]);
+        // %20, %21 the scalars, %22 uint4, %23, %24 the vectors of them.
+        expected.extend(op(43, &[5, 20, 0x7FFF_FFFF]));
+        expected.extend(op(43, &[5, 21, 0x7F80_0000]));
+        expected.extend(op(23, &[22, 5, 4]));
+        expected.extend(op(44, &[22, 23, 20, 20, 20, 20]));
+        expected.extend(op(44, &[22, 24, 21, 21, 21, 21]));
+        expected.extend(op(54, &[6, 7, 0, 8]));
+        expected.extend(op(124, &[22, 25, 10]));
+        expected.extend(op(199, &[22, 26, 25, 23]));
+        expected.extend(op(172, &[2, 11, 26, 24]));
+        expected.extend(op(253, &[]));
+        assert_eq!(out, expected);
+        // A module without one is left as it is.
+        assert_eq!(nan_bits(&expected), expected);
     }
 }

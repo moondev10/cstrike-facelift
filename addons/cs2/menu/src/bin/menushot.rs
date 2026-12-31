@@ -4,9 +4,10 @@
 //! with `--game` (`--pause`) the main menu (the pause menu) instead, clicks printing what they do
 //! and the sounds they play, and `--bindkey=<key>` pressing a key for a waiting binding; `--loading=<map>` shows its
 //! loading screen halfway, `--download` with a download running, `--vanity` with the scene's
-//! drop-downs (the T agent's guns, the AWP held), `--panels` with a plugin's panel on the pause
-//! menu (`--type=`, `--key=` typing in it). Text is in `--language=` (`russian`; English by
-//! default).
+//! drop-downs (the T agent's guns, the AWP held), `--spray=<kit>` with CS2's graffiti picked
+//! (`spray_std_heart`; the logo `lambda` else), `--panels` with a plugin's panel on the pause
+//! menu (`--type=`, `--paste=`, `--key=` typing in it). Text is in `--language=` (`russian`; English by
+//! default). `--loadout=<file>` shows a saved loadout, `--counts=<file>` its StatTrak kills.
 
 use std::process::ExitCode;
 
@@ -47,9 +48,14 @@ fn run(out: &str, (width, height): (u32, u32), args: &[String]) -> Result<(), St
     pano.set_image_limit(256);
     let catalog = cs2_items::Catalog::shared(language(args)).ok_or("no item schema")?;
     let started = std::time::Instant::now();
-    let mut view = MenuView::new(&pano, catalog, cs2_items::Loadout::default(), Some(cs2_items::loadout::CT));
+    let file = |option: &str| args.iter().find_map(|a| a.strip_prefix(option)).map(|path| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))).transpose();
+    let loadout = file("--loadout=")?.map_or_else(cs2_items::Loadout::default, |text| cs2_items::Loadout::parse(&text));
+    let mut view = MenuView::new(&pano, catalog, loadout, Some(cs2_items::loadout::CT));
     println!("built in {} ms", started.elapsed().as_millis());
-    view.ui.set_screen((width, height), view.doc.min_width);
+    if let Some(text) = file("--counts=")? {
+        view.set_counts(std::sync::Arc::new(cs2_items::stattrak::Counts::parse(&text)));
+    }
+    view.ui.set_screen((width, height));
     let mut gpu = cs2_panorama::gpu::Offline::new().ok_or("no GPU")?;
     let mut now = 0.0;
     let mut render = |view: &mut MenuView, now: f64, gpu: &mut cs2_panorama::gpu::Offline| {
@@ -87,6 +93,7 @@ fn run(out: &str, (width, height): (u32, u32), args: &[String]) -> Result<(), St
             for change in view.input(input) {
                 println!("change: {}", match change {
                     cs2_menu::Change::Loadout(_) => "loadout".to_owned(),
+                    cs2_menu::Change::Preview(_) => "preview".to_owned(),
                     other => format!("{other:?}"),
                 });
             }
@@ -118,7 +125,7 @@ fn run(out: &str, (width, height): (u32, u32), args: &[String]) -> Result<(), St
 
 /// Switches as the plugin's, for settings.
 const SWITCHES: &[cs2_menu::settings::Switches] = &[
-    cs2_menu::settings::Switches { after: "SettingsVideo", id: "SettingsCs2Screen", title: "#CS2Port_Screen", note: "#CS2Port_Screen_Note", rows: &[("vid_stretch", "#CS2Port_Stretch")], choices: &[] },
+    cs2_menu::settings::Switches { after: "SettingsVideo", id: "SettingsCs2Screen", title: "#CS2Port_Screen", note: "#CS2Port_Screen_Note", rows: &[("vid_stretch", "#CS2Port_Stretch")], choices: &[], sliders: &[] },
     cs2_menu::settings::Switches {
         after: "SettingsCs2Screen",
         id: "SettingsCs2Performance",
@@ -130,27 +137,31 @@ const SWITCHES: &[cs2_menu::settings::Switches] = &[
             cs2_menu::settings::Choice { cvar: "cs2_msaa", label: "#CS2Port_Msaa", options: &[("#CS2Port_Msaa_4", "4"), ("#CS2Port_Msaa_Off", "0")] },
             cs2_menu::settings::Choice { cvar: "cs2_shadows", label: "#CS2Port_Shadows", options: &[("#CS2Port_Shadows_High", "high"), ("#CS2Port_Shadows_Medium", "medium"), ("#CS2Port_Shadows_Low", "low")] },
         ],
+        sliders: &[],
     },
-    cs2_menu::settings::Switches { after: "SettingsAudioSettings", id: "SettingsCs2Sounds", title: "#CS2Port_Sounds", note: "#CS2Port_Sounds_Note", rows: &[("cs2_snd_shots", "#CS2Port_Snd_Shots"), ("cs2_snd_steps", "#CS2Port_Snd_Steps")], choices: &[] },
-    cs2_menu::settings::Switches { after: "SettingsHudSettings", id: "SettingsCs2Players", title: "#CS2Port_Players", note: "#CS2Port_Players_Note", rows: &[("cs2_target_id", "#CS2Port_TargetId"), ("cs2_player_models", "#CS2Port_PlayerModels"), ("cs2_world_weapons", "#CS2Port_WorldWeapons"), ("cs2_legs", "#CS2Port_Legs"), ("cs2_own_shadow", "#CS2Port_OwnShadow")], choices: &[] },
+    cs2_menu::settings::Switches { after: "SettingsAudioSettings", id: "SettingsCs2Sounds", title: "#CS2Port_Sounds", note: "#CS2Port_Sounds_Note", rows: &[("cs2_snd_shots", "#CS2Port_Snd_Shots"), ("cs2_snd_steps", "#CS2Port_Snd_Steps")], choices: &[], sliders: &[] },
+    cs2_menu::settings::Switches { after: "SettingsHudSettings", id: "SettingsCs2Players", title: "#CS2Port_Players", note: "#CS2Port_Players_Note", rows: &[("cs2_target_id", "#CS2Port_TargetId"), ("cs2_player_models", "#CS2Port_PlayerModels"), ("cs2_hostages", "#CS2Port_Hostages"), ("cs2_world_weapons", "#CS2Port_WorldWeapons"), ("cs2_legs", "#CS2Port_Legs"), ("cs2_own_shadow", "#CS2Port_OwnShadow")], choices: &[cs2_menu::settings::Choice { cvar: "cs2_overhead_icons", label: "#CS2Port_OverheadIcons", options: &[("#CS2Port_OverheadIcons_Cs2", "1"), ("#CS2Port_OverheadIcons_Original", "2"), ("#CS2Port_OverheadIcons_Off", "0")] }], sliders: &[] },
     cs2_menu::settings::Switches {
         after: "SettingsCs2Players",
         id: "SettingsCs2View",
         title: "#CS2Port_View",
         note: "#CS2Port_View_Note",
-        rows: &[("cs2_punch_smooth", "#CS2Port_PunchSmooth"), ("cs2_viewmodel_motion", "#CS2Port_ViewModelMotion"), ("cs2_viewmodel_sync", "#CS2Port_ViewModelSync"), ("cs2_scope", "#CS2Port_Scope"), ("cs2_grenades", "#CS2Port_Grenades"), ("cs2_world", "#CS2Port_World")],
+        rows: &[("cs2_punch_smooth", "#CS2Port_PunchSmooth"), ("cs2_viewmodel_motion", "#CS2Port_ViewModelMotion"), ("cs2_viewmodel_sync", "#CS2Port_ViewModelSync"), ("cs2_scope", "#CS2Port_Scope"), ("cs2_grenades", "#CS2Port_Grenades"), ("cs2_impacts", "#CS2Port_Impacts"), ("cs2_tracers", "#CS2Port_Tracers"), ("cs2_sparks", "#CS2Port_Sparks"), ("cs2_step_effects", "#CS2Port_StepEffects"), ("cs2_world", "#CS2Port_World")],
         choices: &[
             cs2_menu::settings::Choice { cvar: "cs2_sky", label: "#CS2Port_Sky", options: &[("#CS2Port_Sky_Map", "auto"), ("#CS2Port_Sky_Original", "original"), ("Dust II", "dust2")] },
             cs2_menu::settings::Choice { cvar: "cs2_weather", label: "#CS2Port_Weather", options: &[("#CS2Port_Weather_Map", "map"), ("#CS2Port_Weather_None", "none"), ("#CS2Port_Weather_Rain", "rain"), ("#CS2Port_Weather_Snow", "snow")] },
         ],
+        sliders: &[cs2_menu::settings::Slider { cvar: "cs2_effects_contrast", label: "#CS2Port_EffectsContrast", min: 0.0, max: 1.0, decimals: 2 }],
     },
-    cs2_menu::settings::Switches { after: "SettingsCs2View", id: "SettingsCs2Loading", title: "#CS2Port_Loading", note: "#CS2Port_Loading_Note", rows: &[("cl_skip_loading_screen", "#CS2Port_SkipIntro"), ("map_loading_screen", "#CS2Port_MapLoadingScreen")], choices: &[] },
+    cs2_menu::settings::Switches { after: "SettingsCs2View", id: "SettingsCs2Loading", title: "#CS2Port_Loading", note: "#CS2Port_Loading_Note", rows: &[("cl_skip_loading_screen", "#CS2Port_SkipIntro"), ("map_loading_screen", "#CS2Port_MapLoadingScreen")], choices: &[], sliders: &[] },
 ];
 
 /// The main menu (`pause`: the pause menu) after the clicks of `args`.
 fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) -> Result<(), String> {
     let mut pano = Panorama::load(language(args)).map_err(|e| e.to_string())?;
-    let mut view = cs2_menu::game::GameView::new(&pano, SWITCHES)?;
+    // The original's files for the spray's logos (`GS_BASEDIR`, else Steam's).
+    let fs = gs_fs::default_base_dir().map(|dir| gs_fs::FileSystem::from_layout(&gs_fs::GameLayout::new(dir, "cstrike")));
+    let mut view = cs2_menu::game::GameView::new(&pano, SWITCHES, language(args), fs)?;
     let scene = args.iter().any(|a| a == "--vanity");
     view.set_state(cs2_menu::game::State { in_game: pause, scene, never_warn: false, size: (width, height) });
     if scene {
@@ -159,9 +170,14 @@ fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) ->
         view.set_vanity(Some(cs2_menu::game::Vanity { team: 0, weapons, weapon: 3 }));
     }
     // Some of the game's variables, for settings' rows.
-    let known = [("brightness", "1"), ("gamma", "2.5"), ("gl_vsync", "0"), ("m_filter", "0"), ("m_pitch", "0.022"), ("name", "Player"), ("hisound", "1"), ("mp3volume", "0.8"), ("cl_righthand", "1"), ("sensitivity", "2.5"), ("zoom_sensitivity_ratio", "1.2"), ("volume", "0.8"), ("cl_hud_color", "0"), ("fps_max", "100"), ("cl_crosshairstyle", "4"), ("cl_crosshair_length", "8"), ("cl_crosshair_gap", "4"), ("cl_crosshair_thickness", "2"), ("cl_crosshairdot", "0"), ("cl_crosshair_drawoutline", "1"), ("cl_crosshair_t", "0"), ("cl_crosshair_recoil", "1"), ("cl_crosshaircolor_r", "0"), ("cl_crosshaircolor_g", "255"), ("cl_crosshaircolor_b", "0"), ("cl_crosshairoutline_r", "0"), ("cl_crosshairoutline_g", "0"), ("cl_crosshairoutline_b", "0"), ("cs2_snd_shots", "1"), ("cl_skip_loading_screen", "1"), ("map_loading_screen", "1"), ("cs2_snd_steps", "0"), ("cs2_target_id", "1"), ("cs2_player_models", "0"), ("cs2_world_weapons", "1"), ("cs2_legs", "1"), ("cs2_own_shadow", "1"), ("cs2_punch_smooth", "1"), ("cs2_viewmodel_motion", "1"), ("cs2_scope", "1"), ("cs2_grenades", "1"), ("cs2_world", "1"), ("cs2_sky", "auto"), ("cs2_weather", "map"), ("vid_stretch", "0"), ("cs2_render_scale", "100"), ("cs2_msaa", "4"), ("cs2_shadows", "high")];
-    let values = view.settings.as_ref().map(|s| s.cvars.iter().map(|c| known.iter().find(|(k, _)| k == c).map(|(_, v)| (*v).to_owned())).collect()).unwrap_or_default();
+    let known = [("cs2_music_kit", "skog_01"), ("snd_musicvolume", "1"), ("snd_menumusic_volume", "0.04"), ("snd_roundstart_volume", "0"), ("snd_roundend_volume", "0.16"), ("brightness", "1"), ("gamma", "2.5"), ("gl_vsync", "0"), ("m_filter", "0"), ("m_pitch", "0.022"), ("name", "Player"), ("hisound", "1"), ("mp3volume", "0.8"), ("cl_righthand", "1"), ("sensitivity", "2.5"), ("zoom_sensitivity_ratio", "1.2"), ("volume", "0.8"), ("cl_hud_color", "0"), ("fps_max", "100"), ("cl_crosshairstyle", "4"), ("cl_crosshair_length", "8"), ("cl_crosshair_gap", "4"), ("cl_crosshair_thickness", "2"), ("cl_crosshairdot", "0"), ("cl_crosshair_drawoutline", "1"), ("cl_crosshair_t", "0"), ("cl_crosshair_recoil", "1"), ("cl_crosshair_screen_height", "1080"), ("cl_crosshaircolor_a", "255"), ("cl_crosshairoutline_a", "255"), ("cl_crosshair_dynamic_spread_limit", "255"), ("cl_crosshair_dynamic_splitdist", "3"), ("cl_crosshair_dynamic_splitalpha_innermod", "0"), ("cl_crosshair_dynamic_splitalpha_outermod", "1"), ("cl_crosshair_dynamic_maxdist_splitratio", "1"), ("cl_crosshaircolor_r", "0"), ("cl_crosshaircolor_g", "255"), ("cl_crosshaircolor_b", "0"), ("cl_crosshairoutline_r", "0"), ("cl_crosshairoutline_g", "0"), ("cl_crosshairoutline_b", "0"), ("cs2_snd_shots", "1"), ("cl_skip_loading_screen", "1"), ("map_loading_screen", "1"), ("cs2_snd_steps", "0"), ("cs2_target_id", "1"), ("cs2_player_models", "0"), ("cs2_world_weapons", "1"), ("cs2_legs", "1"), ("cs2_own_shadow", "1"), ("cs2_punch_smooth", "1"), ("cs2_viewmodel_motion", "1"), ("cs2_scope", "1"), ("cs2_grenades", "1"), ("cs2_world", "1"), ("cs2_sky", "auto"), ("cs2_weather", "map"), ("vid_stretch", "0"), ("cs2_render_scale", "100"), ("cs2_msaa", "4"), ("cs2_shadows", "high")];
+    let spray = args.iter().find_map(|a| a.strip_prefix("--spray=")).unwrap_or_default();
+    let sprayed = [("cl_logofile", "lambda"), ("cl_logocolor", "#Valve_Red"), (cs2_menu::spray::GRAFFITI, spray), (cs2_menu::spray::TINT.0, "2")];
+    let values = view.settings.as_ref().map(|s| s.cvars.iter().map(|c| known.iter().chain(&sprayed).find(|(k, _)| k == c).map(|(_, v)| (*v).to_owned())).collect()).unwrap_or_default();
     view.set_values(values);
+    if let Some(catalog) = cs2_items::Catalog::shared(language(args)) {
+        view.set_music_kits(&catalog.music_kits());
+    }
     let bound = [("+forward", "w"), ("+back", "s"), ("+moveleft", "a"), ("+moveright", "d"), ("+jump", "SPACE"), ("+duck", "CTRL"), ("+attack", "MOUSE1"), ("+attack2", "MOUSE2"), ("+reload", "r"), ("buymenu", "b")];
     let keys = view.settings.as_ref().map(|s| s.binds.iter().map(|b| bound.iter().filter(|(c, _)| c == b).map(|(_, k)| (*k).to_owned()).collect()).collect()).unwrap_or_default();
     view.set_keys(keys);
@@ -178,18 +194,37 @@ fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) ->
         view.set_loading(&pano, Some(&loading), 0.0);
     }
     if args.iter().any(|a| a == "--panels") {
-        use cs_plugin::{PanelButton, PanelField, PanelSection, PausePanel};
+        use cs_plugin::{PanelButton, PanelField, PanelSection, PausePanel, Setting, SettingKind};
         let button = |label: &str, command: &str| PanelButton { label: label.to_owned(), command: command.to_owned(), clears: true };
         let names = |n: &[&str]| PanelField::Choice { options: n.iter().map(|s| (*s).to_owned()).collect() };
         let text = |p: &str| PanelField::Text { placeholder: p.to_owned() };
         let section = |title: &str, fields, buttons, list| PanelSection { title: title.to_owned(), fields, buttons, list };
-        view.set_panels(vec![PausePanel {
-            title: "Example".to_owned(),
-            sections: vec![
-                section("Fields", vec![text("Text"), names(&["First", "Second", "Third"]), PanelField::Toggle { label: "A switch".to_owned() }], vec![button("Run", "echo {0} {1} {2}")], false),
-                section("List (3)", Vec::new(), ["alpha", "bravo", "> charlie"].iter().map(|n| button(n, "echo x")).collect(), true),
-            ],
-        }]);
+        let setting = |label: &str, kind, value: &str| PanelField::Setting { setting: Setting { cvar: label.to_owned(), label: label.to_owned(), kind, default: String::new() }, value: value.to_owned() };
+        view.set_panels(vec![
+            PausePanel {
+                title: "Frag counter".to_owned(),
+                sections: vec![section(
+                    "",
+                    vec![
+                        setting("Show the counter", SettingKind::Switch, "1"),
+                        setting("Text size", SettingKind::Slider { from: 14.0, to: 48.0, step: 1.0 }, "22"),
+                        setting("Place", SettingKind::Choice(vec!["Left".to_owned(), "Right".to_owned()]), "1"),
+                        setting("Label", SettingKind::Text, "Frags"),
+                    ],
+                    Vec::new(),
+                    false,
+                )],
+            },
+            PausePanel {
+                title: "Example".to_owned(),
+                sections: vec![
+                    section("Fields", vec![text("Text"), names(&["First", "Second", "Third"]), PanelField::Toggle { label: "A switch".to_owned() }, names(&["One", "Two"])], vec![button("Run", "echo {0} {1} {2} {3}")], false),
+                    section("Two buttons", vec![names(&["First", "Second"]), text("Text")], vec![button("Run", "echo {0} {1}"), button("Stop", "echo {0}")], false),
+                    section("Buttons alone", Vec::new(), vec![button("Run", "echo a"), button("Stop", "echo b"), button("Something longer", "echo c")], false),
+                    section("List (5)", Vec::new(), ["alpha", "bravo", "charlie", "delta", "> echo"].iter().map(|n| button(n, "echo x")).collect(), true),
+                ],
+            },
+        ]);
     }
     let mut gpu = cs2_panorama::gpu::Offline::new().ok_or("no GPU")?;
     if let Some(d) = pano.render(&mut view.doc, width, height, 0.0) {
@@ -198,14 +233,38 @@ fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) ->
     let pair = |v: &str| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)));
     let mut now = 0.0;
     for a in args {
+        // Each step drawn, as frames come between them; each click's transitions run out before
+        // the next.
+        let steps = if let Some((x, y)) = a.strip_prefix("--move=").and_then(pair) {
+            vec![(Input::Pointer(x, y), 0.05)]
+        } else if let Some((x, y)) = a.strip_prefix("--click=").and_then(pair) {
+            vec![(Input::Pointer(x, y), 0.05), (Input::Button(true), 0.05), (Input::Button(false), 0.5), (Input::Pointer(x, y), 0.5)]
+        } else {
+            Vec::new()
+        };
+        for (input, wait) in steps {
+            for action in view.input(input) {
+                println!("{a}: {action:?}");
+            }
+            now += wait;
+            refresh(&mut view, &mut pano);
+            if let Some(d) = pano.render(&mut view.doc, width, height, now) {
+                if !d.sounds.is_empty() {
+                    println!("{a}: sounds {:?}", d.sounds);
+                }
+                gpu.update(d);
+            }
+        }
         if let Some(key) = a.strip_prefix("--bindkey=") {
             for action in view.key(key) {
                 println!("{a}: {action:?}");
             }
-        } else if let Some((x, y)) = a.strip_prefix("--move=").and_then(pair) {
-            view.input(Input::Pointer(x, y));
+        } else if let Some(n) = a.strip_prefix("--wheel=").and_then(|n| n.parse().ok()) {
+            view.input(Input::Wheel(n));
         } else if let Some(text) = a.strip_prefix("--type=") {
             view.input(Input::Text(text.to_owned()));
+        } else if let Some(text) = a.strip_prefix("--paste=") {
+            view.input(Input::Paste(text.to_owned()));
         } else if let Some(key) = a.strip_prefix("--key=") {
             let key = match key {
                 "enter" => Key::Enter,
@@ -215,23 +274,9 @@ fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) ->
             for action in view.input(Input::Key(key)) {
                 println!("{a}: {action:?}");
             }
-        } else if let Some((x, y)) = a.strip_prefix("--click=").and_then(pair) {
-            // Each step drawn, as frames come between them; each click's transitions run out
-            // before the next.
-            for (input, wait) in [(Input::Pointer(x, y), 0.05), (Input::Button(true), 0.05), (Input::Button(false), 0.5), (Input::Pointer(x, y), 0.5)] {
-                for action in view.input(input) {
-                    println!("{a}: {action:?}");
-                }
-                now += wait;
-                if let Some(d) = pano.render(&mut view.doc, width, height, now) {
-                    if !d.sounds.is_empty() {
-                        println!("{a}: sounds {:?}", d.sounds);
-                    }
-                    gpu.update(d);
-                }
-            }
         }
     }
+    refresh(&mut view, &mut pano);
     if let Some(d) = pano.render(&mut view.doc, width, height, now + 1.0) {
         gpu.update(d);
     }
@@ -243,6 +288,15 @@ fn game(out: &str, (width, height): (u32, u32), args: &[String], pause: bool) ->
     let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([90, 96, 100, 255]));
     gpu.composite(&mut image, width, height);
     image.save(out).map_err(|e| format!("{out}: {e}"))
+}
+
+/// What the settings read of the games' files; the size of a spray's file they make.
+fn refresh(view: &mut cs2_menu::game::GameView, pano: &mut Panorama) {
+    match view.refresh(pano) {
+        Some(cs2_menu::game::Action::Spray(wad)) => println!("spray: {} bytes", wad.len()),
+        Some(action) => println!("{action:?}"),
+        None => {}
+    }
 }
 
 fn dump(tree: &Tree, i: usize, depth: usize) {

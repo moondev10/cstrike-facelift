@@ -4,8 +4,10 @@
 // up to four bones a vertex, the normal maps' decoding and a per-pixel light's reach.
 
 struct Frame {
+    // The world about the camera to clip space, and model space into it: far from the map's
+    // middle the world's own coordinates are too coarse for what is a hair apart on a model
+    // (the bomb's screen over its glass).
     view_proj: mat4x4<f32>,
-    // Model space into the world.
     model: mat4x4<f32>,
     // Unit direction the light travels; for first-person legs drawn over the world, the depth
     // (0 near, 1 far) their own start at.
@@ -23,7 +25,10 @@ struct Frame {
     rain: vec4<f32>,
     frost: vec4<f32>,
     heat: vec4<f32>,
-    // The light arriving from around per direction (+X, -X, +Y, -Y, +Z, -Z).
+    // The light arriving from around per direction (+X, -X, +Y, -Y, +Z, -Z); in the first's w
+    // a StatTrak module's g_nStatTrakValue and 1 (0: no module), in the second's how far down
+    // its detail texture the bomb's code is as typed so far, in the third's how bright its
+    // light is.
     around: array<vec4<f32>, 6>,
     // csgo_character's eyeballs (S_EYEBALLS), the left then the right, in the world: where
     // the ball is (xyz) and the model's scale, the way it looks, its sideways and its up.
@@ -89,15 +94,28 @@ fn vs_main(v: VertexIn) -> VertexOut {
     let skin = frame.bones[v.bones.x] * v.weights.x + frame.bones[v.bones.y] * v.weights.y
         + frame.bones[v.bones.z] * v.weights.z + frame.bones[v.bones.w] * v.weights.w;
     let to_world = frame.model * skin;
-    let world = to_world * vec4<f32>(v.pos, 1.0);
-    out.clip = frame.view_proj * world;
+    let placed = to_world * vec4<f32>(v.pos, 1.0);
+    out.clip = frame.view_proj * placed;
     out.depth = out.clip.w;
     out.beyond = -1.0;
-    out.world = world.xyz;
+    out.world = placed.xyz + frame.eye.xyz;
     out.normal = (to_world * vec4<f32>(v.normal, 0.0)).xyz;
     // A mirrored view model flips the bitangent.
     out.tangent = vec4<f32>((to_world * vec4<f32>(v.tangent.xyz, 0.0)).xyz, v.tangent.w * frame.params.w);
     out.uv = v.uv;
+    // csgo_weapon's S_STATTRAK: a digit's quad (V under 0) has its place in U's whole part, from
+    // 1 for the hundred thousands to 6; its texture column goes to that digit's in the atlas's
+    // sixteen, whose first is an unlit 0 for the places before the number, then 0 to 9.
+    if frame.around[0].w > 0.0 && v.uv.y < 0.0 {
+        let place = floor(v.uv.x) - 1.0;
+        let i = clamp(i32(place), 0, 5);
+        var above = u32(frame.around[0].w) - 1u;
+        for (var k = i; k < 5; k = k + 1) {
+            above = above / 10u;
+        }
+        let column = above % 10u + select(0u, 1u, above != 0u || i == 5);
+        out.uv.x = v.uv.x + (f32(column) - place) * 0.0625;
+    }
     out.uv2 = v.uv2;
     out.object = (skin * vec4<f32>(v.pos, 1.0)).xyz;
     out.object_normal = (skin * vec4<f32>(v.normal, 0.0)).xyz;

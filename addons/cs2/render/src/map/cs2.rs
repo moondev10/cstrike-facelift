@@ -194,7 +194,7 @@ fn read(vpk: &Vpk, name: &str, map: &Cs2Map) -> cs2_assets::Result<Desc> {
             Some(materials.len() - 1)
         });
         if let Some(material) = material {
-            draws.push(DrawCall { material, first_index, count, base_vertex, instance });
+            draws.push(DrawCall { material, first_index, count, base_vertex, instance, turns: None });
         }
     }
     log::info!("CS2 map {name}: {} objects, {} environment maps ({} instances bound to one)", scene.objects.len(), env_maps.as_ref().map_or(0, |e| e.maps.len()), instances.iter().filter(|i| i.env.is_some()).count());
@@ -221,13 +221,18 @@ fn read(vpk: &Vpk, name: &str, map: &Cs2Map) -> cs2_assets::Result<Desc> {
         .filter(|e| matches!(e.str("classname"), Some("info_player_terrorist" | "info_player_counterterrorist" | "info_player_start")))
         .filter_map(|e| Some((vec3_of(e, "origin")?, vec3_of(e, "angles").unwrap_or(Vec3::ZERO))))
         .collect();
-    // The cameras and the preview models (characters, items) a menu's scene names.
+    // The cameras and the preview models (characters, items) a menu's scene names, and where it has
+    // the pet, which has no name.
     let points = scene
         .entities
         .iter()
-        .filter(|e| matches!(e.str("classname"), Some("point_camera_vertical_fov" | "csgo_player_previewmodel" | "csgo_item_previewmodel")))
         .filter_map(|e| {
-            let name = e.str("targetname")?;
+            let class = e.str("classname")?;
+            let name = match class {
+                "point_camera_vertical_fov" | "csgo_player_previewmodel" | "csgo_item_previewmodel" => e.str("targetname")?,
+                "cs_pet_placement" => class,
+                _ => return None,
+            };
             Some(Point { name: name.strip_prefix("[PR#]").unwrap_or(name).to_owned(), origin: vec3_of(e, "origin")?, angles: vec3_of(e, "angles").unwrap_or(Vec3::ZERO), fov: number(e, "VerticalFOV"), lens: lens(e) })
         })
         .collect();

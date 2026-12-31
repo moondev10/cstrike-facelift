@@ -3,7 +3,7 @@
 //!
 //! - [`vfx`]: CS2's own compiled shaders as wgpu pipelines, and its textures on the GPU;
 //! - [`models`]: CS2 models with their materials (`csgo_weapon`'s shading) and the skins CS2
-//!   generates for them;
+//!   generates for them ([`compress`]ed as CS2 compresses them);
 //! - [`map`]: a CS2 map, drawn from its compiled world and baked lighting;
 //! - [`sky`]: CS2's skies, drawn by CS2's sky shader;
 //! - [`post`]: CS2's post-processing of the frame's high-range light, and the frame's passes
@@ -22,6 +22,7 @@ macro_rules! shader {
 }
 
 pub mod aoproxy;
+pub mod compress;
 pub mod crosshair;
 pub mod dof;
 pub mod exposure;
@@ -36,6 +37,7 @@ pub mod scope;
 pub mod shadows;
 pub mod sky;
 pub mod smoke;
+mod smoke_passes;
 pub mod smoke_render;
 pub mod ssao;
 pub mod vfx;
@@ -59,6 +61,17 @@ pub struct Camera {
     pub eye: Vec3,
     pub size: (u32, u32),
     pub time: f64,
+}
+
+/// Whether box `[lo, hi]` is at least partly in the view `clip` takes its space into the clip
+/// space of (x and y within ±w, z within 0..w): not wholly behind any of the view's planes, its
+/// corner farthest along each plane's normal tried.
+pub fn in_view(clip: Mat4, [lo, hi]: [Vec3; 2]) -> bool {
+    let (x, y, z, w) = (clip.row(0), clip.row(1), clip.row(2), clip.row(3));
+    [w + x, w - x, w + y, w - y, z, w - z].into_iter().all(|plane| {
+        let n = plane.truncate();
+        n.dot(Vec3::select(n.cmpge(Vec3::ZERO), hi, lo)) + plane.w >= 0.0
+    })
 }
 
 /// One of a frame's draws: its buffer writes (staged by the caller and copied before anything

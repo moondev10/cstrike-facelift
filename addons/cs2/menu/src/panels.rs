@@ -1,10 +1,10 @@
 //! The plugins' panels on the pause menu (not CS2's: [`cs_plugin::PausePanel`]), where CS2's
 //! pause menu has its scoreboard (left out here): a box each, its title and sections, a
 //! section's title, its fields (CS2's text entries and drop-downs) and its buttons, which run
-//! their console text with the fields' values.
+//! their console text with the fields' values; a plugin's settings a row each, set at once.
 
 use crate::legacy::node;
-use cs_plugin::{PanelField, PausePanel};
+use cs_plugin::{PanelField, PausePanel, Setting, SettingKind};
 use cs2_panorama::Document;
 use cs2_panorama::layout::Node;
 use cs2_panorama::ui::Event;
@@ -12,14 +12,17 @@ use cs2_panorama::ui::Event;
 /// The most fields side by side.
 const FIELDS_A_ROW: usize = 2;
 
+/// What a slider's number's id ends with.
+const NUMBER: &str = "-number";
+
 /// The panels' container (under `MainMenuInput`, shown in the pause menu only).
 pub const ROOT: &str = "PluginPanels";
 
-/// Their look [INFERENCE: CS2 has no such panel; its dark boxes and text sizes]: compact, and
-/// the column scrolls (the wheel over it, or its bar's thumb) where it is taller than the
-/// screen below its top.
+/// Their look [INFERENCE: CS2 has no such panel; its dark boxes and text sizes]: compact, under
+/// the pause bar (which a 4:3 screen has over them), and the column scrolls (the wheel over it,
+/// or its bar's thumb) where it is taller than the screen below its top.
 pub const CSS: &str = "
-#PluginPanels { flow-children: down; horizontal-align: left; vertical-align: top; margin-left: 48px; margin-top: 150px; width: 440px; max-height: 82%; overflow: squish scroll; }
+#PluginPanels { flow-children: down; horizontal-align: left; vertical-align: top; margin-left: 48px; margin-top: 176px; width: 440px; max-height: 79%; overflow: squish scroll; }
 #PluginPanels > .full-width { flow-children: down; }
 #PluginPanels > VerticalScrollBar { width: 6px; height: 100%; horizontal-align: right; }
 #PluginPanels > VerticalScrollBar > .ScrollThumb { width: 6px; min-height: 32px; background-color: #ffffff50; border-radius: 3px; }
@@ -42,6 +45,10 @@ pub const CSS: &str = "
 .plugin-panel__button:disabled { background-color: #ffffff0c; }
 .plugin-panel__button:disabled > Label { color: #ffffff40; }
 .plugin-panel__button > Label { vertical-align: center; font-size: 13px; color: #ffffff; text-transform: uppercase; }
+.plugin-panel__setting { height: 30px; }
+.plugin-panel__label { width: 38%; vertical-align: center; font-size: 13px; color: #ffffffcc; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-panel__setting Slider { width: fill-parent-flow( 1 ); height: 22px; vertical-align: center; }
+.plugin-panel__value { width: 52px; vertical-align: center; font-size: 13px; color: #ffffff; text-align: right; }
 .plugin-panel__list-row { margin-top: 2px; }
 .plugin-panel__list-row > .plugin-panel__button { width: 100%; height: 24px; margin-right: 0px; }
 .plugin-panel__list-row > .plugin-panel__button > Label { text-transform: none; font-size: 13px; }
@@ -69,6 +76,8 @@ enum Field {
     /// A drop-down and its option picked.
     Choice { dropdown: usize, picked: usize },
     Toggle(usize),
+    /// A setting's control; the label a slider's number is in.
+    Setting { control: usize, number: Option<usize> },
 }
 
 impl Panels {
@@ -95,10 +104,17 @@ impl Panels {
             let Some(fields) = panels.get(p).and_then(|p| p.sections.get(s)).map(|s| &s.fields) else { continue };
             let was = self.built.get(p).and_then(|p| p.sections.get(s)).map(|s| &s.fields);
             for (k, field) in section.fields.iter_mut().enumerate() {
+                if let (Field::Setting { control, number }, Some(PanelField::Setting { setting, value })) = (&*field, fields.get(k)) {
+                    let same = matches!(was.and_then(|f| f.get(k)), Some(PanelField::Setting { value: old, .. }) if old == value);
+                    if !same && stand(doc, *control, setting) != *value {
+                        put(doc, (*control, *number), setting, value);
+                    }
+                    continue;
+                }
                 let (Field::Choice { dropdown, picked }, Some(PanelField::Choice { options })) = (field, fields.get(k)) else { continue };
                 let old = was.and_then(|f| f.get(k)).and_then(|f| match f {
                     PanelField::Choice { options } => Some(options),
-                    PanelField::Text { .. } | PanelField::Toggle { .. } => None,
+                    PanelField::Text { .. } | PanelField::Toggle { .. } | PanelField::Setting { .. } => None,
                 });
                 if old == Some(options) {
                     continue;
@@ -153,14 +169,17 @@ impl Panels {
             .map(|(p, panel)| {
                 let mut children = vec![label("plugin-panel__title", &panel.title)];
                 for (s, section) in panel.sections.iter().enumerate() {
+                    let settings: Vec<Node> = section.fields.iter().enumerate().filter_map(|(k, f)| if let PanelField::Setting { setting, .. } = f { Some(setting_node(&id(p, s, &format!("f{k}")), setting)) } else { None }).collect();
                     let fields: Vec<Node> = section
                         .fields
                         .iter()
                         .enumerate()
+                        .filter(|(_, f)| !matches!(f, PanelField::Setting { .. }))
                         .map(|(k, f)| match f {
                             PanelField::Text { placeholder } => node("TextEntry", &[("id", &id(p, s, &format!("f{k}"))), ("class", "SettingsTextEntry"), ("placeholder", placeholder), ("maxchars", "127")], Vec::new()),
                             PanelField::Choice { .. } => node("DropDown", &[("id", &id(p, s, &format!("f{k}"))), ("class", "PopupButton White")], Vec::new()),
-                            PanelField::Toggle { label } => node("ToggleButton", &[("id", &id(p, s, &format!("f{k}"))), ("text", label)], Vec::new()),
+                            PanelField::Setting { setting, .. } => setting_node("", setting),
+                            PanelField::Toggle { label } => node("ToggleButton", &[("id", &id(p, s, &format!("f{k}"))), ("class", crate::view::TOGGLE), ("text", label)], Vec::new()),
                         })
                         .collect();
                     let buttons: Vec<Node> = section.buttons.iter().enumerate().map(|(k, b)| node("Button", &[("id", &id(p, s, &format!("b{k}"))), ("class", "plugin-panel__button")], vec![label("", &b.label)])).collect();
@@ -173,6 +192,7 @@ impl Panels {
                     while fields.peek().is_some() {
                         rows.push(node("Panel", &[("class", "plugin-panel__row")], fields.by_ref().take(FIELDS_A_ROW).collect()));
                     }
+                    rows.extend(settings);
                     // A list: one button a row, the row's width.
                     if section.list {
                         rows.extend(buttons.into_iter().map(|b: Node| node("Panel", &[("class", "plugin-panel__row plugin-panel__list-row")], vec![b])));
@@ -192,10 +212,18 @@ impl Panels {
                 let fields = (0..section.fields.len())
                     .filter_map(|k| {
                         let f = doc.tree.find(shown, &id(p, s, &format!("f{k}")))?;
-                        Some(match section.fields[k] {
+                        Some(match &section.fields[k] {
                             PanelField::Text { .. } => Field::Text(f),
                             PanelField::Choice { .. } => Field::Choice { dropdown: f, picked: 0 },
                             PanelField::Toggle { .. } => Field::Toggle(f),
+                            PanelField::Setting { setting, value } => {
+                                let number = doc.tree.find(shown, &id(p, s, &format!("f{k}{NUMBER}")));
+                                if let SettingKind::Choice(options) = &setting.kind {
+                                    crate::settings::fill_options(doc, f, options);
+                                }
+                                put(doc, (f, number), setting, value);
+                                Field::Setting { control: f, number }
+                            }
                         })
                     })
                     .collect();
@@ -235,6 +263,22 @@ impl Panels {
         for section in &mut self.sections {
             let (p, s) = section.at;
             let Some(spec) = self.built.get(p).and_then(|p| p.sections.get(s)) else { continue };
+            if let Event::Toggled(c, _) | Event::Slid(c, _) | Event::SlideEnded(c, _) | Event::Chose(c, _) | Event::Typed(c) | Event::Submitted(c) = e
+                && let Some((number, PanelField::Setting { setting, value })) = section.fields.iter().zip(&spec.fields).find_map(|(f, field)| match f {
+                    Field::Setting { control, number } if *control == c => Some((*number, field)),
+                    _ => None,
+                })
+            {
+                let now = stand(doc, c, setting);
+                if let Some(number) = number {
+                    doc.tree.set_literal(number, &now);
+                    doc.touch(number);
+                }
+                if now != *value {
+                    out.push(format!("{} \"{now}\"", setting.cvar));
+                }
+                return true;
+            }
             // Enter in a typed field presses the first button.
             let pressed = match e {
                 Event::Activated(b) => section.buttons.iter().position(|&x| x == b),
@@ -279,7 +323,56 @@ fn values(doc: &Document, section: &Section, spec: &cs_plugin::PanelSection) -> 
             (Field::Text(t), _) => doc.tree.panels[*t].text.clone().unwrap_or_default(),
             (Field::Choice { picked, .. }, PanelField::Choice { options }) => options.get(*picked).cloned().unwrap_or_default(),
             (Field::Toggle(t), _) => if doc.tree.has_state(*t, cs2_panorama::css::PanelState::Selected) { "1" } else { "0" }.to_owned(),
-            (Field::Choice { .. }, _) => String::new(),
+            (Field::Choice { .. } | Field::Setting { .. }, _) => String::new(),
         })
         .collect()
+}
+
+/// A setting's row: its label, and beside it its control (a switch is both).
+fn setting_node(id: &str, setting: &Setting) -> Node {
+    let label = node("Label", &[("class", "plugin-panel__label"), ("text", &setting.label)], Vec::new());
+    let children = match setting.kind {
+        SettingKind::Switch => vec![node("ToggleButton", &[("id", id), ("class", crate::view::TOGGLE), ("text", &setting.label)], Vec::new())],
+        SettingKind::Slider { .. } => {
+            let number = node("Label", &[("id", &format!("{id}{NUMBER}")), ("class", "plugin-panel__value"), ("text", " ")], Vec::new());
+            vec![label, node("Slider", &[("id", id), ("class", "HorizontalSlider")], Vec::new()), number]
+        }
+        SettingKind::Choice(_) => vec![label, node("DropDown", &[("id", id), ("class", "PopupButton White")], Vec::new())],
+        SettingKind::Text => vec![label, node("TextEntry", &[("id", id), ("class", "SettingsTextEntry"), ("maxchars", "127")], Vec::new())],
+    };
+    node("Panel", &[("class", "plugin-panel__row plugin-panel__setting")], children)
+}
+
+/// What the control of `setting` stands at, as its cvar's value.
+fn stand(doc: &Document, control: usize, setting: &Setting) -> String {
+    let panel = &doc.tree.panels[control];
+    match setting.kind {
+        SettingKind::Switch => u8::from(doc.tree.has_state(control, cs2_panorama::css::PanelState::Selected)).to_string(),
+        SettingKind::Slider { from, to, .. } => setting.slid(from + panel.value * (to - from)),
+        SettingKind::Choice(_) => (panel.value as usize).to_string(),
+        SettingKind::Text => panel.text.as_deref().unwrap_or_default().replace('"', "'"),
+    }
+}
+
+/// Puts the control of `setting`, and its number, at its cvar's `value`.
+fn put(doc: &mut Document, (control, label): (usize, Option<usize>), setting: &Setting, value: &str) {
+    let number = value.trim().parse::<f32>().unwrap_or(0.0);
+    match setting.kind {
+        SettingKind::Switch => cs2_panorama::ui::set_selected(doc, control, number != 0.0),
+        SettingKind::Slider { from, to, .. } => {
+            doc.tree.set_value(control, ((number - from) / (to - from)).clamp(0.0, 1.0));
+        }
+        SettingKind::Choice(_) => {
+            cs2_panorama::ui::choose(doc, control, number as usize);
+        }
+        SettingKind::Text => {
+            doc.tree.set_literal(control, value);
+            doc.tree.set_class(control, "HasInput", !value.is_empty());
+        }
+    }
+    if let Some(label) = label {
+        doc.tree.set_literal(label, value);
+        doc.touch(label);
+    }
+    doc.touch(control);
 }

@@ -477,7 +477,11 @@ pub struct Shadows {
     layers: Vec<wgpu::TextureView>,
     pub caster_layout: wgpu::BindGroupLayout,
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
-    atlas: wgpu::TextureView,
+    /// The lights' shadow atlas; a texel while no scene's lights cast into it
+    /// ([`Shadows::make_atlas`]).
+    atlas: Mutex<wgpu::TextureView>,
+    /// The AO proxies' buffer and its depth, as the receivers' group has them.
+    ao: Mutex<[wgpu::TextureView; 2]>,
     lights: wgpu::Buffer,
     light_params: wgpu::Buffer,
     /// Per atlas square: the group a caster binds.
@@ -495,24 +499,12 @@ pub struct Shadows {
 
 impl Shadows {
     pub fn new(device: &wgpu::Device) -> Arc<Shadows> {
-        let depth_texture = |label: &str, (width, height, layers): (u32, u32, u32)| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        };
-        let texture = depth_texture("cs2 sun shadows", (size(), size(), LAYERS as u32));
+        let texture = depth_texture(device, "cs2 sun shadows", (size(), size(), LAYERS as u32));
         let layers = (0..LAYERS as u32)
             .map(|k| texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: k, array_layer_count: Some(1), ..Default::default() }))
             .collect();
         let array = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let atlas = depth_texture("cs2 light shadow atlas", (ATLAS, ATLAS, 1)).create_view(&Default::default());
+        let atlas = atlas(device, 1);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cs2 shadows"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -577,7 +569,8 @@ impl Shadows {
         let ao_params = uniform("cs2 AO proxy constants", size_of::<crate::aoproxy::Params>());
         let ao_gather = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("cs2 AO proxy depth"), ..Default::default() });
         let receivers = Receivers { layout: &layout, array: &array, compare: &sampler, buffer: &buffer, atlas: &atlas, lights: &lights, light_params: &light_params, ao_params: &ao_params, ao_gather: &ao_gather };
-        let group = receivers.group(device, &blank("cs2 no AO proxies", crate::aoproxy::FORMAT), &blank("cs2 no AO proxy depth", crate::aoproxy::DEPTH));
+        let ao = [blank("cs2 no AO proxies", crate::aoproxy::FORMAT), blank("cs2 no AO proxy depth", crate::aoproxy::DEPTH)];
+        let group = receivers.group(device, &ao);
         let caster_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cs2 shadow caster"),
             entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None }],
@@ -601,7 +594,8 @@ impl Shadows {
             layers,
             caster_layout,
             casters,
-            atlas,
+            atlas: Mutex::new(atlas),
+            ao: Mutex::new(ao),
             lights,
             light_params,
             light_casters,
@@ -615,7 +609,25 @@ impl Shadows {
     /// The lights' shadow atlas (depth), for what reads it apart from the receivers (CS2's
     /// world particles, [`crate::particle_scene`]).
     pub fn atlas(&self) -> wgpu::TextureView {
-        self.atlas.clone()
+        self.atlas.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The lights' shadow atlas is there for the frame to come: some of its lights cast. (64
+    /// megabytes, which a level of the game's, its lamps baked, has no use for.)
+    pub fn make_atlas(&self, device: &wgpu::Device) {
+        self.set_atlas(device, ATLAS);
+    }
+
+    /// The lights' shadow atlas is let go, till a scene's lights cast again.
+    pub fn let_atlas_go(&self, device: &wgpu::Device) {
+        self.set_atlas(device, 1);
+    }
+
+    fn set_atlas(&self, device: &wgpu::Device, side: u32) {
+        if self.atlas().texture().width() != side {
+            *self.atlas.lock().unwrap_or_else(PoisonError::into_inner) = atlas(device, side);
+            self.regroup(device);
+        }
     }
 
     /// The group receivers bind this frame.
@@ -625,18 +637,25 @@ impl Shadows {
 
     /// Binds the AO proxies' buffer (`buffer`) and its depth (`depth`) for the receivers.
     pub fn set_ao(&self, device: &wgpu::Device, buffer: &wgpu::TextureView, depth: &wgpu::TextureView) {
+        *self.ao.lock().unwrap_or_else(PoisonError::into_inner) = [buffer.clone(), depth.clone()];
+        self.regroup(device);
+    }
+
+    /// The receivers' group anew, of the atlas and the AO proxies' buffers there are now.
+    fn regroup(&self, device: &wgpu::Device) {
+        let ao = self.ao.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let receivers = Receivers {
             layout: &self.layout,
             array: &self.array,
             compare: &self.compare,
             buffer: &self.buffer,
-            atlas: &self.atlas,
+            atlas: &self.atlas(),
             lights: &self.lights,
             light_params: &self.light_params,
             ao_params: &self.ao_params,
             ao_gather: &self.ao_gather,
         };
-        *self.group.lock().unwrap_or_else(PoisonError::into_inner) = receivers.group(device, buffer, depth);
+        *self.group.lock().unwrap_or_else(PoisonError::into_inner) = receivers.group(device, &ao);
     }
 
     /// The buffer of the AO proxies' constants the receivers read ([`crate::aoproxy::Params`]).
@@ -775,7 +794,7 @@ impl Shadows {
     /// square is drawn) or kept; each square drawn after [`Shadows::tile`]. One pass for all
     /// the squares: a pass each costs more than their draws.
     pub fn atlas_pass<'a>(&self, encoder: &'a mut wgpu::CommandEncoder, clear: bool) -> wgpu::RenderPass<'a> {
-        depth_pass(encoder, "cs2 light shadow", &self.atlas, clear)
+        depth_pass(encoder, "cs2 light shadow", &self.atlas(), clear)
     }
 
     /// `pass` (an [`Shadows::atlas_pass`]) set to draw into atlas square `k` of this frame
@@ -804,7 +823,7 @@ struct Receivers<'a> {
 }
 
 impl Receivers<'_> {
-    fn group(&self, device: &wgpu::Device, ao_buffer: &wgpu::TextureView, ao_depth: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn group(&self, device: &wgpu::Device, [ao_buffer, ao_depth]: &[wgpu::TextureView; 2]) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cs2 shadows"),
             layout: self.layout,
@@ -822,6 +841,24 @@ impl Receivers<'_> {
             ],
         })
     }
+}
+
+fn depth_texture(device: &wgpu::Device, label: &str, (width, height, layers): (u32, u32, u32)) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+/// A shadow atlas for the lights, `side` texels a side.
+fn atlas(device: &wgpu::Device, side: u32) -> wgpu::TextureView {
+    depth_texture(device, "cs2 light shadow atlas", (side, side, 1)).create_view(&Default::default())
 }
 
 fn depth_pass<'a>(encoder: &'a mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureView, clear: bool) -> wgpu::RenderPass<'a> {

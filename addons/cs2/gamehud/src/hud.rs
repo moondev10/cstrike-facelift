@@ -19,10 +19,11 @@ use cs_client::weapons::id;
 use cs_plugin::ChatEdit;
 use cs2_hud::avatar::SteamAvatar;
 use cs2_hud::chat::{Chat, ChatLine, HISTORY};
-use cs2_hud::controllers::{Ammo, Bomb, CounterPlayer, HealthAmmo, Money, ReserveIcon, Team, TeamCounter};
+use cs2_hud::controllers::{Ammo, Bomb, CounterPlayer, HealthAmmo, Money, ReserveIcon, Team, TeamCounter, Watched};
 use cs2_hud::deathnotice::{DeathNotices, Notice, Who};
+use cs2_hud::econ::Dress;
 use cs2_hud::radar::{MapImage, Radar, RadarBomb, RadarMap, RadarPlayer};
-use cs2_hud::scoreboard::{ScorePlayer, Scoreboard, Status, TeamScore, Timeline};
+use cs2_hud::scoreboard::{ScorePlayer, Scoreboard, Status, TeamScore, Timeline, Voice};
 use cs2_hud::weaponselection::{SLOTS, Weapon, WeaponSelection};
 use cs2_panorama::style::Color;
 use cs2_hud::targetid::TargetId;
@@ -49,7 +50,7 @@ const FIXED: [(&str, &str); 4] = [cs2_hud::RADAR, cs2_hud::TEAM_COUNTER, cs2_hud
 pub struct Cs2Hud {
     worker: Worker,
     /// The elements as last drawn.
-    frames: cs2_screen::Frames,
+    frames: cs2_screen::Shown,
     /// The overview last asked for, and its map (`None` when its image did not load).
     overview: Option<(Overview, Option<RadarMap>)>,
     buy: Cs2Buy,
@@ -106,6 +107,11 @@ pub struct Cs2Hud {
     scoreboard_mouse: bool,
     scoreboard_wheel: i64,
     cursor: (i32, i32),
+    /// Its clickable rows as last drawn; the players whose rows were clicked, and what that did
+    /// to their voices (muted or not), until the client does it.
+    scoreboard_rows: Vec<cs2_panorama::Button>,
+    clicked: Vec<u8>,
+    mutes: Vec<(i32, bool)>,
 }
 
 /// The lines the chat's history keeps to scroll back through.
@@ -146,17 +152,21 @@ pub struct Inputs<'a> {
     pub target_id: bool,
     /// CS2's `cl_teamcounter_playercount_instead_of_avatars`.
     pub player_counts: bool,
+    /// The fight with each player ([`cs_plugin::HudInputs::fight`]).
+    pub fight: &'a dyn Fn(usize) -> cs_plugin::Fight,
     /// The players (entities) that are the game's own bots.
     pub ours: &'a [usize],
+    /// The music kit chosen (its name), empty for none.
+    pub music_kit: &'a str,
 }
 
 impl Cs2Hud {
-    /// Starts the HUD's thread, which loads it from the CS2 install (text in `language`); its
-    /// elements are drawn with `device`.
+    /// Starts the HUD's thread, which loads it from the CS2 install (text in `language`) and
+    /// draws its elements with `device`.
     pub fn spawn(language: &str, device: &wgpu::Device, queue: &wgpu::Queue) -> Cs2Hud {
         Cs2Hud {
-            worker: Worker::spawn(language),
-            frames: cs2_screen::Frames::new(device, queue, ELEMENTS.len()),
+            worker: Worker::spawn(language, device, queue),
+            frames: cs2_screen::Shown::new(ELEMENTS.len()),
             overview: None,
             buy: Cs2Buy::default(),
             team: Cs2Team::default(),
@@ -187,12 +197,16 @@ impl Cs2Hud {
             scoreboard_mouse: false,
             scoreboard_wheel: 0,
             cursor: (0, 0),
+            scoreboard_rows: Vec::new(),
+            clicked: Vec::new(),
+            mutes: Vec::new(),
         }
     }
 
     /// An event while the scoreboard shows: the right button puts the mouse on it (CS2's
     /// `cl_scoreboard_mouse_enable_binding` default, `+attack2`), which then takes the buttons
-    /// and the wheel (its tables scroll). Whether it took the event.
+    /// (the left one on a player's row mutes their voice, or lets it be heard again) and the
+    /// wheel (its tables scroll). Whether it took the event.
     pub fn scoreboard_input(&mut self, event: &WindowEvent, cursor: (i32, i32)) -> bool {
         self.cursor = cursor;
         if !self.scoreboard_shown {
@@ -201,6 +215,10 @@ impl Cs2Hud {
         match event {
             WindowEvent::MouseInput { button: MouseButton::Right, state: ElementState::Pressed, .. } if !self.scoreboard_mouse => {
                 self.scoreboard_mouse = true;
+                true
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, .. } if self.scoreboard_mouse => {
+                self.clicked.extend(cs2_hud::scoreboard::row_at(&self.scoreboard_rows, cursor));
                 true
             }
             WindowEvent::MouseInput { .. } => self.scoreboard_mouse,
@@ -213,6 +231,19 @@ impl Cs2Hud {
             }
             _ => false,
         }
+    }
+
+    /// The scoreboard does not show (it hides, or GameUI covers the HUD, which then does not
+    /// draw): the mouse is off it, its rows take no click and those taken do nothing.
+    pub fn leave_scoreboard(&mut self) {
+        (self.scoreboard_shown, self.scoreboard_mouse, self.scoreboard_wheel) = (false, false, 0);
+        self.scoreboard_rows.clear();
+        self.clicked.clear();
+    }
+
+    /// The players muted (`true`) or heard again by clicks on the scoreboard since the last call.
+    pub fn take_mutes(&mut self) -> Vec<(i32, bool)> {
+        std::mem::take(&mut self.mutes)
     }
 
     /// The mouse is on the scoreboard (the cursor shows).
@@ -251,9 +282,17 @@ impl Cs2Hud {
         let map = self.radar_map(&hud.overview, fs);
         let shown = hud.snapshot(eng);
         self.in_team = matches!(shown.team, 1 | 2);
+        let local = hud.local_index(eng);
+        // The player watched in the chase and in-eye cameras (not the free ones or the map's).
+        let watched = shown.spectating.filter(|s| matches!(s.mode, 1 | 2 | 4) && s.target > 0).and_then(|s| Some((s.target, eng.player_info(s.target as i32)?)));
+        if watched.is_some() {
+            // The kill flags are of the local player's life, which is over: none by another's
+            // name, nor again between two players watched.
+            self.life.kills.clear();
+        }
         // CS2's `cl_hud_color`: 0 the team's.
         let mut state = hud_state(&shown, &self.life, eng.cvar("cl_hud_color") as i32, (width, height));
-        state.radar = radar(hud, eng, shown.alive, map);
+        state.radar = radar(hud, eng, local.filter(|_| shown.alive), map);
         // The spectator bar DUCK opens, its texts the original's.
         match &shown.spectator_menu {
             Some(menu) => {
@@ -266,13 +305,10 @@ impl Cs2Hud {
             }
             None => (self.spec_bar, self.spec_open) = (None, None),
         }
-        // The player watched in the chase and in-eye cameras (not the free ones or the map's),
-        // in its team's colours.
-        if let Some(spec) = shown.spectating.filter(|s| matches!(s.mode, 1 | 2 | 4) && s.target > 0)
-            && let Some(info) = eng.player_info(spec.target as i32)
-        {
-            state.health_ammo.spectated = Some(info.name.clone());
-            state.health_ammo.team = team_of(hud.players.get(spec.target).map_or(0, |p| p.teamnumber));
+        // The player watched, in its team's colours.
+        if let Some((target, info)) = watched {
+            state.health_ammo.spectated = Some(Watched { name: info.name, health: (inputs.fight)(target).health });
+            state.health_ammo.team = team_of(hud.players.get(target).map_or(0, |p| p.teamnumber));
         }
         // A slot without frags or deaths holds a new player, or one whose score was reset.
         for (n, p) in hud.players.iter().enumerate().skip(1) {
@@ -281,22 +317,27 @@ impl Cs2Hud {
             }
         }
         self.rules.poll(inputs.server, &eng.level_name());
-        let timeline = timeline(hud, eng, &mut self.tally, &self.rules);
-        state.scoreboard = scoreboard(hud, eng, &self.tally, inputs.loadout, timeline, inputs.ours);
+        self.tally.count_living(|| living(hud, eng));
+        state.scoreboard = scoreboard(hud, eng, local, (&self.tally, &self.rules), inputs.loadout, inputs.ours);
+        state.scoreboard.music_kit = Some(inputs.music_kit).filter(|k| !k.is_empty() && state.scoreboard.visible).map(str::to_owned);
         // The mouse on the scoreboard till it hides.
         self.scoreboard_shown = state.scoreboard.visible;
         if !self.scoreboard_shown {
-            (self.scoreboard_mouse, self.scoreboard_wheel) = (false, 0);
+            self.leave_scoreboard();
         }
-        let units = cs2_panorama::REFERENCE_HEIGHT / height.max(1) as f32;
+        let units = 1.0 / cs2_panorama::unit_scale((width, height));
         state.scoreboard.mouse = self.scoreboard_mouse.then_some((self.cursor.0 as f32 * units, self.cursor.1 as f32 * units));
         state.scoreboard.wheel = self.scoreboard_wheel;
+        state.scoreboard.hover = state.scoreboard.mouse.and_then(|_| cs2_hud::scoreboard::row_at(&self.scoreboard_rows, self.cursor));
+        for player in self.clicked.drain(..).map(i32::from) {
+            self.mutes.push((player, !hud.voice_muted(player, eng)));
+        }
         let view = hud.view_state(eng);
-        let local = hud.local_index(eng).and_then(|l| hud.players.get(l));
+        let me = local.and_then(|l| hud.players.get(l));
         let cx = Context {
             team: view.local_team,
             money: view.money,
-            owned: Owned { weapons: inputs.weapons, armor: shown.armor > 0, helmet: shown.helmet, defuser: local.is_some_and(|p| p.has_defuse_kit) },
+            owned: Owned { weapons: inputs.weapons, armor: shown.armor > 0, helmet: shown.helmet, defuser: me.is_some_and(|p| p.has_defuse_kit) },
             level: &view.level_name,
             cursor: hud.viewport.cursor(),
             rebuy_key: inputs.rebuy_key.clone(),
@@ -306,7 +347,7 @@ impl Cs2Hud {
         };
         let open = matches!(hud.viewport.open_menu(), Some(28 | 34)) && !hud.viewport.scoreboard_shown();
         state.buy_menu = self.buy.state(open, &cx, fs, inputs.localize);
-        let team = crate::team::Context { team: view.local_team, teams: teams(hud, eng, inputs.loadout), spectate: hud.viewport.can_spectate(&view), cursor: hud.viewport.cursor() };
+        let team = || crate::team::Context { team: view.local_team, teams: teams(hud, eng, inputs.loadout), spectate: hud.viewport.can_spectate(&view), cursor: hud.viewport.cursor() };
         state.team_select = self.team.state(hud.viewport.open_menu() == Some(2), hud.viewport.scoreboard_shown(), team);
         state.class_select = self.windows.class_select(hud, eng, fs, inputs.localizer);
         state.text_window = self.windows.text_window(hud, eng, inputs.localizer);
@@ -323,7 +364,7 @@ impl Cs2Hud {
         }
         state.chat = self.chat_state(hud, inputs.chat.as_ref());
         // Who killed the local player, while dead, for 5 s.
-        state.killer = hud.local_index(eng).filter(|&l| hud.players[l].dead).and_then(|l| self.tally.last_death_of(l as i32)).filter(|d| d.at.elapsed() < Duration::from_secs(5)).and_then(|d| {
+        state.killer = local.filter(|&l| hud.players[l].dead).and_then(|l| self.tally.last_death_of(l as i32)).filter(|d| d.at.elapsed() < Duration::from_secs(5)).and_then(|d| {
             let k = usize::try_from(d.killer).ok().filter(|&k| k > 0 && k < hud.players.len());
             let suicide = d.killer == d.victim || k.is_none();
             let shown = if suicide { d.victim } else { d.killer };
@@ -332,19 +373,24 @@ impl Cs2Hud {
             let side = side_of(number);
             let knife = cs2_items::team_knife(inputs.loadout, side);
             let item = death_item(&d.weapon, knife).to_owned();
+            let fight = k.filter(|_| !suicide).map_or_else(cs_plugin::Fight::default, |k| (inputs.fight)(k));
+            let damage = |d: cs_plugin::Damage| cs2_hud::deathpanel::Damage { total: d.total, health: d.health, hits: d.hits };
             Some(cs2_hud::deathpanel::Killer {
                 name: info.name.clone(),
                 team: team_of(number),
                 agent: inputs.loadout.filter(|_| info.thisplayer).map(|l| l.teams[side].agent.clone()),
                 avatar: steam_avatar(eng, &info),
                 weapon: (d.weapon == "knife").then(|| knife.token.to_owned()),
-                finish: finish(inputs.loadout, side, &item),
+                // (The user's own name tag and counter are not on another player's gun.)
+                dress: Dress { finish: dress(inputs.loadout, side, &item).finish, ..Default::default() },
                 item,
-                health: k.map(|k| hud.players[k].health).filter(|&h| h > 0),
+                health: k.map(|k| hud.players[k].health).filter(|&h| h > 0).or(fight.health),
+                taken: damage(fight.taken),
+                given: damage(fight.given),
                 suicide,
             })
         });
-        state.death_notices = death_notices(hud, eng, &mut self.tally, inputs.loadout);
+        state.death_notices = death_notices(hud, eng, local, &mut self.tally, inputs.loadout);
         // The held weapon as the newest command leaves it, when the HUD knows it as owned: a
         // switch shows at once, as CS2's predicted one does, not with `CurWeapon` a tick or a
         // ping later (the old one selected again in between, once the menu's pick closed).
@@ -359,7 +405,6 @@ impl Cs2Hud {
         }
         let until = self.weapons_shown.2;
         state.weapon_selection.open |= (until - 1.0..until).contains(&hud.time);
-        let local = hud.local_index(eng).and_then(|l| hud.players.get(l));
         state.pain = shown.pain;
         state.menu = shown.menu.as_deref().map(cs2_hud::radio::lines);
         state.speakers = shown.speaking.iter().filter_map(|&i| eng.player_info(i as i32).map(|p| p.name.clone())).collect();
@@ -368,7 +413,7 @@ impl Cs2Hud {
         // played (not over, not in its freeze time) and the local player lives. More than
         // [`COUNTER_AVATARS`] on a side run over the radar: the counts then, whatever the round
         // (not in CS2, whose servers hold ten a side at most).
-        state.team_counter.players = counter_players(hud, eng, &self.tally, inputs.loadout, &shown);
+        state.team_counter.players = counter_players(hud, eng, local, &self.tally, inputs.loadout, &shown);
         let crowded = [true, false].into_iter().any(|ct| state.team_counter.players.iter().filter(|p| p.ct == ct).count() > COUNTER_AVATARS);
         state.team_counter.counts = crowded || (inputs.player_counts && shown.alive && view.freeze_over && !self.tally.round_over());
         let localize_arg = |a: String| if a.starts_with('#') { ((inputs.localize)(&a), a) } else { (a.clone(), a) };
@@ -378,7 +423,7 @@ impl Cs2Hud {
         });
         state.progress = shown.progress.map(|p| {
             use cs2_hud::progress::Kind;
-            let kind = match local {
+            let kind = match me {
                 Some(l) if l.teamnumber == 2 && l.has_defuse_kit => Kind::Defuse,
                 Some(l) if l.teamnumber == 2 => Kind::DefuseNoKit,
                 _ => Kind::Plant,
@@ -400,7 +445,7 @@ impl Cs2Hud {
             // server's `mp_c4timer` (the server rules').
             if token == "Bomb_Planted"
                 && args.is_empty()
-                && let Some(seconds) = self.rules.get("mp_c4timer").and_then(|v| v.trim().parse::<f32>().ok())
+                && let Some(seconds) = self.server_rule("mp_c4timer")
             {
                 args.push((seconds.round() as i32).to_string());
             }
@@ -408,7 +453,23 @@ impl Cs2Hud {
             cs2_hud::alerts::Alert { token, args, text: text.clone() }
         });
         state.target_id = TargetId { line: shown.status.as_ref().filter(|_| inputs.target_id).map(|s| (s.text.clone(), Color([s.color[0], s.color[1], s.color[2], 1.0]))) };
-        self.worker.update(&state);
+        self.worker.update(state);
+    }
+
+    /// The last round's winner (1 T, 2 CT, 0 a draw) and when it ended, and whether the next has
+    /// not started since.
+    pub fn round_ended(&self) -> (Option<(i32, Instant)>, bool) {
+        let team = |winner| match winner {
+            Some(Team::Terrorist) => 1,
+            Some(Team::Ct) => 2,
+            _ => 0,
+        };
+        (self.tally.ended().map(|(winner, at)| (team(winner), at)), self.tally.round_over())
+    }
+
+    /// The number the connected server's public cvar `name` holds, once the server told it.
+    pub fn server_rule(&self, name: &str) -> Option<f32> {
+        self.rules.get(name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite())
     }
 
     /// A chat line the client printed (`HudEngine::chat_line`) into the history: CS2's text for
@@ -436,14 +497,19 @@ impl Cs2Hud {
         self.chat_scroll = if notches > 0 { (self.chat_scroll + by).min(most) } else { self.chat_scroll.saturating_sub(by) };
     }
 
-    /// The chat: the message mode's line (`typing`: to the team) as its entry edits it, the
-    /// history as scrolled, and the lines of the prints the original shows; the caret blinks
+    /// The chat: the message mode's line (`typing`: to the team) as its entry edits it with the
+    /// history as scrolled, else the lines of the prints the original shows; the caret blinks
     /// every half second from the last edit.
     fn chat_state(&self, hud: &Hud, typing: Option<&(bool, String)>) -> Chat {
-        let mut prints: Vec<u32> = hud.chat_shown().collect();
-        prints.dedup();
-        let end = self.chat.len() - self.chat_scroll.min(self.chat.len());
-        let start = end.saturating_sub(HISTORY);
+        let (mut history, mut shown) = (Vec::new(), Vec::new());
+        if typing.is_some() {
+            let end = self.chat.len() - self.chat_scroll.min(self.chat.len());
+            history = self.chat.range(end.saturating_sub(HISTORY)..end).map(|(_, l, _)| l.clone()).collect();
+        } else {
+            let mut prints: Vec<u32> = hud.chat_shown().collect();
+            prints.dedup();
+            shown = self.chat.iter().filter(|(p, _, _)| prints.contains(p)).map(|(_, l, _)| l.clone()).collect();
+        }
         let selection = self.entry.selection();
         Chat {
             open: typing.is_some(),
@@ -452,8 +518,8 @@ impl Cs2Hud {
             caret_at: self.entry.caret(),
             selection: (selection.start, selection.end),
             caret: typing.is_some() && (self.caret_moved.elapsed().as_millis() / 500).is_multiple_of(2),
-            history: self.chat.range(start..end).map(|(_, l, _)| l.clone()).collect(),
-            shown: self.chat.iter().filter(|(p, _, _)| prints.contains(p)).map(|(_, l, _)| l.clone()).collect(),
+            history,
+            shown,
         }
     }
 
@@ -691,11 +757,12 @@ impl Cs2Hud {
         self.windows.page_rect()
     }
 
-    /// Draws what the HUD's thread drew since the last call.
+    /// Shows what the HUD's thread drew since the last call.
     pub fn receive(&mut self, renderer: &mut Renderer) {
-        let Some(mut update) = self.worker.frames() else { return };
+        let Some((mut update, painted)) = self.worker.take_drawn() else { return };
         self.sounds.append(&mut update.sounds);
-        let buttons = std::mem::take(&mut update.buttons);
+        let (rows, buttons) = std::mem::take(&mut update.buttons).into_iter().partition(cs2_hud::scoreboard::is_row);
+        self.scoreboard_rows = rows;
         self.spec_buttons = buttons.iter().filter(|b| (cs2_hud::specbar::PREV..cs2_hud::specbar::PICK + 0x00ff_ffff).contains(&b.action)).copied().collect();
         self.team.set_buttons(&buttons);
         self.windows.set_buttons(&buttons);
@@ -712,7 +779,7 @@ impl Cs2Hud {
                 }
             }
         }
-        self.frames.receive(renderer, update);
+        self.frames.receive(renderer, painted);
     }
 
     /// The elements as last drawn at `layer`: those standing in for HUD elements under the
@@ -733,6 +800,11 @@ impl Cs2Hud {
     /// The boxes of the [`FIXED`] elements shown, as last drawn.
     pub fn boxes(&self) -> Vec<[i32; 4]> {
         FIXED.iter().filter_map(|f| ELEMENTS.iter().position(|e| e == f)).filter_map(|k| self.frames.bounds(k)).collect()
+    }
+
+    /// The death panel's box while it shows, as last drawn.
+    pub fn death_panel(&self) -> Option<[i32; 4]> {
+        self.frames.bounds(ELEMENTS.iter().position(|e| *e == cs2_hud::DEATH_PANEL)?)
     }
 
     /// The radar map of the level's overview `o`, its image loaded once (`cle_LoadMapSprite`'s
@@ -796,10 +868,10 @@ fn cs2_formats(format: &str) -> Vec<String> {
 
 /// What CS2's radar shows when the original's would draw (`CHudHealth::Draw`'s conditions — the
 /// health shown, in first person, with a suit — with `drawradar` and `DrawRadar`'s living local
-/// player): the teammates and bomb `DrawRadar` shows, a teammate's view while its entity is
-/// current (the last packet carried it, as it carried the local player).
-fn radar(hud: &Hud, eng: &dyn HudEngine, alive: bool, map: Option<RadarMap>) -> Radar {
-    let Some(local) = hud.local_index(eng).filter(|_| alive && hud.draw_radar) else { return Radar::default() };
+/// player, `local`): the teammates and bomb `DrawRadar` shows, a teammate's view while its
+/// entity is current (the last packet carried it, as it carried the local player).
+fn radar(hud: &Hud, eng: &dyn HudEngine, local: Option<usize>, map: Option<RadarMap>) -> Radar {
+    let Some(local) = local.filter(|_| hud.draw_radar) else { return Radar::default() };
     let me = &hud.players[local];
     if me.dead {
         return Radar::default();
@@ -835,10 +907,17 @@ fn side_of(number: i32) -> usize {
     if number == 1 { cs2_items::loadout::T } else { cs2_items::loadout::CT }
 }
 
-/// The finish (a paint kit) team `side` has on the CS2 item with equipment icon `icon` (the
-/// item's name without `weapon_`) as `loadout` has it.
-fn finish(loadout: Option<&cs2_items::Loadout>, side: usize, icon: &str) -> Option<String> {
-    loadout?.teams.get(side)?.skins.get(&format!("weapon_{icon}")).map(|s| s.paint.clone())
+/// The finish, the counter and the name tag team `side` has on the CS2 item with equipment icon
+/// `icon` (the item's name without `weapon_`) as `loadout` has it.
+fn dress(loadout: Option<&cs2_items::Loadout>, side: usize, icon: &str) -> Dress {
+    let Some(team) = loadout.and_then(|l| l.teams.get(side)) else { return Dress::default() };
+    let item = format!("weapon_{icon}");
+    Dress {
+        finish: team.skins.get(&item).map(|s| s.paint.clone()),
+        stat_trak: team.stat_trak.contains(&item),
+        knife: cs2_items::KNIVES.iter().any(|k| k.item == item),
+        name_tag: team.name_tags.get(&item).cloned(),
+    }
 }
 
 /// The CS2 item standing in for a death message's weapon (`knife`: the killer's team's knife as
@@ -856,9 +935,9 @@ fn death_item<'a>(weapon: &'a str, knife: &'static cs2_items::Knife) -> &'a str 
 /// the CS2 item standing in for it (the knife the killer's team carries in `loadout`). As
 /// `CCSGO_HudDeathNotice` reads a death: none killing (the world) or oneself is a suicide, the
 /// victim's name then in the killer's place in the killer's colour (none for the world).
-fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match, loadout: Option<&cs2_items::Loadout>) -> DeathNotices {
+fn death_notices(hud: &Hud, eng: &dyn HudEngine, local: Option<usize>, tally: &mut Match, loadout: Option<&cs2_items::Loadout>) -> DeathNotices {
     use cs2_hud::deathnotice::{FADE_OUT, LIFETIME, LOCAL_LIFETIME_MOD};
-    let local = hud.local_index(eng).map(|l| l as i32);
+    let local = local.map(|l| l as i32);
     let lifetime = |d: &Death| if local.is_some_and(|l| d.killer == l || d.victim == l) { LIFETIME * LOCAL_LIFETIME_MOD } else { LIFETIME };
     let team = |n: i32| usize::try_from(n).ok().and_then(|n| hud.players.get(n)).map_or(0, |p| p.teamnumber);
     let who = |n: i32| {
@@ -889,10 +968,10 @@ fn death_notices(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match, loadout: Opt
     DeathNotices { notices }
 }
 
-/// The weapon selection: the weapons owned as the CS2 items standing in for them, with the
-/// finishes the shown player's team has on them in `loadout` (the knife the team carries
-/// there), the one `held`, the weapon menu's pick while it is open, the slots' keys (`slot1`…),
-/// the grenades one can carry as pips, the defuse kit.
+/// The weapon selection: the weapons owned as the CS2 items standing in for them, dressed as
+/// the shown player's team has them in `loadout` (the knife the team carries there), the one
+/// `held`, the weapon menu's pick while it is open, the slots' keys (`slot1`…), the grenades
+/// one can carry as pips, the defuse kit.
 fn weapon_selection(shown: &HudSnapshot, held: Option<i32>, eng: &dyn HudEngine, kit: bool, loadout: Option<&cs2_items::Loadout>) -> WeaponSelection {
     let side = side_of(shown.team);
     let knife = cs2_items::team_knife(loadout, side);
@@ -902,9 +981,9 @@ fn weapon_selection(shown: &HudSnapshot, held: Option<i32>, eng: &dyn HudEngine,
         .iter()
         .filter_map(|w| {
             let (icon, token) = cs2_weapon(w.id, knife)?;
-            let finish = finish(loadout, side, icon);
+            let dress = dress(loadout, side, icon);
             let icon = (!icon.is_empty()).then(|| format!("panorama/images/icons/equipment/{icon}.vsvg"));
-            Some(Weapon { slot: w.slot, icon, name: token.to_owned(), finish, count: w.count, picked: picked == Some(w.id), held: held == Some(w.id) })
+            Some(Weapon { slot: w.slot, icon, name: token.to_owned(), dress, count: w.count, picked: picked == Some(w.id), held: held == Some(w.id) })
         })
         .collect();
     let bindings: [String; SLOTS] = std::array::from_fn(|k| eng.key_for_binding(&format!("slot{}", k + 1)).map(gs_console::keys::key_name).unwrap_or_default());
@@ -922,26 +1001,29 @@ fn buy_time_left(hud: &Hud, freeze_over: bool, rules: &ServerRules) -> Option<u3
     (left > 0.0).then(|| left.ceil() as u32)
 }
 
+/// The CTs and the Terrorists alive, as many as the timeline has pips for.
+fn living(hud: &Hud, eng: &dyn HudEngine) -> (u8, u8) {
+    let of = |team: i32| (1..hud.players.len().min(65)).filter(|&i| hud.players[i].teamnumber == team && !hud.players[i].dead && eng.player_info(i as i32).is_some()).count().min(5) as u8;
+    (of(2), of(1))
+}
+
 /// The match's rounds for the scoreboard's timeline: the server's `mp_maxrounds` and
 /// `mp_winlimit` (the original's round count and the wins that end the match early), the rounds
-/// `tally` recorded, the last one's living counts read as it ends.
-fn timeline(hud: &Hud, eng: &dyn HudEngine, tally: &mut Match, rules: &ServerRules) -> Timeline {
-    let living = |team: i32| (1..hud.players.len().min(65)).filter(|&i| eng.player_info(i as i32).is_some() && hud.players[i].teamnumber == team && !hud.players[i].dead).count().min(5) as u8;
-    let rounds = tally.rounds((living(2), living(1))).to_vec();
+/// `tally` recorded.
+fn timeline(tally: &Match, rules: &ServerRules) -> Timeline {
     let rule = |name| rules.get(name).and_then(|v| v.trim().parse::<f32>().ok()).map_or(0, |v| v.max(0.0) as u32);
-    Timeline { max_rounds: rule("mp_maxrounds"), wins_to_clinch: rule("mp_winlimit"), rounds }
+    Timeline { max_rounds: rule("mp_maxrounds"), wins_to_clinch: rule("mp_winlimit"), rounds: tally.rounds().to_vec() }
 }
 
 /// What CS2's scoreboard shows while the original's would: its rows (`UpdatePlayerInfo`: the
 /// attributes as the local team sees them; a VIP has no CS2 image), the local player's money and
 /// a teammate's the server sends, the local player's agent from the `loadout`, the players'
 /// Steam avatars, the headshot shares `tally` keeps, the teams' scores, the time since the level
-/// started and `timeline`.
-fn scoreboard(hud: &Hud, eng: &dyn HudEngine, tally: &Match, loadout: Option<&cs2_items::Loadout>, timeline: Timeline, ours: &[usize]) -> Scoreboard {
+/// started and the [`timeline`].
+fn scoreboard(hud: &Hud, eng: &dyn HudEngine, local: Option<usize>, (tally, rules): (&Match, &ServerRules), loadout: Option<&cs2_items::Loadout>, ours: &[usize]) -> Scoreboard {
     if !hud.viewport.scoreboard_shown() {
         return Scoreboard::default();
     }
-    let local = hud.local_index(eng);
     let local_team = local.map_or(0, |l| hud.players[l].teamnumber);
     let local_dead = local.is_some_and(|l| hud.players[l].dead);
     let mut players = Vec::new();
@@ -963,7 +1045,8 @@ fn scoreboard(hud: &Hud, eng: &dyn HudEngine, tally: &Match, loadout: Option<&cs
         let agent = loadout.filter(|_| info.thisplayer && team.is_some()).map(|l| l.teams[if p.teamnumber == 1 { cs2_items::loadout::T } else { cs2_items::loadout::CT }].agent.clone());
         let headshots = Some(tally.headshots(i));
         let avatar = steam_avatar(eng, &info);
-        players.push(ScorePlayer { name: info.name.clone(), team, kills: p.frags, deaths: p.deaths, ping: info.ping, bot: info.bot, status, money, local: info.thisplayer, ours: ours.contains(&i), agent, avatar, headshots });
+        let voice = (!info.thisplayer && !info.bot && eng.player_unique_id(i as i32).is_some()).then(|| Voice { player: i as u8, muted: hud.voice_muted(i as i32, eng) });
+        players.push(ScorePlayer { name: info.name.clone(), team, kills: p.frags, deaths: p.deaths, ping: info.ping, bot: info.bot, status, money, local: info.thisplayer, ours: ours.contains(&i), agent, avatar, headshots, voice });
     }
     let count = |team: Team, alive: bool| players.iter().filter(|p| p.team == Some(team) && (!alive || p.status != Status::Dead)).count() as i32;
     let (t_score, ct_score) = hud.viewport.team_scores();
@@ -979,9 +1062,11 @@ fn scoreboard(hud: &Hud, eng: &dyn HudEngine, tally: &Match, loadout: Option<&cs
             let seconds = hud.time.max(0.0) as u32;
             format!("{}:{:02}", seconds / 60, seconds % 60)
         },
-        timeline,
+        timeline: timeline(tally, rules),
+        music_kit: None,
         mouse: None,
         wheel: 0,
+        hover: None,
     }
 }
 
@@ -1011,8 +1096,7 @@ fn steam_avatar(eng: &dyn HudEngine, info: &PlayerInfo) -> Option<SteamAvatar> {
 /// assumption]: the local player (its health the only one known), dead, a bot, speaking, the
 /// bomb and a defuse kit as the scoreboard shows them to the local side, the round's kills, on
 /// the local player's side, the Steam avatar and the local player's agent from the `loadout`.
-fn counter_players(hud: &Hud, eng: &dyn HudEngine, tally: &Match, loadout: Option<&cs2_items::Loadout>, shown: &HudSnapshot) -> Vec<CounterPlayer> {
-    let local = hud.local_index(eng);
+fn counter_players(hud: &Hud, eng: &dyn HudEngine, local: Option<usize>, tally: &Match, loadout: Option<&cs2_items::Loadout>, shown: &HudSnapshot) -> Vec<CounterPlayer> {
     let local_team = local.map_or(0, |l| hud.players[l].teamnumber);
     let local_dead = local.is_some_and(|l| hud.players[l].dead);
     let mut players = Vec::new();

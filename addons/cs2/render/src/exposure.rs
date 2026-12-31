@@ -5,7 +5,8 @@
 //! 0.18 over it, the last ten targets weighted, held in the volume's limits, by its
 //! compensation, and the scale walked toward it in stops per second. Another scene (other
 //! settings: the main menu's after a level or an inspected item's) starts it over, as a new view
-//! starts CS2's; a read back that never lands (its frame dropped) is given up after a while.
+//! starts CS2's, and the one before it goes on where it was left; a read back that never lands
+//! (its frame dropped) is given up after a while.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,10 +44,18 @@ struct Tonemap {
 }
 
 impl Tonemap {
-    /// A new scene's state under `auto`.
-    fn start(&mut self, auto: AutoExposure) {
+    fn new(auto: Option<AutoExposure>) -> Tonemap {
+        Tonemap { history: Vec::new(), target: 1.0, scale: None, last: None, auto }
+    }
+
+    /// The state of the scene shown under `auto`: this one goes on, or it is put by in `left`
+    /// for the one left there, when that is the scene's, or a new one (a level's scale is there
+    /// again after an item was inspected, held or not).
+    fn start(&mut self, auto: AutoExposure, left: &mut Option<Tonemap>) {
         if self.auto != Some(auto) {
-            *self = Tonemap { history: Vec::new(), target: 1.0, scale: None, last: None, auto: Some(auto) };
+            let back = left.take().filter(|t| t.auto == Some(auto));
+            let next = back.map_or_else(|| Tonemap::new(Some(auto)), |t| Tonemap { last: None, ..t });
+            *left = Some(std::mem::replace(self, next));
         }
     }
 
@@ -115,7 +124,8 @@ pub struct Exposure {
     /// The read back that ended: its generation + 1 shifted up a bit, the bit set when it was
     /// mapped (0: none).
     landed: Arc<AtomicU64>,
-    tonemap: Mutex<Tonemap>,
+    /// The state of the scene shown, and of the one shown before it.
+    tonemap: Mutex<(Tonemap, Option<Tonemap>)>,
 }
 
 /// The buffer the average is read back into, its generation, and since when a read back into
@@ -148,7 +158,7 @@ impl Exposure {
             result: buffer("cs2 exposure average", 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
             readback: Mutex::new(Readback { buffer: readback_buffer(device), generation: 0, since: None }),
             landed: Arc::new(AtomicU64::new(0)),
-            tonemap: Mutex::new(Tonemap { history: Vec::new(), target: 1.0, scale: None, last: None, auto: None }),
+            tonemap: Mutex::new((Tonemap::new(None), None)),
         }
     }
 
@@ -158,10 +168,12 @@ impl Exposure {
     }
 
     /// Takes in the average a past frame read back, if it has landed, and returns the scale
-    /// under `auto` (before the first, halfway between its limits: `sub_18018D400`).
-    pub fn scale(&self, auto: AutoExposure) -> f32 {
-        let mut tonemap = self.tonemap.lock().unwrap_or_else(PoisonError::into_inner);
-        tonemap.start(auto);
+    /// under `auto` (before the first, halfway between its limits: `sub_18018D400`), as it was
+    /// while it is `held`.
+    pub fn scale(&self, auto: AutoExposure, held: bool) -> f32 {
+        let mut tonemaps = self.tonemap.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tonemap, left) = &mut *tonemaps;
+        tonemap.start(auto, left);
         let mut readback = self.readback.lock().unwrap_or_else(PoisonError::into_inner);
         let landed = self.landed.load(Ordering::Acquire);
         // This buffer's read back ended (a given up one's is let be).
@@ -179,8 +191,10 @@ impl Exposure {
                 let now = Instant::now();
                 let dt = tonemap.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
                 tonemap.last = Some(now);
-                let scale = tonemap.update(average, auto, dt);
-                log::trace!("CS2 exposure: average luminance {average}, target {}, scale {scale}", tonemap.target);
+                if !held {
+                    let scale = tonemap.update(average, auto, dt);
+                    log::trace!("CS2 exposure: average luminance {average}, target {}, scale {scale}", tonemap.target);
+                }
             }
         }
         tonemap.scale.unwrap_or((auto.min + auto.max) * 0.5)
@@ -245,12 +259,14 @@ mod tests {
     #[test]
     fn another_scene_starts_the_scale_over_and_the_same_keeps_it() {
         let dark = AutoExposure { min: 0.5, max: 8.0, compensation: -1.0, up: 0.0, down: 0.0, smoothing: 0.0 };
-        let mut t = Tonemap { history: Vec::new(), target: 1.0, scale: None, last: None, auto: None };
-        t.start(dark);
+        let (mut t, mut left) = (Tonemap::new(None), None);
+        t.start(dark, &mut left);
         assert_eq!(t.update(0.01, dark, 0.1), 8.0, "a dark frame: up to the limit at once");
-        t.start(dark);
+        t.start(dark, &mut left);
         assert_eq!(t.scale, Some(8.0), "the same scene goes on");
-        t.start(AutoExposure { min: 1.0, max: 2.0, ..dark });
+        t.start(AutoExposure { min: 1.0, max: 2.0, ..dark }, &mut left);
         assert_eq!((t.scale, t.history.len()), (None, 0), "another starts over (halfway between its limits)");
+        t.start(dark, &mut left);
+        assert_eq!((t.scale, t.history.len()), (Some(8.0), 1), "and the first goes on where it was left");
     }
 }

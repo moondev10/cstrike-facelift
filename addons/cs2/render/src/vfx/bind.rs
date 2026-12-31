@@ -17,8 +17,33 @@ pub const SAMPLER_BINDING: u32 = 14;
 /// Where a resource slot's storage image sits (`smoke_volume_lpv`'s `g_SmokeVolumeLPV`, slot 0,
 /// at binding 158).
 pub const STORAGE_TEXTURE_BINDING: u32 = 158;
+/// The kinds ([`Variable::kind`]) of a storage image's variable, `RWTexture1D` to
+/// `RWTexture3D`: a texture and a sampler's states may have the same slot.
+const STORAGE_IMAGES: std::ops::RangeInclusive<i64> = 30..=34;
 /// Variables that describe a sampler, not a texture, in a resource slot.
 pub const SAMPLER_STATES: &[&str] = &["AddressU", "AddressV", "AddressW", "Filter", "AllowGlobalMipBiasOverride", "MaxAniso", "BorderColor", "ComparisonFunc"];
+
+/// A buffer a block is bound to: all of it, or a part (from where, how long).
+#[derive(Debug, Clone)]
+pub struct Bind {
+    pub buffer: wgpu::Buffer,
+    pub part: Option<(u64, u64)>,
+}
+
+impl From<wgpu::Buffer> for Bind {
+    fn from(buffer: wgpu::Buffer) -> Bind {
+        Bind { buffer, part: None }
+    }
+}
+
+impl Bind {
+    fn resource(&self) -> wgpu::BindingResource<'_> {
+        match self.part {
+            Some((offset, size)) => wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.buffer, offset, size: wgpu::BufferSize::new(size) }),
+            None => self.buffer.as_entire_binding(),
+        }
+    }
+}
 
 /// What a pipeline's groups are filled from.
 pub struct Sources<'a> {
@@ -26,7 +51,7 @@ pub struct Sources<'a> {
     pub programs: [(&'a Program, &'a [Value]); 2],
     /// A scene block's (or storage buffer's) buffer by set and binding; a uniform block it gives
     /// none for is a stage's material constants.
-    pub blocks: &'a dyn Fn(u32, u32) -> Option<wgpu::Buffer>,
+    pub blocks: &'a dyn Fn(u32, u32) -> Option<Bind>,
     /// A texture variable's view (`cube`: a cube is bound there); `None` for its default colour.
     /// Storage images are asked for too.
     pub texture: &'a mut dyn FnMut(&Variable, bool) -> Option<wgpu::TextureView>,
@@ -37,7 +62,7 @@ pub struct Sources<'a> {
 /// A compute pipeline's groups' sources: as [`Sources`], one program.
 pub struct ComputeSources<'a> {
     pub program: (&'a Program, &'a [Value]),
-    pub blocks: &'a dyn Fn(u32, u32) -> Option<wgpu::Buffer>,
+    pub blocks: &'a dyn Fn(u32, u32) -> Option<Bind>,
     pub texture: &'a mut dyn FnMut(&Variable, bool) -> Option<wgpu::TextureView>,
     pub solid: &'a mut dyn FnMut([u8; 4], bool) -> wgpu::TextureView,
 }
@@ -55,6 +80,16 @@ impl ComputePipe {
     }
 }
 
+/// The variable naming the scene block or storage buffer at `set`, `binding` of `stages` (a
+/// block's binding is its slot's low byte): `PerViewConstantBuffer_t`, `g_BarnLights`; `None`
+/// for a stage's material constants.
+pub fn block_name<'a>(stages: &[(&Stage, &'a Program)], set: u32, binding: u32) -> Option<&'a str> {
+    stages.iter().find_map(|(stage, program)| {
+        let here = stage.layout.resources.iter().filter(|r| r.set == set && (r.slot & 0xff == binding || r.slot + TEXTURE_BINDING == binding));
+        here.filter_map(|r| program.variables.get(r.variable)).map(|v| v.name.as_str()).find(|n| n.ends_with("_t") || n.starts_with("g_") && !n.starts_with("g_t"))
+    })
+}
+
 /// The uniform block at `set`, `binding` of any of `stages`.
 fn block<'a>(stages: &[&'a Stage], set: u32, binding: u32) -> Option<(u32, &'a [Member])> {
     stages.iter().flat_map(|s| &s.reflection.bindings).find(|b| b.set == set && b.binding == binding).and_then(|b| match &b.kind {
@@ -68,6 +103,14 @@ impl Pipe {
     /// either stage.
     pub fn block(&self, set: u32, binding: u32) -> Option<(u32, &[Member])> {
         block(&[&self.vs, &self.ps], set, binding)
+    }
+
+    /// The set and binding of each uniform block of either stage.
+    pub fn uniform_blocks(&self) -> Vec<(u32, u32)> {
+        let mut at: Vec<(u32, u32)> = [&self.vs, &self.ps].into_iter().flat_map(|s| &s.reflection.bindings).filter(|b| matches!(b.kind, BindingKind::Uniform { .. })).map(|b| (b.set, b.binding)).collect();
+        at.sort_unstable();
+        at.dedup();
+        at
     }
 
     /// The pipeline's bind groups, set by set, filled from `src`.
@@ -86,14 +129,14 @@ fn fill(
     layouts: &[wgpu::BindGroupLayout],
     nearest: &[(u32, u32)],
     stages: &[(&Stage, (&Program, &[Value]))],
-    blocks: &dyn Fn(u32, u32) -> Option<wgpu::Buffer>,
+    blocks: &dyn Fn(u32, u32) -> Option<Bind>,
     texture: &mut dyn FnMut(&Variable, bool) -> Option<wgpu::TextureView>,
     solid: &mut dyn FnMut([u8; 4], bool) -> wgpu::TextureView,
 ) -> Vec<wgpu::BindGroup> {
     let mut groups = Vec::new();
     for (set, layout) in layouts.iter().enumerate() {
         let set = set as u32;
-        let mut buffers: Vec<(u32, wgpu::Buffer)> = Vec::new();
+        let mut buffers: Vec<(u32, Bind)> = Vec::new();
         let mut views: Vec<(u32, wgpu::TextureView)> = Vec::new();
         let mut sampled: Vec<(u32, wgpu::Sampler)> = Vec::new();
         for &(stage, (program, values)) in stages {
@@ -105,7 +148,7 @@ fn fill(
                     BindingKind::Uniform { size, members } if !buffers.iter().any(|(n, _)| *n == b.binding) => {
                         let buffer = blocks(set, b.binding).unwrap_or_else(|| {
                             let bytes = constants(*size, members, &stage.layout.constants, values);
-                            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 material constants"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM })
+                            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 material constants"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM }).into()
                         });
                         buffers.push((b.binding, buffer));
                     }
@@ -122,7 +165,7 @@ fn fill(
                         views.push((b.binding, view));
                     }
                     BindingKind::StorageTexture { .. } if !views.iter().any(|(n, _)| *n == b.binding) => {
-                        if let Some(view) = slot(STORAGE_TEXTURE_BINDING).map(|(_, v)| v).next().and_then(|v| texture(v, false)) {
+                        if let Some(view) = slot(STORAGE_TEXTURE_BINDING).map(|(_, v)| v).find(|v| STORAGE_IMAGES.contains(&v.kind)).and_then(|v| texture(v, false)) {
                             views.push((b.binding, view));
                         }
                     }
@@ -142,7 +185,7 @@ fn fill(
             }
         }
         let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
-        entries.extend(buffers.iter().map(|(binding, buffer)| wgpu::BindGroupEntry { binding: *binding, resource: buffer.as_entire_binding() }));
+        entries.extend(buffers.iter().map(|(binding, buffer)| wgpu::BindGroupEntry { binding: *binding, resource: buffer.resource() }));
         entries.extend(views.iter().map(|(binding, view)| wgpu::BindGroupEntry { binding: *binding, resource: wgpu::BindingResource::TextureView(view) }));
         entries.extend(sampled.iter().map(|(binding, sampler)| wgpu::BindGroupEntry { binding: *binding, resource: wgpu::BindingResource::Sampler(sampler) }));
         groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cs2 material"), layout, entries: &entries }));

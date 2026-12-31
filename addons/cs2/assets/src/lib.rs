@@ -29,7 +29,7 @@ pub mod vfxeval;
 pub mod video;
 pub mod vpk;
 
-pub use anim::{BoneMaskDefinition, Clip, ClipEvent, ClipParticle, ClipSound, Skeleton, SyncEvent, Transform, clip_particles};
+pub use anim::{BoneMaskDefinition, Clip, ClipAttribute, ClipEvent, ClipParticle, ClipSound, Skeleton, SyncEvent, Transform, clip_particles};
 pub use error::{Error, Result};
 pub use material::Material;
 pub use mesh::Model;

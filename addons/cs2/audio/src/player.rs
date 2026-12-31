@@ -15,6 +15,7 @@ use cs2_assets::sound::SoundEvents;
 use crate::ffi::SteamAudio;
 use crate::mix::{self, CUT_FADE, MainGraph, Params, Settings, VoiceGraph, Voices};
 use crate::mixgroups::{DspModifiers, Mixer, Resolved};
+use crate::music::Music;
 use crate::stack::{EventDef, GraphCurves};
 use crate::{bank, vmix};
 
@@ -181,6 +182,8 @@ struct Playing {
     def: Arc<EventDef>,
     at: Source,
     volume: f32,
+    /// The share of its distance it is heard as from ([`Player::start_nearer`]).
+    nearer: f32,
     pitch: f32,
     stopped: Option<f64>,
     /// The share of the lines to the source the world blocks, and when they were traced.
@@ -250,6 +253,8 @@ pub struct Player {
     setters: Vec<LayerSetter>,
     /// The reverb preset the room selects (`RoomDSP`, a name hash).
     room: u32,
+    /// The music kit's.
+    music: Music,
 }
 
 impl Player {
@@ -275,6 +280,7 @@ impl Player {
             resolved: Vec::new(),
             setters: Vec::new(),
             room: 0,
+            music: Music::default(),
         };
         (player, mixer)
     }
@@ -320,6 +326,11 @@ impl Player {
             log::debug!("CS2 sounds: no playable event {name}");
         }
         def
+    }
+
+    /// CS2 has event `name`, one that plays.
+    pub fn has(&self, name: &str) -> bool {
+        self.def(name).is_some()
     }
 
     /// Queues the files of `name` and its children, so they are decoded when it first plays.
@@ -382,13 +393,14 @@ impl Player {
         let distance = length(d);
         let local = [dot(d, self.view.right), dot(d, self.view.up), -dot(d, self.view.forward)];
         let direction = if distance > 1e-3 { scale(local, 1.0 / distance) } else { [0.0, 0.0, -1.0] };
-        let distance_volume = def.distance_volume(distance);
+        let heard = distance * p.nearer;
+        let distance_volume = def.distance_volume(heard);
         let fade = match p.stopped {
             Some(at) if def.fadetime.is_some() => def.fade((self.view.time - at) as f32).0,
             _ => 1.0,
         };
         let group = def.mixgroup.and_then(|g| self.resolved.get(g)).copied().unwrap_or(Resolved { vol: 1.0, dsp: 1.0 });
-        let pitch = p.pitch * def.distance_pitch(distance);
+        let pitch = p.pitch * def.distance_pitch(heard);
         if def.dsp_bypass {
             let gain = p.volume * distance_volume * fade * group.vol;
             return Some((Params { gain, pitch, hrtf: 0.0, direction, eq: 0.0, occlusion: (22000.0, 0.0), sends: [0.0, 0.0, 0.0, 0.0, 1.0] }, distance_volume));
@@ -399,7 +411,7 @@ impl Player {
         } else {
             (1.0, (22000.0, 0.0))
         };
-        let wet = if self.mix.reverb { (def.reverb_wet * data.dsp.get(self.room, &data.mixer, def.mixgroup, distance * def.distance_multiplier) * group.dsp).clamp(0.0, 1.0) } else { 0.0 };
+        let wet = if self.mix.reverb { (def.reverb_wet * data.dsp.get(self.room, &data.mixer, def.mixgroup, heard * def.distance_multiplier) * group.dsp).clamp(0.0, 1.0) } else { 0.0 };
         let duck = def.ducking_bypass.clamp(0.0, 1.0);
         let half_pi = std::f32::consts::FRAC_PI_2;
         let (dry, wet) = ((wet * half_pi).cos(), (wet * half_pi).sin());
@@ -407,7 +419,7 @@ impl Player {
         let params = Params {
             gain: p.volume * distance_volume * fade * group.vol * occlusion_gain,
             pitch,
-            hrtf: 1.0 - def.unfiltered(distance),
+            hrtf: 1.0 - def.unfiltered(heard),
             direction,
             eq: curves.distance_eq.eval(distance) * def.distance_effect_mix,
             occlusion,
@@ -432,10 +444,30 @@ impl Player {
     /// Starts event `name` at `at`, its volume scaled by `volume`, and its children; whether
     /// it is an event (one blocked or out of earshot still counts).
     pub fn start(&mut self, name: &str, at: Source, volume: f32) -> bool {
-        self.start_nested(name, at, volume, 0)
+        self.start_nested(name, at, volume, 1.0, 0)
     }
 
-    fn start_nested(&mut self, name: &str, at: Source, volume: f32, depth: u32) -> bool {
+    /// [`Player::start`] of an event the listener is in reach of (one blocked by its like still
+    /// counts); nothing plays out of it, and the caller's own sound may.
+    pub fn start_in_reach(&mut self, name: &str, at: Source, volume: f32) -> bool {
+        self.in_reach(name, &at, 0) && self.start(name, at, volume)
+    }
+
+    /// Whether event `name` or one of its children is loud enough at `at` to start a voice.
+    fn in_reach(&self, name: &str, at: &Source, depth: u32) -> bool {
+        let Some(def) = self.def(name) else { return false };
+        let distance = length(sub(self.position(&def, at), self.view.origin));
+        def.distance_volume(distance) >= def.culling || (depth < MAX_DEPTH && def.children.iter().any(|c| self.in_reach(c, at, depth + 1)))
+    }
+
+    /// [`Player::start`], the event heard as from `nearer` of its distance: the
+    /// `public.distance_multiplier` CS2's game sets on an event it starts (the planted bomb's
+    /// beeps, louder and heard from further off to its end).
+    pub fn start_nearer(&mut self, name: &str, at: Source, volume: f32, nearer: f32) -> bool {
+        self.start_nested(name, at, volume, nearer, 0)
+    }
+
+    fn start_nested(&mut self, name: &str, at: Source, volume: f32, nearer: f32, depth: u32) -> bool {
         let Some(def) = self.def(name) else { return false };
         let key = name.to_ascii_lowercase();
         let pos = self.position(&def, &at);
@@ -470,7 +502,7 @@ impl Player {
         self.last_pick.insert(key, pick);
         let base_volume = (def.volume + self.random_in(def.volume_random)) * volume;
         let pitch = def.pitch + self.random_in(def.pitch_random);
-        let playing = Playing { id: self.next_id, def: Arc::clone(&def), at, volume: base_volume, pitch, stopped: None, occlusion: 0.0, traced: None };
+        let playing = Playing { id: self.next_id, def: Arc::clone(&def), at, volume: base_volume, nearer, pitch, stopped: None, occlusion: 0.0, traced: None };
         self.next_id += 1;
         if let Some((params, distance_volume)) = self.params(&playing)
             && distance_volume >= def.culling
@@ -482,7 +514,7 @@ impl Player {
         }
         if depth < MAX_DEPTH {
             for child in &def.children {
-                self.start_nested(child, at, volume, depth + 1);
+                self.start_nested(child, at, volume, nearer, depth + 1);
             }
         }
         true
@@ -504,14 +536,40 @@ impl Player {
         }
     }
 
-    /// Every voice cut.
+    /// Every voice cut; the music fades out.
     pub fn stop_all(&mut self) {
         self.voices.stop_all();
         let time = self.view.time;
+        self.music.stop_all(time);
         for p in &mut self.playing {
             p.stopped.get_or_insert(time);
         }
         self.recent.clear();
+    }
+
+    /// The music kit chosen (its folder's name, `valve_cs2_01`), or none.
+    pub fn set_music_kit(&mut self, name: Option<&str>) {
+        self.music.set_kit(name);
+    }
+
+    /// Chooses music kit `name` and plays its preview.
+    pub fn preview_music_kit(&mut self, name: &str) {
+        self.music.preview(name);
+    }
+
+    /// The kit's `cue` (`StartRound`) from the next [`Player::update_music`] on.
+    pub fn music(&mut self, cue: &'static str) {
+        self.music.cue(cue);
+    }
+
+    /// The music of the frame, before [`Player::update`]: `menu` while the main menu shows (its
+    /// music goes on then), at the volumes `cvar` gives. Whether the menu's plays.
+    pub fn update_music(&mut self, menu: bool, cvar: &dyn Fn(&str) -> f32) -> bool {
+        let random = self.random();
+        let Some(data) = self.data.as_ref() else { return false };
+        self.music.set_menu(menu);
+        self.music.frame(self.view.time, random, cvar, &data.mixer, &self.resolved, &self.voices);
+        self.music.menu_plays()
     }
 
     /// Fires the main graph's trigger `name` (`control.deafenLong`).
@@ -586,10 +644,13 @@ impl Player {
                 _ => {}
             }
         }
+        params.append(&mut self.music.params);
+        self.stops.append(&mut self.music.stops);
         let settings = Settings { master: self.mix.master, paused: self.mix.paused, hrtf: self.mix.hrtf, room: self.room, yaw_sin: self.view.yaw_sin() };
         let stops = std::mem::take(&mut self.stops);
         let finished = self.voices.update(&params, &stops, settings);
         self.playing.retain(|p| !finished.contains(&p.id));
+        self.music.finished(&finished);
         self.recent.retain(|r| now - r.time < 1.0 && now >= r.time);
     }
 }

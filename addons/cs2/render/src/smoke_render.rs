@@ -1,21 +1,23 @@
 //! CS2's smoke volumes on the GPU (client.dll cs_smoke_volume_visual.cpp): the atlases every
 //! smoke's brick goes into at its slot (`SmokeFluidA` 542×32×32 RGBA8, a slot every 34 texels
-//! along X; `SmokeLPV` the same in RGBA16F, `sub_1807CECB0`), and the light each voxel gets
+//! along X; `SmokeLPV` the same in RGBA16F, `sub_1807CECB0`), the light each voxel gets
 //! (`smoke_volume_lpv`, dispatched by `sub_180D145A0` for two smokes at a time: 32×32 threads a
 //! smoke, each walking its column of 32 voxels), from the light probe volumes around it
-//! (`SmokeLightProbeVolumeData_t`, `sub_180D2A040`), the lights and their shadows.
+//! (`SmokeLightProbeVolumeData_t`, `sub_180D2A040`), the lights and their shadows, and their
+//! draw in a frame's passes ([`crate::smoke_passes`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cs2_assets::vfxeval::Value;
-use glam::{Mat4, Vec3};
+use glam::{BVec3, Mat4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use wgpu::util::DeviceExt;
 
-use crate::mboit;
-use crate::particle_scene::{PROBE_ENTRY, PROBE_VOLUMES, ParticleScene};
+use crate::mboit::{self, VIEW_BLOCK, screen_target};
+use crate::particle_scene::{PROBE_ENTRY, PROBE_VOLUMES, ParticleScene, mixed_csgo};
 use crate::smoke::{DIM, VOXEL_SIZE};
-use crate::vfx::bind::{ComputeSources, Sources, TEXTURE_BINDING};
+use crate::smoke_passes::{self, Blocks, FULL, Fill, HALF, Levels, Passes, QUARTER, SCALES, SIX, Screens};
+use crate::vfx::bind::{Bind, ComputeSources, Sources, block_name};
 use crate::vfx::{Combos, Compute, ComputePipe, Library, Pipe, Samplers, Shader, Target, aligned_block};
 
 /// Smokes drawn at most, and the atlases' size (a slot every 34 texels: 32 and a gap).
@@ -63,14 +65,16 @@ pub struct Instance {
 }
 
 /// A smoke this frame as the draw takes it besides [`Instance`]: its bounds (world), seconds
-/// since its detonation, how far between its last two simulation frames it is (0..1), its
-/// colour (`m_vSmokeColor` over 255: [`T_COLOUR`], [`CT_COLOUR`]).
+/// since its detonation, how much of it is left (1 until it begins to thin, 0 gone), how far
+/// between its last two simulation frames it is (0..1), its colour (`m_vSmokeColor` over 255:
+/// [`T_COLOUR`], [`CT_COLOUR`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Visible {
     pub instance: Instance,
     pub mins: Vec3,
     pub maxs: Vec3,
     pub age: f32,
+    pub left: f32,
     pub between: f32,
     pub colour: Vec3,
 }
@@ -82,16 +86,16 @@ pub const T_COLOUR: Vec3 = Vec3::new(180.0 / 255.0, 129.0 / 255.0, 50.0 / 255.0)
 pub const CT_COLOUR: Vec3 = Vec3::new(75.0 / 255.0, 127.0 / 255.0, 155.0 / 255.0);
 
 /// A smoke program's pipeline for a pass and a smoke count, the program, its material values.
-struct Draw {
+pub(crate) struct Draw {
     shader: Arc<Shader>,
-    pipe: Pipe,
+    pub pipe: Pipe,
     values: [Vec<Value>; 2],
 }
 
 /// What a smoke program draws: the moments (with the light and depth they leave), the light,
 /// the mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Kind {
+pub(crate) enum Kind {
     Moments,
     Light,
     Mask,
@@ -114,9 +118,11 @@ const LOD_RATIO_CHANGE: f32 = 0.6;
 /// The atlases, the light pass and the draws.
 pub struct SmokeRender {
     device: wgpu::Device,
+    /// What the smokes are laid over.
+    output: crate::Targets,
     fluid: wgpu::Texture,
-    pub fluid_view: wgpu::TextureView,
-    pub lpv_view: wgpu::TextureView,
+    fluid_view: wgpu::TextureView,
+    lpv_view: wgpu::TextureView,
     lpv_shader: Arc<Compute>,
     lpv: ComputePipe,
     lpv_values: Vec<Value>,
@@ -126,14 +132,60 @@ pub struct SmokeRender {
     noise: wgpu::TextureView,
     blue_noise: wgpu::TextureView,
     blank: wgpu::TextureView,
-    quad: wgpu::Buffer,
     mask_shader: Arc<Shader>,
     draws: Mutex<Draws>,
+    /// The programs bringing the sizes together, once built (`None` inside: they could not be).
+    screens: OnceLock<Option<Arc<Screens>>>,
+    room: Mutex<Option<Room>>,
+    kept: Mutex<Option<Kept>>,
 }
 
-/// Each pipeline built (`None`: it could not be), by what it draws, the frame's size over the
-/// size it draws at, and the smoke count.
-type Draws = HashMap<(Kind, u32, usize), Option<Arc<Draw>>>;
+/// The targets last asked for: the frame's size, and they, once made.
+struct Room {
+    size: (u32, u32),
+    levels: Option<Arc<Levels>>,
+}
+
+/// The frame the smokes are drawn over: the camera, its size, the view's
+/// `PerViewConstantBuffer_t` ([`view_constants`]) at that size, at half and at a quarter of it,
+/// the seconds into the game.
+pub struct Over<'a> {
+    pub eye: &'a Eye,
+    pub size: (u32, u32),
+    pub views: [&'a [u8]; 3],
+    pub now: f32,
+}
+
+/// The passes of the last frame drawn, for the next that draws the same programs into the same
+/// targets.
+struct Kept {
+    key: Key,
+    passes: Arc<Passes>,
+    blocks: Blocks,
+}
+
+/// What [`Kept`]'s passes were made of: the frame's size, how many smokes each size draws (as
+/// its programs go: six at the most), the scene's shadows.
+#[derive(PartialEq)]
+struct Key {
+    size: (u32, u32),
+    counts: [usize; 3],
+    shadows: wgpu::TextureView,
+}
+
+/// A lock taken whatever a panicked holder left.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A draw's key in [`Draws`]: six smokes' program takes more.
+fn draw_key(kind: Kind, level: usize, smokes: usize) -> (Kind, usize, usize) {
+    (kind, level, if kind == Kind::Mask { 0 } else { smokes.min(SIX) })
+}
+
+/// Each pipeline built (`None`: it could not be), by what it draws, the size it draws at and the
+/// smoke count.
+type Draws = HashMap<(Kind, usize, usize), Option<Arc<Draw>>>;
 
 impl std::fmt::Debug for SmokeRender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -191,7 +243,8 @@ pub fn upscale_view(view: &[u8], world_to_clip: Mat4) -> Vec<u8> {
 }
 
 impl SmokeRender {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, vpk: &cs2_assets::Vpk, library: &mut Library) -> Result<SmokeRender, String> {
+    /// Drawing the smokes over a frame of `output`.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, vpk: &cs2_assets::Vpk, library: &mut Library, output: crate::Targets) -> Result<SmokeRender, String> {
         let texture = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: ATLAS, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format, usage, view_formats: &[] })
         };
@@ -215,9 +268,9 @@ impl SmokeRender {
         let noise = textures.get(device, queue, vpk, &noise_path, false).ok_or_else(|| format!("smoke noise {noise_path}"))?;
         let blue_noise = textures.get(device, queue, vpk, BLUE_NOISE, false).ok_or("no blue noise")?;
         let blank = textures.solid(device, queue, [0; 4], false);
-        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cs2 smoke quad"), contents: bytemuck::cast_slice(&QUAD), usage: wgpu::BufferUsages::VERTEX });
         Ok(SmokeRender {
             device: device.clone(),
+            output,
             fluid_view: fluid.create_view(&Default::default()),
             fluid,
             lpv_view: lpv.create_view(&Default::default()),
@@ -230,53 +283,105 @@ impl SmokeRender {
             noise,
             blue_noise,
             blank,
-            quad,
             mask_shader,
             draws: Mutex::new(HashMap::new()),
+            screens: OnceLock::new(),
+            room: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
-    /// A smoke program's pipeline for `kind` at the frame's size over `scale` (1, 2, 4) over
-    /// `smokes` smokes. `smoke_volume` (client `sub_180D18140`, the layers `sub_1811E0400`
-    /// makes): `D_MBOIT_PASS1`/`2`, `D_MBOIT_OPTIM` 1 (`r_csgo_volume_mboit_optimization` 1:
-    /// the first pass marches and leaves its light and depth, the second lays them in),
+    /// Every pipeline a frame's smokes may ask for built (each pass at each size, for one smoke
+    /// up to six in a list): seconds of work the first time a machine does it, so on a thread
+    /// of its own; no frame builds any, and until this has none is drawn
+    /// ([`SmokeRender::prepare`]).
+    pub fn warm(&self, library: &mut Library) {
+        for level in [QUARTER, HALF, FULL] {
+            self.build(library, Kind::Mask, level, 1);
+            for smokes in 1..=SIX {
+                self.build(library, Kind::Moments, level, smokes);
+                self.build(library, Kind::Light, level, smokes);
+            }
+        }
+        self.screens.get_or_init(|| Screens::new(&self.device, library, self.output).map_err(|e| log::warn!("CS2 smokes: {e}")).ok().map(Arc::new));
+    }
+
+    /// The pipeline built for a draw ([`SmokeRender::warm`]), if it is by now.
+    pub(crate) fn pipe(&self, kind: Kind, level: usize, smokes: usize) -> Option<Arc<Draw>> {
+        locked(&self.draws).get(&draw_key(kind, level, smokes))?.clone()
+    }
+
+    /// Nothing, for a texture there is none of.
+    pub(crate) fn blank(&self) -> &wgpu::TextureView {
+        &self.blank
+    }
+
+    /// The targets for a frame of `size` made, if they are not: beside the game (some hundreds
+    /// of megabytes at a big frame), as a smoke goes off, some frames ahead of the first it is
+    /// drawn in.
+    pub fn make_room(self: &Arc<Self>, size: (u32, u32)) {
+        {
+            let mut room = locked(&self.room);
+            if room.as_ref().is_some_and(|r| r.size == size) {
+                return;
+            }
+            *room = Some(Room { size, levels: None });
+        }
+        let render = Arc::clone(self);
+        if let Err(e) = std::thread::Builder::new().name("cs2 smoke targets".to_owned()).spawn(move || render.make_targets(size)) {
+            log::warn!("CS2 smokes: no thread to make their targets on: {e}");
+            self.make_targets(size);
+        }
+    }
+
+    /// The same here and now (a picture off the game's clock).
+    pub fn make_targets(&self, size: (u32, u32)) {
+        if locked(&self.room).as_ref().is_some_and(|r| r.size == size && r.levels.is_some()) {
+            return;
+        }
+        let made = Arc::new(Levels::new(&self.device, size));
+        let mut room = locked(&self.room);
+        // (Another size may have been asked for since.)
+        if room.as_ref().is_none_or(|r| r.size == size) {
+            *room = Some(Room { size, levels: Some(made) });
+        }
+    }
+
+    /// No smoke stands, nor has for a while: the targets are let go.
+    pub fn clear_room(&self) {
+        *locked(&self.kept) = None;
+        *locked(&self.room) = None;
+    }
+
+    /// A smoke program's pipeline for `kind` at the size `level` over `smokes` smokes.
+    /// `smoke_volume` (client `sub_180D18140`, the layers `sub_1811E0400` makes):
+    /// `D_MBOIT_PASS1`/`2`, `D_MBOIT_OPTIM` 1 (`r_csgo_volume_mboit_optimization` 1: the first
+    /// pass marches and leaves its light and depth, the second lays them in),
     /// `D_SMOKE_INSTANCES` the count up to 6, `D_SMOKE_NEW_VISUALS` 1,
     /// `D_SMOKE_USE_NOISE_TEXTURE` 1, `D_SMOKE_FULLRES` 1 at the frame's size ("Smoke Full"),
     /// `D_SMOKE_QUALITY` the render quality (1 [INFERENCE: the high level]),
     /// `g_MixedResolutionScale` the scale (`MixedResolutionScale`: where it reads the frame's
     /// depth); its blend the program's (the moments and the light ONE, ONE, what the first pass
-    /// leaves ONE, ZERO), no depth test, a full-screen square. Six smokes' first pass writes no
-    /// extra moments (CS2's six-instance programs: their light and depth right after the first
-    /// two moments), so its targets leave them out [INFERENCE: as the layer binds them for
-    /// six], MBOIT's pass for them binding none ([`Prepared::six`]). `smoke_volume_mask` ("Smoke
-    /// Mask Scale:k", `sub_180D19580`): `D_DDA_MASK` 1 (`r_csgo_smoke_fullres_pass` 1), at half
-    /// the size `D_MBOIT_PASS2` 1, at the size `D_SMOKE_FULLRES_PASS` 1
-    /// (`r_csgo_smoke_fullres_enhance` 0, plus one); ONE, ONE into the mask, one square over the
-    /// smokes [INFERENCE: the screen; the program marks only the pixels whose rays meet them].
-    /// Every pipeline a frame's smokes may ask for built now (each pass at each size, for one
-    /// smoke up to six in a list), not in the frame the first smoke, or the first two
-    /// together, bloom in: seconds of work the first time a machine does it, so on a thread of
-    /// its own (a frame builds what it needs before this has).
-    pub fn warm(&self, library: &mut Library) {
-        for scale in [4, 2, 1] {
-            self.pipe(library, Kind::Mask, scale, 1);
-            for smokes in 1..=6 {
-                self.pipe(library, Kind::Moments, scale, smokes);
-                self.pipe(library, Kind::Light, scale, smokes);
-            }
-        }
-    }
-
-    fn pipe(&self, library: &mut Library, kind: Kind, scale: u32, smokes: usize) -> Option<Arc<Draw>> {
-        let key = (kind, scale, if kind == Kind::Mask { 0 } else { smokes.min(6) });
-        if let Some(d) = self.draws.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-            return d.clone();
-        }
+    /// leaves ONE, ZERO), a full-screen square. Six smokes' first pass writes no extra moments
+    /// (CS2's six-instance programs: their light and depth right after the first two moments),
+    /// so its targets leave them out [INFERENCE: as the layer binds them for six].
+    /// `smoke_volume_mask` ("Smoke Mask Scale:k", `sub_180D19580`): `D_DDA_MASK` 1
+    /// (`r_csgo_smoke_fullres_pass` 1), at half the size `D_MBOIT_PASS2` 1, at the size
+    /// `D_SMOKE_FULLRES_PASS` 1 (`r_csgo_smoke_fullres_enhance` 0, plus one); ONE, ONE into the
+    /// mask, one square over the smokes [INFERENCE: the screen; the program marks only the
+    /// pixels whose rays meet them].
+    ///
+    /// The march leaves the pixels with no smoke in their mask before its first step, and the
+    /// light those the march left nothing at (CS2's go through all their steps for them, the
+    /// march's at the frame's size the most of the smokes' time: only the breaks in the depth
+    /// have a mask there).
+    fn build(&self, library: &mut Library, kind: Kind, level: usize, smokes: usize) {
+        let key = draw_key(kind, level, smokes);
         let built = (|| -> Result<Draw, String> {
             let (name, shader) = if kind == Kind::Mask { ("smoke_volume_mask", self.mask_shader.clone()) } else { ("smoke_volume", self.shader.clone()) };
-            let full = scale == 1;
+            let full = level == FULL;
             let ps = match kind {
-                Kind::Mask => vec![("D_DDA_MASK", 1), ("D_MBOIT_PASS2", i64::from(scale == 2)), ("D_SMOKE_FULLRES_PASS", i64::from(full))],
+                Kind::Mask => vec![("D_DDA_MASK", 1), ("D_MBOIT_PASS2", i64::from(level == HALF)), ("D_SMOKE_FULLRES_PASS", i64::from(full))],
                 _ => vec![
                     if kind == Kind::Light { ("D_MBOIT_PASS2", 1) } else { ("D_MBOIT_PASS1", 1) },
                     ("D_MBOIT_OPTIM", 1),
@@ -290,44 +395,33 @@ impl SmokeRender {
             let ps_combo = shader.ps.dynamic_combo(0, &ps).ok_or_else(|| format!("{name}: no combo {ps:?}"))?;
             let vs_combo: &[(&str, i64)] = if kind == Kind::Mask { &[("D_DDA_MASK", 1)] } else { &[] };
             let vs = shader.vs.dynamic_combo(0, vs_combo).ok_or_else(|| format!("{name}: no vertex combo {vs_combo:?}"))?;
-            let colour = |format: wgpu::TextureFormat, blend: wgpu::BlendState| wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL };
-            // The MBOIT passes' depth (the frame's copy) untested, unwritten: the program reads
-            // the scene's depth itself (its `depthStencilStateDesc` the same for every combo).
-            let untested = wgpu::DepthStencilState { format: mboit::DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() };
-            let mut extra = Vec::new();
+            // What the first pass leaves replaces, after the moments, which are added. (No
+            // depth: the program reads the scene's itself, its `depthStencilStateDesc` tests
+            // none.)
+            let mut target = Target { unfilterable: &["g_tDepthTexture", "g_tDepthNoCharacters", "g_tSceneDepthHalf", "g_tSceneDepthQuarter"], ..screen_target(&[], mboit::ADD) };
+            target.format = Some(match kind {
+                Kind::Moments => mboit::ZEROTH,
+                Kind::Light => mboit::OUTPUT,
+                Kind::Mask => smoke_passes::MASK,
+            });
             if kind == Kind::Moments {
-                extra.push(colour(mboit::MOMENTS, mboit::ADD));
-                if key.2 < 6 {
-                    extra.push(colour(mboit::EXTRA, mboit::ADD));
-                }
-                extra.extend([colour(mboit::OPTIM_COLOUR, mboit::REPLACE), colour(mboit::OPTIM_DEPTH, mboit::REPLACE)]);
-                if !full {
-                    extra.push(colour(mboit::OPACITY, mboit::REPLACE));
-                }
+                let left = [smoke_passes::COLOUR, smoke_passes::REACH, smoke_passes::OPACITY];
+                let colour = |format: wgpu::TextureFormat, blend: wgpu::BlendState| wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL };
+                target.extra = [mboit::MOMENTS, mboit::EXTRA][..if key.2 < SIX { 2 } else { 1 }].iter().map(|&f| colour(f, mboit::ADD)).collect();
+                target.extra.extend(left[..if full { 2 } else { 3 }].iter().map(|&f| colour(f, mboit::REPLACE)));
             }
-            let target = Target {
-                format: Some(match kind {
-                    Kind::Moments => mboit::ZEROTH,
-                    Kind::Light => mboit::OUTPUT,
-                    Kind::Mask => mboit::SMOKE_MASK,
-                }),
-                blend: Some(mboit::ADD),
-                write: wgpu::ColorWrites::ALL,
-                extra,
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull: None,
-                depth: (kind != Kind::Mask).then_some(untested),
-                samples: 1,
-                encode: false,
-                unfilterable: &["g_tDepthTexture", "g_tDepthNoCharacters", "g_tSceneDepthHalf", "g_tSceneDepthQuarter"],
-            };
             let vertex = |_: &[cs2_assets::spirv::Input]| vec![(16, wgpu::VertexStepMode::Vertex, vec![wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 }, wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 8, shader_location: 1 }])];
-            let pipe = Pipe::build(&self.device, library, name, &shader, Combos { vs: (0, vs), ps: (0, ps_combo) }, vertex, &target)?;
+            let combos = Combos { vs: (0, vs), ps: (0, ps_combo) };
+            let pipe = match kind {
+                Kind::Mask => Pipe::build(&self.device, library, name, &shader, combos, vertex, &target)?,
+                Kind::Moments => Pipe::build_masked(&self.device, library, name, &shader, combos, vertex, &target, ("g_tMaskTexture", 0))?,
+                Kind::Light => Pipe::build_masked(&self.device, library, name, &shader, combos, vertex, &target, ("g_tMboitOptimColorTexture", 3))?,
+            };
             // The layer's `MixedResolutionScale` over what `g_MixedResolutionScale` derives.
             let mut values = [shader.vs.values(&self.params, &[]), shader.ps.values(&self.params, &[])];
             for (program, values) in [&shader.vs, &shader.ps].into_iter().zip(values.iter_mut()) {
                 if let Some(v) = program.variables.iter().position(|v| v.name == "g_MixedResolutionScale").and_then(|k| values.get_mut(k)) {
-                    v[0] = scale as f32;
+                    v[0] = SCALES[level] as f32;
                 }
             }
             Ok(Draw { shader, pipe, values })
@@ -335,85 +429,82 @@ impl SmokeRender {
         .map_err(|e| log::warn!("CS2 smoke draw {key:?}: {e}"))
         .ok()
         .map(Arc::new);
-        self.draws.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_insert(built).clone()
+        locked(&self.draws).insert(key, built);
     }
 
-    /// This frame's smokes ready to draw in `frame`'s MBOIT passes and their light pass, in
-    /// `scene` seen from `eye` (`views`: its `PerViewConstantBuffer_t` at the frame's size, at
-    /// half and at a quarter of it), `now` seconds into the game: each size's mask, moments and
-    /// light over its smokes ([`lod_order`]: a quarter's, half's, all at the frame's size), none
-    /// where a size has none (its passes still clear its targets).
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&self, library: &mut Library, scene: &ParticleScene, eye: &Eye, views: [&[u8]; 3], frame: &mboit::Frame, smokes: &[Visible], now: f32) -> Option<Prepared> {
-        let ordered = lod_order(smokes, eye);
-        if ordered.is_empty() {
+    /// This frame's smokes (`ordered`: [`in_view`]'s) ready to draw `over` it, in `scene`. `None`
+    /// while what they need (their pipelines, the targets of its size) is not made, or where
+    /// the view sees nothing of them.
+    pub fn prepare(self: &Arc<Self>, queue: &wgpu::Queue, scene: &ParticleScene, over: &Over, ordered: &[(Visible, bool)]) -> Option<Prepared> {
+        let &Over { eye, size, views, now } = over;
+        let screens = self.screens.get()?.as_ref()?;
+        let levels = locked(&self.room).as_ref().filter(|r| r.size == size).and_then(|r| r.levels.clone());
+        let Some(levels) = levels else {
+            self.make_room(size);
             return None;
+        };
+        let area = area(ordered.iter().map(|(s, _)| s), eye, size)?;
+        // Those of each size, all of them at the frame's.
+        let list = |half: Option<bool>| ordered.iter().filter(|(_, h)| half.is_none_or(|want| *h == want)).map(|(s, _)| *s).take(SLOTS).collect::<Vec<Visible>>();
+        let lists = [list(None), list(Some(true)), list(Some(false))];
+        let key = Key { size, counts: lists.each_ref().map(|l| l.len().min(SIX)), shadows: scene.shadow_depth.clone() };
+        let mut kept = locked(&self.kept);
+        if kept.as_ref().is_none_or(|k| k.key != key) {
+            *kept = None;
+            let (passes, blocks) = Passes::new(self, screens, &levels, scene, key.counts).map_err(|e| log::warn!("CS2 smokes: {e}")).ok()??;
+            *kept = Some(Kept { key, passes: Arc::new(passes), blocks });
         }
-        let layers = [
-            (4, [mboit::Step::SmokeMaskQuarter, mboit::Step::SmokeMomentsQuarter, mboit::Step::SmokeLightQuarter], views[2], Some(false)),
-            (2, [mboit::Step::SmokeMaskHalf, mboit::Step::SmokeMomentsHalf, mboit::Step::SmokeLightHalf], views[1], Some(true)),
-            (1, [mboit::Step::SmokeMask, mboit::Step::SmokeMoments, mboit::Step::SmokeLight], views[0], None),
-        ];
-        let mut draws = Vec::with_capacity(9);
-        let mut six = [false; 3];
-        for (k, (scale, steps, view, half)) in layers.into_iter().enumerate() {
-            let list: Vec<Visible> = ordered.iter().filter(|(_, h)| half.is_none_or(|want| *h == want)).map(|(s, _)| *s).take(SLOTS).collect();
-            if list.is_empty() {
-                continue;
-            }
-            six[k] = list.len() >= 6;
-            let (volume, mask) = (constants(&list, now), mask_constants(&list));
-            for (step, kind) in steps.into_iter().zip([Kind::Mask, Kind::Moments, Kind::Light]) {
-                let d = self.pipe(library, kind, scale, list.len())?;
-                let groups = self.draw_groups(&d, scene, view, if kind == Kind::Mask { &mask } else { &volume }, frame, kind, scale);
-                draws.push((step, d.pipe.pipeline.clone(), groups));
-            }
-        }
-        let instances: Vec<Instance> = ordered.iter().take(SLOTS).map(|(s, _)| s.instance).collect();
-        Some(Prepared { lpv: self.lpv.pipeline.clone(), batches: self.light_batches(scene, views[0], &instances), draws, quad: self.quad.clone(), view: upscale_view(views[0], eye.world_to_clip), six })
+        let kept = kept.as_mut()?;
+        let upscale = upscale_view(views[0], eye.world_to_clip);
+        let csgo = [HALF, QUARTER].map(|k| mixed_csgo(&scene.csgo, SCALES[k] as f32));
+        let smokes = lists.each_ref().map(|l| constants(l, now));
+        let masks = lists.each_ref().map(|l| mask_constants(l));
+        kept.blocks.write(queue, |fill| match fill {
+            Fill::View(k) => views[k],
+            Fill::Upscale => &upscale,
+            Fill::Csgo(FULL) => &scene.csgo,
+            Fill::Csgo(k) => &csgo[k - 1],
+            Fill::Lighting => &scene.lighting,
+            Fill::Smokes(k) => &smokes[k],
+            Fill::Mask(k) => &masks[k],
+        });
+        Some(Prepared { passes: Arc::clone(&kept.passes), area })
     }
 
-    /// A draw's bind groups at the frame's size over `scale`: that size's scene depth, smoke
-    /// mask, light and depth from the first pass, view and `PerViewConstantBufferCsgo_t` (the
-    /// scale in it), the frame's depth (`DepthNoCharacters`, read at the pixel times the scale);
-    /// the moments the light reads (that size's, after the first pass's "Downsample"); the
-    /// masks': half the size's the quarter's moments ([INFERENCE] `sub_181212BC0`'s: the
-    /// quarter's as "Smoke 1/4" leaves them), the frame's size's both smaller sizes' opacity and
-    /// depth.
+    /// Program `d`'s bind groups at the size `k` of `levels`, its constant blocks placed in
+    /// `blocks`: that size's scene depth, smoke mask, light and depth from the first pass, view
+    /// and `PerViewConstantBufferCsgo_t` (the scale in it), the frame's depth
+    /// (`DepthNoCharacters`, read at the pixel times the scale); the moments the light reads
+    /// (that size's); the masks': half the size's the quarter's moments ([INFERENCE]
+    /// `sub_181212BC0`'s: the quarter's as "Smoke 1/4" leaves them), the frame's size's both
+    /// smaller sizes' opacity and depth. A size that draws no smokes (`draws`) has nothing.
     #[allow(clippy::too_many_arguments)]
-    fn draw_groups(&self, d: &Draw, scene: &ParticleScene, view: &[u8], constants: &[u8], frame: &mboit::Frame, kind: Kind, scale: u32) -> Vec<wgpu::BindGroup> {
-        let device = &self.device;
-        let (full, mixed, quarter) = (&frame.full, &frame.mixed, &frame.quarter);
-        let csgo = if scale == 1 { scene.csgo.clone() } else { crate::particle_scene::mixed_csgo(&scene.csgo, scale as f32) };
+    pub(crate) fn bind(&self, d: &Draw, scene: &ParticleScene, levels: &Levels, draws: [bool; 3], blocks: &mut Blocks, kind: Kind, k: usize) -> Result<Vec<wgpu::BindGroup>, String> {
+        let placed = blocks.place(&d.pipe, &d.shader, |name| match name {
+            VIEW_BLOCK => Some(Fill::View(k)),
+            "PerViewConstantBufferCsgo_t" => Some(Fill::Csgo(k)),
+            "PerViewLightingConstantBufferGpu_t" => Some(Fill::Lighting),
+            "SmokeConstantBuffer_t" | "SmokeConstantBaseBuffer_t" => Some(if kind == Kind::Mask { Fill::Mask(k) } else { Fill::Smokes(k) }),
+            _ => None,
+        })?;
         let stages = [(&d.pipe.vs, &d.shader.vs), (&d.pipe.ps, &d.shader.ps)];
-        let name_of = |set: u32, binding: u32| {
-            stages.iter().find_map(|(stage, program)| stage.layout.resources.iter().filter(|r| r.set == set && (r.slot & 0xff == binding || r.slot + TEXTURE_BINDING == binding)).filter_map(|r| program.variables.get(r.variable)).map(|v| v.name.as_str()).find(|n| n.ends_with("_t") || n.starts_with("g_") && !n.starts_with("g_t")))
-        };
-        let blocks = |set: u32, binding: u32| {
-            let make = |bytes: &[u8]| {
-                let (size, members) = d.pipe.block(set, binding)?;
-                Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("smoke"), contents: &aligned_block(size, members, bytes), usage: wgpu::BufferUsages::UNIFORM }))
-            };
-            match name_of(set, binding)? {
-                "PerViewConstantBuffer_t" => make(view),
-                "PerViewConstantBufferCsgo_t" => make(&csgo),
-                "PerViewLightingConstantBufferGpu_t" => make(&scene.lighting),
-                "SmokeConstantBuffer_t" | "SmokeConstantBaseBuffer_t" => make(constants),
-                "g_CullBits" => Some(scene.cull_bits.clone()),
-                "g_BarnLights" => Some(scene.barn_lights.clone()),
+        let blocks = |set: u32, binding: u32| -> Option<Bind> {
+            if let Some((_, bind)) = placed.iter().find(|(at, _)| *at == (set, binding)) {
+                return Some(bind.clone());
+            }
+            match block_name(&stages, set, binding)? {
+                "g_CullBits" => Some(scene.cull_bits.clone().into()),
+                "g_BarnLights" => Some(scene.barn_lights.clone().into()),
                 _ => None,
             }
         };
-        let own = match scale {
-            1 => full,
-            2 => mixed,
-            _ => quarter,
-        };
+        let own = &levels.at[k];
         let moments = match kind {
             Kind::Moments => None,
-            Kind::Light => Some(own),
-            Kind::Mask => Some(quarter),
+            Kind::Light => Some(&own.t),
+            Kind::Mask => draws[QUARTER].then_some(&levels.at[QUARTER].t),
         };
+        let opacity = |k: usize| draws[k].then(|| levels.opacity[k - 1].clone());
         let mut texture = |v: &cs2_assets::vcs::Variable, _cube: bool| match v.name.as_str() {
             "g_tSmokeVolumeTexA_Atlas" => Some(self.fluid_view.clone()),
             "g_tSmokeVolumeLPV_Atlas" => Some(self.lpv_view.clone()),
@@ -421,24 +512,22 @@ impl SmokeRender {
             "g_tBlueNoise" => Some(self.blue_noise.clone()),
             "g_tShadowDepthBufferDepth" => Some(scene.shadow_depth.clone()),
             "g_tFogCubeTexture" => Some(scene.fog_cube.clone()),
-            "g_tDepthTexture" => Some(own.depth_read.clone()),
-            "g_tDepthNoCharacters" => Some(full.depth_read.clone()),
-            "g_tMaskTexture" => Some(own.smoke_mask.clone()),
-            "g_tMboitOptimColorTexture" => Some(own.optim_colour.clone()),
-            "g_tMboitOptimDepthTexture" => Some(own.optim_depth.clone()),
-            "g_tSmokeOppacityHalf" => Some(mixed.opacity.clone()),
-            "g_tSmokeOppacityQuarter" => Some(quarter.opacity.clone()),
-            "g_tSceneDepthHalf" => Some(mixed.depth_read.clone()),
-            "g_tSceneDepthQuarter" => Some(quarter.depth_read.clone()),
+            "g_tDepthTexture" => Some(own.t.depth_read.clone()),
+            "g_tDepthNoCharacters" => Some(levels.at[FULL].t.depth_read.clone()),
+            "g_tMaskTexture" => Some(own.mask.clone()),
+            "g_tMboitOptimColorTexture" => Some(own.colour.clone()),
+            "g_tMboitOptimDepthTexture" => Some(own.reach.clone()),
+            "g_tSmokeOppacityHalf" => opacity(HALF),
+            "g_tSmokeOppacityQuarter" => opacity(QUARTER),
+            "g_tSceneDepthHalf" => Some(levels.at[HALF].t.depth_read.clone()),
+            "g_tSceneDepthQuarter" => Some(levels.at[QUARTER].t.depth_read.clone()),
             "g_tZeroth_Moment" => moments.map(|t| t.zeroth.clone()),
             "g_tMoments" => moments.map(|t| t.moments.clone()),
             "g_tExtra_Moment" => moments.map(|t| t.extra.clone()),
             _ => None,
         };
-        let blank = self.blank.clone();
-        let mut solid = |_: [u8; 4], _: bool| blank.clone();
-        let mut samplers = self.samplers.lock().unwrap_or_else(PoisonError::into_inner);
-        d.pipe.bind_groups(device, &mut samplers, Sources { programs: [(&d.shader.vs, &d.values[0]), (&d.shader.ps, &d.values[1])], blocks: &blocks, texture: &mut texture, solid: &mut solid })
+        let mut solid = |_: [u8; 4], _: bool| self.blank.clone();
+        Ok(d.pipe.bind_groups(&self.device, &mut locked(&self.samplers), Sources { programs: [(&d.shader.vs, &d.values[0]), (&d.shader.ps, &d.values[1])], blocks: &blocks, texture: &mut texture, solid: &mut solid }))
     }
 
     /// A smoke's brick (`crate::smoke::Volume::texels`) into its slot.
@@ -451,9 +540,27 @@ impl SmokeRender {
         );
     }
 
-    /// The light pass's work for `smokes` (two at a time) in `scene`, seen from `view` (its
-    /// `PerViewConstantBuffer_t`): each batch's groups and its smokes.
-    fn light_batches(&self, scene: &ParticleScene, view: &[u8], smokes: &[Instance]) -> Vec<(Vec<wgpu::BindGroup>, u32)> {
+    /// The light pass (`SmokeLPVSetup`) for `smokes` in `scene`, submitted at once: 32×32
+    /// threads a smoke (`sub_180D145A0`'s dispatch [INFERENCE: of threads], the program's groups
+    /// 8×8), two smokes at a time. CS2 runs it every frame, for its lights and their shadows;
+    /// `scene` has none of its own, so the light in the smokes stays what its probes give, until
+    /// they or the smokes change.
+    pub fn light(&self, queue: &wgpu::Queue, scene: &ParticleScene, smokes: &[Instance]) {
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("SmokeLPV") });
+        for (groups, n) in self.light_batches(scene, smokes) {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("SmokeLPV"), timestamp_writes: None });
+            pass.set_pipeline(&self.lpv.pipeline);
+            for (i, g) in groups.iter().enumerate() {
+                pass.set_bind_group(i as u32, g, &[]);
+            }
+            pass.dispatch_workgroups(DIM as u32 / 8, DIM as u32 / 8, n);
+        }
+        queue.submit([encoder.finish()]);
+    }
+
+    /// The light pass's work for `smokes` (two at a time) in `scene`: each batch's groups and
+    /// its smokes.
+    fn light_batches(&self, scene: &ParticleScene, smokes: &[Instance]) -> Vec<(Vec<wgpu::BindGroup>, u32)> {
         let mut out = Vec::new();
         for batch in smokes.chunks(PER_PASS) {
             // `SmokeConstantBuffer_t` as the light pass reads it (`sub_180D2A040`): +512 + 16k
@@ -504,25 +611,23 @@ impl SmokeRender {
                 }
                 data[4 * k..4 * k + 4].copy_from_slice(&(n as u32).to_le_bytes());
             }
-            out.push((self.groups(scene, view, &constants, &data), batch.len() as u32));
+            out.push((self.groups(scene, &constants, &data), batch.len() as u32));
         }
         out
     }
 
-    /// The light pass's bind groups.
-    fn groups(&self, scene: &ParticleScene, view: &[u8], constants: &[u8], data: &[u8]) -> Vec<wgpu::BindGroup> {
+    /// The light pass's bind groups. (Of the view it takes the camera, for the lights' places
+    /// from it: there are none.)
+    fn groups(&self, scene: &ParticleScene, constants: &[u8], data: &[u8]) -> Vec<wgpu::BindGroup> {
         let device = &self.device;
-        let stage = &self.lpv.cs;
         let program = &self.lpv_shader.cs;
-        // A block's name: its slot's low byte is its binding.
-        let name_of = |set: u32, binding: u32| stage.layout.resources.iter().filter(|r| r.set == set && (r.slot & 0xff == binding || r.slot + TEXTURE_BINDING == binding)).filter_map(|r| program.variables.get(r.variable)).map(|v| v.name.as_str()).find(|n| n.ends_with("_t") || n.starts_with("g_") && !n.starts_with("g_t"));
-        let blocks = |set: u32, binding: u32| {
+        let blocks = |set: u32, binding: u32| -> Option<Bind> {
             let make = |bytes: &[u8]| {
                 let (size, members) = self.lpv.block(set, binding)?;
-                Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("smoke_volume_lpv"), contents: &aligned_block(size, members, bytes), usage: wgpu::BufferUsages::UNIFORM }))
+                Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("smoke_volume_lpv"), contents: &aligned_block(size, members, bytes), usage: wgpu::BufferUsages::UNIFORM }).into())
             };
-            match name_of(set, binding)? {
-                "PerViewConstantBuffer_t" => make(view),
+            match block_name(&[(&self.lpv.cs, program)], set, binding)? {
+                VIEW_BLOCK => make(&[]),
                 "PerViewConstantBufferCsgo_t" => make(&scene.csgo),
                 "PerViewLightingConstantBufferGpu_t" => make(&scene.lighting),
                 "SmokeConstantBuffer_t" => make(constants),
@@ -531,7 +636,7 @@ impl SmokeRender {
                     debug_assert_eq!(scene.probes.table.len(), PROBE_VOLUMES * PROBE_ENTRY);
                     make(&scene.probes.table)
                 }
-                "g_BarnLights" => Some(scene.barn_lights.clone()),
+                "g_BarnLights" => Some(scene.barn_lights.clone().into()),
                 _ => None,
             }
         };
@@ -543,23 +648,16 @@ impl SmokeRender {
             "g_tShadowDepthBufferDepth" => Some(scene.shadow_depth.clone()),
             _ => None,
         };
-        let fallback = scene.cookies.clone();
-        let mut solid = |_: [u8; 4], _: bool| fallback.clone();
-        let mut samplers = self.samplers.lock().unwrap_or_else(PoisonError::into_inner);
-        self.lpv.bind_groups(device, &mut samplers, ComputeSources { program: (program, &self.lpv_values), blocks: &blocks, texture: &mut texture, solid: &mut solid })
+        let mut solid = |_: [u8; 4], _: bool| scene.cookies.clone();
+        self.lpv.bind_groups(device, &mut locked(&self.samplers), ComputeSources { program: (program, &self.lpv_values), blocks: &blocks, texture: &mut texture, solid: &mut solid })
     }
 }
 
-/// A frame's smokes ready to record: the light pass's work, each MBOIT step's draw (a
-/// full-screen square each: the masks', the moments' and the light's at each size), the
-/// view their upscales read ([`upscale_view`]), and which sizes draw six ([`Prepared::six`]).
+/// A frame's smokes ready to record: their passes, and the part of the frame they are in (its
+/// corners, in pixels).
 pub struct Prepared {
-    lpv: wgpu::ComputePipeline,
-    batches: Vec<(Vec<wgpu::BindGroup>, u32)>,
-    draws: Vec<(mboit::Step, wgpu::RenderPipeline, Vec<wgpu::BindGroup>)>,
-    quad: wgpu::Buffer,
-    view: Vec<u8>,
-    six: [bool; 3],
+    passes: Arc<Passes>,
+    area: [u32; 4],
 }
 
 impl std::fmt::Debug for Prepared {
@@ -569,40 +667,53 @@ impl std::fmt::Debug for Prepared {
 }
 
 impl Prepared {
-    /// The `PerViewConstantBuffer_t` the smokes' upscales read.
-    pub fn view(&self) -> &[u8] {
-        &self.view
+    /// Their passes, against the frame's depth `depth` as drawn so far.
+    pub fn passes(&self, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) {
+        self.passes.record(encoder, depth, self.area);
     }
 
-    /// Whether a quarter of the frame's size, half of it and the size each draw six smokes
-    /// (their moments without the extra moments: [`SmokeRender::warm`]).
-    pub fn six(&self) -> [bool; 3] {
-        self.six
+    /// Their light over the frame, into the frame's pass.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.passes.lay(pass, self.area);
     }
+}
 
-    /// The light pass (`SmokeLPVSetup`, before the MBOIT passes): 32×32 threads a smoke
-    /// (`sub_180D145A0`'s dispatch [INFERENCE: of threads], the program's groups 8×8).
-    pub fn light_pass(&self, encoder: &mut wgpu::CommandEncoder) {
-        for (groups, n) in &self.batches {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("SmokeLPV"), timestamp_writes: None });
-            pass.set_pipeline(&self.lpv);
-            for (i, g) in groups.iter().enumerate() {
-                pass.set_bind_group(i as u32, g, &[]);
+/// The pixels about the smokes' part of the frame their passes still draw: two of a quarter's,
+/// which its upscale reads around each.
+const MARGIN: f32 = 8.0;
+/// Nearer the eye than this (along its look) no smoke is drawn: its march starts 4 units off.
+const NEAREST: f32 = 1.0;
+
+/// The part of a frame of `size` that the bounds of `smokes` take up seen through `eye`, and
+/// [`MARGIN`] about it: its corners, in pixels (left, top, right, bottom). `None`: none of it.
+fn area<'a>(smokes: impl Iterator<Item = &'a Visible>, eye: &Eye, size: (u32, u32)) -> Option<[u32; 4]> {
+    let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+    let mut put = |c: Vec4| {
+        let p = c.xy() / c.w;
+        (lo, hi) = (lo.min(p), hi.max(p));
+    };
+    for s in smokes {
+        let corners: [Vec4; 8] = std::array::from_fn(|i| eye.world_to_clip * Vec3::select(BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), s.maxs, s.mins).extend(1.0));
+        for (i, &a) in corners.iter().enumerate() {
+            if a.w >= NEAREST {
+                put(a);
             }
-            pass.dispatch_workgroups(DIM as u32 / 8, DIM as u32 / 8, *n);
+            // An edge out of what is before the eye is seen up to where it leaves.
+            for b in [1, 2, 4].into_iter().filter(|bit| i & bit == 0).map(|bit| corners[i | bit]) {
+                if (a.w < NEAREST) != (b.w < NEAREST) {
+                    put(a.lerp(b, (NEAREST - a.w) / (b.w - a.w)));
+                }
+            }
         }
     }
-
-    /// `step`'s draw into MBOIT's pass for it, if its size has smokes.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, step: mboit::Step) {
-        let Some((_, pipeline, groups)) = self.draws.iter().find(|(s, _, _)| *s == step) else { return };
-        pass.set_pipeline(pipeline);
-        for (i, g) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, &[]);
-        }
-        pass.set_vertex_buffer(0, self.quad.slice(..));
-        pass.draw(0..QUAD.len() as u32, 0..1);
-    }
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    // (Clip space's Y runs up, the frame's rows down. A saturating cast holds them over 0.)
+    let left = (lo.x * 0.5 + 0.5) * w - MARGIN;
+    let top = (0.5 - hi.y * 0.5) * h - MARGIN;
+    let right = ((hi.x * 0.5 + 0.5) * w + MARGIN).min(w);
+    let bottom = ((0.5 - lo.y * 0.5) * h + MARGIN).min(h);
+    let area = [left as u32, top as u32, right.ceil() as u32, bottom.ceil() as u32];
+    (area[0] < area[2] && area[1] < area[3]).then_some(area)
 }
 
 /// The smokes `sub_180D1C300` lists for `eye`: those whose bounds meet its frustum, nearest
@@ -610,20 +721,10 @@ impl Prepared {
 /// (`sub_180D27410`: its look, the bounds' half diagonal by [`Eye::cot`] over the distance to
 /// their centre, 1 inside that diagonal, at most [`LOD_RATIO_CHANGE`]), but not when a nearer
 /// one at a quarter overlaps it; one at a quarter puts every nearer one at a quarter too.
-fn lod_order(smokes: &[Visible], eye: &Eye) -> Vec<(Visible, bool)> {
-    let m = eye.world_to_clip;
-    let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
-    let planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2];
-    let seen = |s: &Visible| {
-        planes.iter().all(|p| {
-            let n = p.truncate();
-            let far = Vec3::select(n.cmpge(Vec3::ZERO), s.maxs, s.mins);
-            n.dot(far) + p.w >= 0.0
-        })
-    };
+pub fn in_view(smokes: &[Visible], eye: &Eye) -> Vec<(Visible, bool)> {
     let mut out: Vec<(Visible, f32, f32)> = smokes
         .iter()
-        .filter(|s| seen(s))
+        .filter(|s| crate::in_view(eye.world_to_clip, [s.mins, s.maxs]))
         .map(|s| {
             let outside = (s.mins - eye.origin).max(Vec3::ZERO) + (eye.origin - s.maxs).max(Vec3::ZERO);
             let half = (s.maxs - s.mins).length() * 0.5;
@@ -651,14 +752,12 @@ fn lod_order(smokes: &[Visible], eye: &Eye) -> Vec<(Visible, bool)> {
 /// The smoke material and the frame's blue noise.
 const MATERIAL: &str = "materials/dev/smoke_volume.vmat";
 const BLUE_NOISE: &str = "textures/dev/blue_noise_256.vtex";
-/// The full-screen square: clip corners (Y up; the vertex program flips its output), UVs (V
-/// down: its ray through the clip point (2u − 1, 1 − 2v)).
-const QUAD: [[f32; 4]; 4] = [[-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 1.0, 1.0], [-1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0]];
 
 /// `SmokeConstantBaseBuffer_t` as the masks' draw fills it (`sub_180D19580`, the `k`th of each
 /// array): +0 the bounds' mins (w the count), +256 their maxs (w 1), +512 the grid's centre (w
 /// the slot), +768 (seconds since the detonation, how far between simulation frames, its fade
-/// in and out: `s3((t − 0.1)/1.4)·s3((t − 22)/(17 − 22))`, the slot).
+/// in and out: `s3((t − 0.1)/1.4)` ([`bloom`]) times `s3((t − 22)/(17 − 22))` (by
+/// [`Visible::left`]), the slot).
 fn mask_constants(smokes: &[Visible]) -> Vec<u8> {
     let mut b = vec![0u8; MASK_CONSTANTS];
     let mut put = |at: usize, values: &[f32]| {
@@ -676,24 +775,35 @@ fn mask_constants(smokes: &[Visible]) -> Vec<u8> {
         put(o, &[s.mins.x, s.mins.y, s.mins.z, count]);
         put(256 + o, &[s.maxs.x, s.maxs.y, s.maxs.z, 1.0]);
         put(512 + o, &[c.x, c.y, c.z, slot]);
-        put(768 + o, &[t, s.between.clamp(0.0, 1.0), s3((t - 0.1) / 1.4) * s3((t - THIN_TO) / (THIN_FROM - THIN_TO)), slot]);
+        put(768 + o, &[t, s.between.clamp(0.0, 1.0), bloom(t, 1.4) * s3(s.left), slot]);
     }
     b
 }
+
+/// How far a smoke `t` seconds old has bloomed, over CS2's `seconds`: CS2's is
+/// `s3((t − 0.1)/seconds)`, which leaves it seen through for its first second. Here a burst
+/// first opens it over what the original's cloud hides from its first frames on, and the rest
+/// comes as CS2's does (not CS2's).
+fn bloom(t: f32, seconds: f32) -> f32 {
+    let s3 = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        (3.0 - 2.0 * x) * x * x
+    };
+    BURST * s3(t / BURST_SECONDS) + (1.0 - BURST) * s3((t - 0.1) / seconds)
+}
+const BURST: f32 = 0.42;
+const BURST_SECONDS: f32 = 0.15;
+
 /// `SmokeConstantBaseBuffer_t`'s size: four arrays of 16.
 const MASK_CONSTANTS: usize = 1024;
-
-/// When the smokes thin out to nothing: fully there until 17 s, gone at 22 s
-/// (`sub_1807C8250`, `sub_1807C8260`).
-const THIN_FROM: f32 = 17.0;
-const THIN_TO: f32 = 22.0;
 
 /// `SmokeConstantBuffer_t` for `smokes` `now` seconds into the game (client `sub_180D18140`,
 /// the `k`th of each array; the pixel program's members): +0 the bounds' mins, +256 their maxs,
 /// +512 the grid's centre, +768 (seconds since the detonation, how far between simulation
 /// frames, the slot, the early thinning), +1024 (the colour, 0: no colour change), +1280 (the
-/// density left, then three growth phases), +1536 and +1552 the bounds of them all; the
-/// explosions and tracers through them (+1568, +1584.., +2352.., +2464, their counts +2484 and
+/// density left, CS2's `s3((t − 22)/(17 − 22))` (`sub_1807C8250`, `sub_1807C8260`) by
+/// [`Visible::left`], then three growth phases, the first and last [`bloom`]'s), +1536 and
+/// +1552 the bounds of them all; the explosions and tracers through them (+1568, +1584.., +2352.., +2464, their counts +2484 and
 /// +2492) none; +2480 the count, +2488 the time.
 fn constants(smokes: &[Visible], now: f32) -> Vec<u8> {
     let mut b = vec![0u8; CONSTANTS];
@@ -715,7 +825,7 @@ fn constants(smokes: &[Visible], now: f32) -> Vec<u8> {
         put(512 + o, &[c.x, c.y, c.z, 1.0]);
         put(768 + o, &[t, s.between.clamp(0.0, 1.0), s.instance.slot as f32, s3((t - 6.0) / -11.0) * 0.25]);
         put(1024 + o, &[s.colour.x, s.colour.y, s.colour.z, 0.0]);
-        put(1280 + o, &[s3((t - THIN_TO) / (THIN_FROM - THIN_TO)), s3((t - 0.1) / 1.4), s3((t - 4.0) / 14.0), s3((t - 0.1) / 1.9)]);
+        put(1280 + o, &[s3(s.left), bloom(t, 1.4), s3((t - 4.0) / 14.0), bloom(t, 1.9)]);
         lo = lo.min(s.mins);
         hi = hi.max(s.maxs);
     }
@@ -732,7 +842,7 @@ mod tests {
 
     /// A smoke of half-size `r` around `c`.
     fn smoke(slot: usize, c: Vec3, r: f32) -> Visible {
-        Visible { instance: Instance { slot, centre: c }, mins: c - Vec3::splat(r), maxs: c + Vec3::splat(r), age: 5.0, between: 0.0, colour: Vec3::ONE }
+        Visible { instance: Instance { slot, centre: c }, mins: c - Vec3::splat(r), maxs: c + Vec3::splat(r), age: 5.0, left: 1.0, between: 0.0, colour: Vec3::ONE }
     }
 
     /// A camera at the origin looking along +X, 90° across (the engine's projection).
@@ -743,7 +853,7 @@ mod tests {
     }
 
     fn order(smokes: &[Visible]) -> Vec<(usize, bool)> {
-        lod_order(smokes, &eye()).into_iter().map(|(s, half)| (s.instance.slot, half)).collect()
+        in_view(smokes, &eye()).into_iter().map(|(s, half)| (s.instance.slot, half)).collect()
     }
 
     #[test]

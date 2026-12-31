@@ -59,7 +59,7 @@ pub(crate) fn spray(damage: f32) -> &'static str {
 }
 
 /// `VectorVectors`: the right and up of `forward`.
-fn vectors(forward: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn vectors(forward: Vec3) -> (Vec3, Vec3) {
     if forward.x.abs() < 1e-6 && forward.y.abs() < 1e-6 {
         return (Vec3::new(0.0, -1.0, 0.0), Vec3::new(-forward.z, 0.0, 0.0));
     }

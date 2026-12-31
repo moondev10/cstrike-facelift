@@ -13,10 +13,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use cs2_assets::kv3::Value;
-use cs2_assets::texture::{self, Sequence};
+use cs2_assets::texture::{self, Mips, Sequence};
 use cs2_assets::{Vpk, read_resource};
+use glam::{Mat4, Vec3};
 
-use super::{ALPHA, ALPHA2, CHANNEL_MIXES, Camera, Cx, Float, GRADIENT_WIDTH, LIFE, MANUAL_FRAME, Particle, RADIUS, ROLL, Rng, SEQUENCE, TEXTURE_BLENDS, TRAIL, Vector, add, dot, draw_order, flag, gradient, hashed, length, normalized, scale, sub};
+use super::{ALPHA, ALPHA2, CHANNEL_MIXES, Camera, Cx, EXTRA1, EXTRA2, Float, GRADIENT_WIDTH, LIFE, MANUAL_FRAME, PITCH, Particle, RADIUS, ROLL, Rng, SEQUENCE, TEXTURE_BLENDS, TRAIL, Vector, YAW, add, dot, draw_order, flag, gradient, hashed, length, normalized, scale, sub};
 use crate::textures::TexFormat;
 
 /// Textures decode no larger than this on a side, their mips below.
@@ -36,7 +37,7 @@ const VIEW: usize = 0x1e0;
 /// A sprite's instance, `spritecardparticlesnormal` (byte offsets).
 pub mod sprite_instance {
     pub const STRIDE: usize = 0x4c;
-    /// The seed, nothing, the time (or the life's part), nothing.
+    /// The seed, the extra data 1, the time (or the life's part), the extra data 2.
     pub const TIME: usize = 0x00;
     /// The sequence, nothing.
     pub const SEQUENCE: usize = 0x10;
@@ -52,7 +53,7 @@ pub mod sprite_instance {
 /// byte offsets).
 pub mod trail_instance {
     pub const STRIDE: usize = 0x94;
-    /// The seed, nothing, the time, nothing.
+    /// The seed, the extra data 1, the time, the extra data 2.
     pub const TIME: usize = 0x00;
     /// The sequence, nothing, a rope's V at the start, nothing.
     pub const SEQUENCE: usize = 0x10;
@@ -170,6 +171,9 @@ mod vs {
     /// The scale, rotation, zoom and distortion selectors, 16 bits a texture (three u32).
     pub const SELECTORS: usize = 0x100;
     pub const FLAGS: usize = 0x10c;
+    /// What Panorama's combos add to a full light (1 a channel) for the light on it: where the
+    /// world's sum the scene's own (the sun's, what comes from around, the lamps near).
+    pub const LIGHT: usize = 0x110;
 }
 
 /// `SpriteCardPixelControls_t`'s fields (byte offsets).
@@ -256,6 +260,14 @@ impl Texels {
         Texels { width, height, format, source: Source::Made(data) }
     }
 
+    /// A texture as CS2 keeps it (block compressed, most of them), read now; `None` for texels
+    /// made here, and for one kept as a picture (a PNG) or in layers: [`Texels::data`] gives
+    /// those.
+    pub fn stored(&self) -> Option<Mips> {
+        let Source::Texture { vpk, path } = &self.source else { return None };
+        read_resource(vpk, path).and_then(|r| texture::load(&r, TEXTURE_SIZE)).ok().filter(|m| m.faces == 1 && m.depth == 1)
+    }
+
     /// Level 0, then each level below it (a texture's read and decoded now).
     pub fn data(&self) -> Result<Cow<'_, [u8]>, String> {
         match &self.source {
@@ -278,22 +290,47 @@ impl std::fmt::Debug for Texels {
     }
 }
 
+/// The shader's features a renderer draws by; the rest are off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Features {
+    /// Its textures past the first.
+    layers: u8,
+    /// Its instances are a trail's (`spritecardparticlestrailwithnormal`), else sprites'.
+    pub trail: bool,
+    mod2x: bool,
+    lighten: bool,
+}
+
+impl Features {
+    /// What the shader's feature `name` is set to.
+    pub fn value(self, name: &str) -> i64 {
+        match name {
+            "F_TEXTURE_LAYERS" => i64::from(self.layers),
+            "F_DRAW_AS_TRAIL" => i64::from(self.trail),
+            "F_MOD2X" => i64::from(self.mod2x),
+            "F_LIGHTEN_MODE" => i64::from(self.lighten),
+            _ => 0,
+        }
+    }
+}
+
 /// What a sprite renderer draws this frame: the shader's features, its constant blocks (CS2's
-/// layout), its textures by the shader's names, its instances.
+/// layout) but the view's ([`view_constants`], one for all seen through it), its textures by the
+/// shader's names, its instances.
 #[derive(Debug)]
 pub struct Batch {
-    pub features: Vec<(&'static str, i64)>,
-    pub view: Vec<u8>,
+    pub features: Features,
     pub vertex: Vec<u8>,
     pub pixel: Vec<u8>,
-    pub textures: Vec<(&'static str, Arc<Texels>)>,
+    pub textures: Arc<[(&'static str, Arc<Texels>)]>,
     pub instances: Vec<u8>,
-    /// A trail's (`spritecardparticlestrailwithnormal` instances).
-    pub trail: bool,
     pub count: u32,
-    /// Its view at the mixed resolution when it draws there (a mixed resolution renderer's
-    /// system nearer than `r_particle_mixed_resolution_viewstart`).
-    pub mixed: Option<Vec<u8>>,
+    /// Drawn at the mixed resolution, where there is one (a mixed resolution renderer's system
+    /// nearer than `r_particle_mixed_resolution_viewstart`).
+    pub mixed: bool,
+    /// Drawn into the effects' bloom alone (`m_bOnlyRenderInEffectsBloomPass`): hundreds of
+    /// times as bright as what shows, it is not the frame's.
+    pub bloom: bool,
 }
 
 /// `r_particle_mixed_resolution_viewstart`: how near along the view a mixed resolution
@@ -516,13 +553,12 @@ struct Inputs {
 /// what its instances take.
 #[derive(Debug, Clone)]
 pub struct Card {
-    textures: Vec<(&'static str, Arc<Texels>)>,
-    features: Vec<(&'static str, i64)>,
+    textures: Arc<[(&'static str, Arc<Texels>)]>,
+    features: Features,
     vertex: Vec<u8>,
     pixel: Vec<u8>,
     inputs: Inputs,
     layers: Vec<LayerControls>,
-    mod2x: bool,
     /// Its fog switched off (`PARTICLE_FOG_DISABLED`).
     no_fog: bool,
     bloom_only: bool,
@@ -538,6 +574,10 @@ pub struct Card {
     nearest: bool,
     /// Drawn at the mixed resolution when near (`m_bUseMixedResolutionRendering`).
     mixed: bool,
+    /// Its sprites turn by their yaw and pitch: those aligned with their particle's normal or
+    /// turned about all three axes [INFERENCE: the builder (`0x180024030`) leaves the yaw out
+    /// by a flag of the renderer's not traced].
+    turns: bool,
     shape: Shape,
 }
 
@@ -687,16 +727,7 @@ impl Card {
         p.u(ps::FLAGS, flags);
 
         // The textures beyond the first (none bound: the shader's default texture, white).
-        let mut features = vec![("F_TEXTURE_LAYERS", layers.len().saturating_sub(1) as i64)];
-        if trail {
-            features.push(("F_DRAW_AS_TRAIL", 1));
-        }
-        if blend_mode == MOD2X {
-            features.push(("F_MOD2X", 1));
-        }
-        if blend_mode == LIGHTEN {
-            features.push(("F_LIGHTEN_MODE", 1));
-        }
+        let features = Features { layers: layers.len().saturating_sub(1) as u8, trail, mod2x: blend_mode == MOD2X, lighten: blend_mode == LIGHTEN };
         let mut textures: Vec<(&'static str, Arc<Texels>)> = layers.iter().zip(LAYER_NAMES).map(|(l, name)| (name, Arc::clone(&l.texels))).collect();
         if !sheet_rows.is_empty() {
             let data = sheet_rows.iter().flat_map(|t| t.iter().flat_map(|c| c.to_le_bytes())).collect();
@@ -704,7 +735,7 @@ impl Card {
         }
         let float = |key: &str, default: f32| Float::parse(o, key, default);
         Ok(Card {
-            textures,
+            textures: textures.into(),
             features,
             vertex: v.0,
             pixel: p.0,
@@ -728,7 +759,6 @@ impl Card {
                 color: Vector::parse(o, "m_vecColorScale", [1.0; 3])?,
             },
             layers: layers.into_iter().map(|l| l.controls).collect(),
-            mod2x: blend_mode == MOD2X,
             no_fog: fog == 2,
             bloom_only: flag(o, "m_bOnlyRenderInEffectsBloomPass", false),
             texture_flags,
@@ -736,6 +766,7 @@ impl Card {
             manual_frames: animation == 2,
             nearest: o.str("m_nSortMethod").is_none_or(|s| s == "PARTICLE_SORTING_NEAREST"),
             mixed: flag(o, "m_bUseMixedResolutionRendering", false),
+            turns: matches!(orientation, 3 | 5),
             shape: match kind {
                 Kind::Sprites => Shape::Sprites,
                 Kind::Trails => Shape::Trails(Box::new(Trail::parse(o)?)),
@@ -746,7 +777,8 @@ impl Card {
 
     /// Its controls with the inputs as they are now (`cx`).
     fn controls(&self, cx: &Cx, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
-        let at = |f: &Float, rng: &mut Rng| f.eval(cx, &Particle::default(), rng);
+        let none = Particle::default();
+        let at = |f: &Float, rng: &mut Rng| f.eval(cx, &none, rng);
         let i = &self.inputs;
         let mut v = Block(self.vertex.clone());
         for (k, size) in i.sizes.iter().enumerate() {
@@ -764,12 +796,15 @@ impl Card {
         let add_self = at(&i.add_self, rng);
         let [zero, one] = [at(&i.alpha_map[0], rng), at(&i.alpha_map[1], rng)];
         let diffuse_clamp = at(&i.diffuse_clamp, rng);
-        p.f(ps::SELF_ILLUM, at(&i.self_illum, rng));
-        p.f(ps::DIFFUSE, at(&i.diffuse, rng));
-        p.f(ps::ADD_SELF, if self.mod2x { 1.0 } else { add_self + 1.0 });
+        let (glow, diffuse) = (at(&i.self_illum, rng), at(&i.diffuse, rng));
+        p.f(ps::SELF_ILLUM, glow);
+        p.f(ps::DIFFUSE, diffuse);
+        p.f(ps::ADD_SELF, if self.features.mod2x { 1.0 } else { add_self + 1.0 });
         p.f(ps::REFRACT, at(&i.refract, rng));
         p.f(ps::FOG, if self.no_fog { 0.0 } else { at(&i.fog, rng) });
         p.f(ps::TEXTURE_FLAGS, (self.texture_flags | if add_self > 0.0 { ps::ADD_SELF_BIT } else { 0 }) as f32);
+        // (The program itself takes the light times the diffuse amount and the glow.)
+        v.v3(vs::LIGHT, cx.light.unwrap_or([1.0; 3]).map(|c| c - 1.0));
         p.v3(ps::TINT, [at(&i.overbright, rng); 3]);
         p.f(ps::ALPHA_SCALE, 1.0 / (one - zero));
         p.f(ps::ALPHA_OFFSET, -zero);
@@ -807,29 +842,36 @@ impl Card {
         (v.0, p.0)
     }
 
-    /// Its draw of `particles` seen by `camera` over a `w` × `h` panel.
-    pub fn batch(&self, particles: &[Particle], cx: &Cx, camera: &Camera, (w, h): (f32, f32), rng: &mut Rng) -> Batch {
+    /// Its draw of `particles` seen by `camera`; `None` with nothing to draw, or, in the game's
+    /// world, nothing of it in the view.
+    pub fn batch(&self, particles: &[Particle], cx: &Cx, camera: &Camera, rng: &mut Rng) -> Option<Batch> {
         let i = &self.inputs;
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let rgba = |c: [f32; 3], a: f32| [byte(c[0]), byte(c[1]), byte(c[2]), byte(a)];
-        let stride = if matches!(self.shape, Shape::Sprites) { sprite_instance::STRIDE } else { trail_instance::STRIDE };
-        let mut instances = Vec::new();
+        let stride = if self.features.trail { trail_instance::STRIDE } else { sprite_instance::STRIDE };
+        let mut instances = Vec::with_capacity(stride * particles.len());
         let record = |instances: &mut Vec<u8>| {
             let start = instances.len();
             instances.resize(start + stride, 0);
             start
         };
         let mut count = 0;
+        // The box they are about, and the widest's radius.
+        let (mut lo, mut hi, mut widest) = (Vec3::INFINITY, Vec3::NEG_INFINITY, 0.0f32);
+        let mut hold = |at: [f32; 3], radius: f32| {
+            (lo, hi) = (lo.min(at.into()), hi.max(at.into()));
+            widest = widest.max(radius);
+        };
         if let Shape::Ropes(r) = &self.shape {
             use trail_instance as t;
             // `0x32cbc0`: a segment from each particle to the next by emission, the ones before
-            // and after them its spline's ends; V the length along the rope (scrolled), its
-            // colours the two particles', U and V flipped (no bits), the time, the first's roll,
-            // yaw and pitch, the normals.
+            // and after them its spline's ends; V the length along the rope (scrolled over the
+            // system's time, not brought into the texture's: a tracer's streak, its V clamped,
+            // flies along the rope), its colours the two particles', U and V flipped (no bits),
+            // the extra data and the time, the first's roll, yaw and pitch, the normals.
             let mut order: Vec<&Particle> = particles.iter().collect();
             order.sort_by_key(|p| p.number);
-            let world = r.v_world.eval(cx, &Particle::default(), rng).max(1e-3);
-            let mut along = (cx.time * r.v_scroll.eval(cx, &Particle::default(), rng)).rem_euclid(world);
+            let mut along = cx.time * r.v_scroll.eval(cx, &Particle::default(), rng);
             let n = order.len();
             for k in 0..n.saturating_sub(1) {
                 let at = |j: isize| order[j.clamp(0, n as isize - 1) as usize];
@@ -842,13 +884,16 @@ impl Card {
                 let step = length(sub(b.pos, a.pos));
                 let start = record(&mut instances);
                 let rec = &mut instances[start..];
-                put(rec, t::TIME, &[0.0, 0.0, cx.time]);
+                put(rec, t::TIME, &[0.0, a.f[EXTRA1], cx.time, a.f[EXTRA2]]);
                 put(rec, t::SEQUENCE, &[0.0, 0.0, along]);
                 rec[t::TAIL_COLOR..t::TAIL_COLOR + 4].copy_from_slice(&shade(a, rng));
                 for (j, p) in [at(k - 1), a, b, at(k + 2)].into_iter().enumerate() {
-                    put(rec, t::point(j), &[p.pos[0], p.pos[1], p.pos[2], p.f[RADIUS] * i.radius.eval(cx, p, rng)]);
+                    let radius = p.f[RADIUS] * i.radius.eval(cx, p, rng);
+                    put(rec, t::point(j), &[p.pos[0], p.pos[1], p.pos[2], radius]);
+                    // (Its spline bows out of its points' box by less than their step.)
+                    hold(p.pos, radius + step);
                 }
-                put(rec, t::END, &[along + step, a.f[ROLL].to_radians()]);
+                put(rec, t::END, &[along + step, a.f[ROLL].to_radians(), a.f[YAW].to_radians(), a.f[PITCH].to_radians()]);
                 rec[t::HEAD_COLOR..t::HEAD_COLOR + 4].copy_from_slice(&shade(b, rng));
                 put(rec, t::TAIL_NORMAL, &a.normal);
                 put(rec, t::HEAD_NORMAL, &b.normal);
@@ -881,11 +926,15 @@ impl Card {
                     // per particle beyond, the head's colour, the crop and flips, the normals.
                     let (tail, head) = (tr.tail_color.eval(cx, p, rng), tr.head_color.eval(cx, p, rng));
                     let (tail_alpha, head_alpha) = (tr.tail_alpha.eval(cx, p, rng), tr.head_alpha.eval(cx, p, rng));
-                    put(rec, t::TIME, &[seed, 0.0, time]);
+                    put(rec, t::TIME, &[seed, p.f[EXTRA1], time, p.f[EXTRA2]]);
                     put(rec, t::SEQUENCE, &[sequence]);
                     rec[t::TAIL_COLOR..t::TAIL_COLOR + 4].copy_from_slice(&rgba([0, 1, 2].map(|k| color[k] * tail[k]), alpha * tail_alpha));
                     for (j, (point, width)) in tr.points(p, radius, cx, rng).into_iter().enumerate() {
                         put(rec, t::point(j), &[point[0], point[1], point[2], width]);
+                        // (It is drawn between the two in the middle.)
+                        if matches!(j, 1 | 2) {
+                            hold(point, width);
+                        }
                     }
                     rec[t::HEAD_COLOR..t::HEAD_COLOR + 4].copy_from_slice(&rgba([0, 1, 2].map(|k| color[k] * head[k]), alpha * head_alpha));
                     // No crop (`m_nHorizCropField`, `m_nVertCropField`: attribute 19, unused); U
@@ -895,23 +944,39 @@ impl Card {
                     put(rec, t::HEAD_NORMAL, &p.normal);
                 } else {
                     use sprite_instance as s;
-                    put(rec, s::TIME, &[seed, 0.0, time]);
+                    hold(p.pos, radius);
+                    put(rec, s::TIME, &[seed, p.f[EXTRA1], time, p.f[EXTRA2]]);
                     put(rec, s::SEQUENCE, &[sequence]);
                     rec[s::COLOR..s::COLOR + 4].copy_from_slice(&rgba(color, alpha));
                     put(rec, s::POSITION, &p.pos);
-                    put(rec, s::ROTATION, &[p.f[ROLL].to_radians(), 0.0, 0.0, radius]);
+                    let (yaw, pitch) = if self.turns { (p.f[YAW].to_radians(), p.f[PITCH].to_radians()) } else { (0.0, 0.0) };
+                    put(rec, s::ROTATION, &[p.f[ROLL].to_radians(), yaw, pitch, radius]);
                     put(rec, s::NORMAL, &p.normal);
                 }
                 count += 1;
             }
         }
         let (mut vertex, pixel) = self.controls(cx, rng);
-        if matches!(self.shape, Shape::Sprites) && camera.clip.is_some() {
+        if !self.features.trail && camera.clip.is_some() {
             let mut v = Block(vertex);
             v.f(vs::SIZE_CLAMP, 1.0);
             vertex = v.0;
         }
-        let trail = !matches!(self.shape, Shape::Sprites);
+        if count == 0 {
+            return None;
+        }
+        if let Some(clip) = &camera.clip {
+            // A sprite reaches past its radius turned, and set off its middle; one too small is
+            // drawn at the least size at its distance.
+            let read = |at: usize| bytemuck::pod_read_unaligned::<f32>(&vertex[at..at + 4]);
+            let eye = Vec3::from(camera.origin);
+            let far = (lo - eye).abs().max((hi - eye).abs()).length();
+            let set_off = read(vs::CENTER).abs() + read(vs::CENTER + 4).abs();
+            let reach = Vec3::splat(2.0 * (1.0 + set_off) * widest.max(read(vs::SIZES) * far));
+            if !cs2_render::in_view(Mat4::from_cols_array(clip), [lo - reach, hi + reach]) {
+                return None;
+            }
+        }
         // particles.dll `sub_1802BE960`: a mixed resolution renderer in the world draws at the
         // mixed resolution while its system's bounds' centre lies nearer along the view than
         // `r_particle_mixed_resolution_viewstart` (behind the eye too).
@@ -920,9 +985,8 @@ impl Card {
             let centre: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5 - camera.origin[k]);
             dot(centre, camera.forward) <= MIXED_VIEWSTART
         };
-        let scale = cs2_render::mboit::MIXED_SCALE as f32;
-        let mixed = (self.mixed && camera.clip.is_some() && !particles.is_empty() && near()).then(|| view(camera, w / scale, h / scale));
-        Batch { features: self.features.clone(), view: view(camera, w, h), vertex, pixel, textures: self.textures.clone(), count, instances, trail, mixed }
+        let mixed = self.mixed && camera.clip.is_some() && near();
+        Some(Batch { features: self.features, vertex, pixel, textures: Arc::clone(&self.textures), count, instances, mixed, bloom: self.bloom_only })
     }
 }
 
@@ -1065,7 +1129,7 @@ fn sequence_rows(s: &Sequence) -> Vec<[u16; 4]> {
 /// the depth's scale and bias into 0..1 (1, 0), the viewport's origin and size, the target's
 /// inverse size, `g_flViewportMinZ`/`MaxZ` (0, 1), `g_flNearPlane`/`g_flFarPlane`, and the
 /// linear depth from the stored depth `d` as `x / (y·d + z)`.
-fn view(camera: &Camera, w: f32, h: f32) -> Vec<u8> {
+pub(crate) fn view_constants(camera: &Camera, w: f32, h: f32) -> Arc<[u8]> {
     let mut b = Block::new(VIEW);
     let o = camera.origin;
     if let Some(m) = camera.clip {
@@ -1105,7 +1169,7 @@ fn view(camera: &Camera, w: f32, h: f32) -> Vec<u8> {
     b.v3(view::CAMERA, o);
     b.v3(view::UP, camera.up);
     b.v3(view::FORWARD, camera.forward);
-    b.0
+    b.0.into()
 }
 
 #[cfg(test)]
@@ -1117,7 +1181,7 @@ mod tests {
         // The main menu's top bar: 32 × 35 units across at 470 units with a 100° fov, on a
         // 670 × 64 panel. The shader outputs the clip position's Y negated.
         let camera = Camera::new([0.0, 470.0, 0.0], [0.0; 3], 100.0);
-        let v = view(&camera, 670.0, 64.0);
+        let v = view_constants(&camera, 670.0, 64.0);
         let at = |k: usize| f32::from_le_bytes([v[k], v[k + 1], v[k + 2], v[k + 3]]);
         let clip = |p: [f32; 3]| [0, 1, 2, 3].map(|r| (0..4).map(|c| at(16 * c + 4 * r) * [p[0], p[1], p[2], 1.0][c]).sum::<f32>());
         let edge = clip([560.1, 0.0, 0.0]);

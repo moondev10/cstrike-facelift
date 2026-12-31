@@ -102,12 +102,44 @@ pub struct Ui {
     tip: Option<Tip>,
 }
 
-/// The text tooltip: its root and label, and the panel whose hovering shows it now.
+/// The text tooltip, and the panel whose hovering shows it now.
 #[derive(Debug, Clone, Copy)]
 struct Tip {
+    text: TextTooltip,
+    owner: Option<usize>,
+}
+
+/// The game's text tooltip, made once under a tooltip manager and shown on one panel at a time:
+/// a [`Ui`]'s, or that of code which hovers its panels itself (the HUD's).
+#[derive(Debug, Clone, Copy)]
+pub struct TextTooltip {
     root: usize,
     label: usize,
-    owner: Option<usize>,
+}
+
+impl TextTooltip {
+    /// The tooltip made under panel `manager`, not shown yet, in a tree built with
+    /// [`TOOLTIP_STYLES`].
+    pub fn new(tree: &mut Tree, manager: usize) -> Option<TextTooltip> {
+        let root = tree.insert(manager, &tooltip_node());
+        let label = tree.find(root, "TextLabel")?;
+        Some(TextTooltip { root, label })
+    }
+
+    /// Shows it on the panel given with its text (a `#token` or the text), or hides it; whether
+    /// that changed it. The next drawing places it ([`fit_tooltips`]).
+    pub fn show(self, tree: &mut Tree, on: Option<(usize, &str)>) -> bool {
+        let Some((target, text)) = on else { return tree.set_class(self.root, "TooltipVisible", false) };
+        let target = target.to_string();
+        let mut changed = tree.set_text(self.label, text);
+        changed |= tree.set_class(self.root, "TooltipVisible", true);
+        if changed || tree.attr(self.root, TOOLTIP_OF) != Some(target.as_str()) {
+            set_attr(tree, self.root, TOOLTIP_OF, &target);
+            set_attr(tree, self.root, TOOLTIP_TRY, "0");
+            changed = true;
+        }
+        changed
+    }
 }
 
 impl Ui {
@@ -115,10 +147,9 @@ impl Ui {
         Ui { units: 1.0, height: REFERENCE_HEIGHT, ..Ui::default() }
     }
 
-    /// The screen is `size` pixels, the document laid out at least `min_width` units wide
-    /// ([`crate::layout_size`]).
-    pub fn set_screen(&mut self, size: (u32, u32), min_width: f32) {
-        (self.units, self.height) = crate::layout_size(size, min_width).map_or((1.0, REFERENCE_HEIGHT), |(_, height, scale)| (1.0 / scale, height));
+    /// The screen is `size` pixels ([`crate::layout_size`]).
+    pub fn set_screen(&mut self, size: (u32, u32)) {
+        (self.units, self.height) = crate::layout_size(size).map_or((1.0, REFERENCE_HEIGHT), |(_, height, scale)| (1.0 / scale, height));
     }
 
     /// Drop-down menus open under panel `p` (drawn over the others): those of the drop-downs it
@@ -215,25 +246,33 @@ impl Ui {
             }
             return events;
         }
-        match self.drag.take() {
-            Some(Drag::Slider(s)) => events.push(Event::SlideEnded(s, doc.tree.panels[s].value)),
-            Some(Drag::Thumb { .. }) => {}
-            None => {}
-        }
-        if let Some(target) = self.pressed.take() {
-            set_state(doc, target, PanelState::Active, false);
-            if hit.is_some_and(|h| ancestor_or_self(&doc.tree, h, target)) {
-                self.activate(doc, target, &mut events);
-            }
+        let pressed = self.pressed;
+        events.extend(self.let_go(doc));
+        if let Some(target) = pressed.filter(|&t| hit.is_some_and(|h| ancestor_or_self(&doc.tree, h, t))) {
+            self.activate(doc, target, &mut events);
         }
         events
     }
 
-    /// The wheel turned `notches` (up positive): the scrolling panel under the pointer scrolls.
+    /// Lets go of what the left button holds: a slider ends where it is, a panel pressed is not
+    /// activated. For the button's release, and for a document going from the screen, which that
+    /// release will not reach.
+    pub fn let_go(&mut self, doc: &mut Document) -> Option<Event> {
+        if let Some(target) = self.pressed.take() {
+            set_state(doc, target, PanelState::Active, false);
+        }
+        match self.drag.take()? {
+            Drag::Slider(s) => Some(Event::SlideEnded(s, doc.tree.panels[s].value)),
+            Drag::Thumb { .. } => None,
+        }
+    }
+
+    /// The wheel turned `notches` (up positive): the scrolling panel under the pointer scrolls,
+    /// or a drop-down's open menu, wherever the pointer is (over the drop-down as it opens).
     pub fn wheel(&mut self, doc: &mut Document, notches: f32) {
         self.hover(doc);
-        let Some(hit) = self.hovered.first().copied() else { return };
-        let Some(owner) = up_to(&doc.tree, hit, |p| p.style.scroll_y) else { return };
+        let under = self.open.as_ref().map(|o| o.menu).or_else(|| self.hovered.first().copied());
+        let Some(owner) = under.and_then(|p| up_to(&doc.tree, p, |p| p.style.scroll_y)) else { return };
         if scroll(&mut doc.tree, owner, notches) {
             doc.touch(owner);
         }
@@ -249,6 +288,8 @@ impl Ui {
         let mut at = p.caret.unwrap_or(current.len()).min(current.len());
         let mut changed = false;
         for c in text.chars().filter(|c| !c.is_control()) {
+            // (The decimal point where a keyboard has a comma.)
+            let c = if numeric && c == ',' { '.' } else { c };
             if numeric && !(c.is_ascii_digit() || c == '.' || c == '-') {
                 continue;
             }
@@ -317,7 +358,8 @@ impl Ui {
         }
     }
 
-    fn focus_entry(&mut self, doc: &mut Document, e: usize) {
+    /// Gives text entry `e` the keyboard, its caret at the end of its text.
+    pub fn focus_entry(&mut self, doc: &mut Document, e: usize) {
         if self.focus != Some(e) {
             self.blur(doc);
             self.focus = Some(e);
@@ -360,28 +402,25 @@ impl Ui {
         if wanted.as_ref().map(|w| w.0) == self.tip.and_then(|t| t.owner) {
             return;
         }
-        let tip = match self.tip {
-            Some(tip) => tip,
+        let text = match self.tip {
+            Some(tip) => tip.text,
             None => {
-                let root = doc.tree.insert(manager, &tooltip_node());
-                let Some(label) = doc.tree.find(root, "TextLabel") else { return };
-                Tip { root, label, owner: None }
+                let Some(text) = TextTooltip::new(&mut doc.tree, manager) else { return };
+                text
             }
         };
-        match &wanted {
-            Some((_, target, text)) => {
-                doc.tree.set_text(tip.label, text);
-                set_attr(&mut doc.tree, tip.root, TOOLTIP_OF, &target.to_string());
-                set_attr(&mut doc.tree, tip.root, TOOLTIP_TRY, "0");
-                doc.tree.set_class(tip.root, "TooltipVisible", true);
-            }
-            None => {
-                doc.tree.set_class(tip.root, "TooltipVisible", false);
-            }
-        }
-        doc.touch(tip.root);
+        text.show(&mut doc.tree, wanted.as_ref().map(|(_, target, text)| (*target, text.as_str())));
+        doc.touch(text.root);
         doc.dirty = true;
-        self.tip = Some(Tip { owner: wanted.map(|w| w.0), ..tip });
+        self.tip = Some(Tip { text, owner: wanted.map(|w| w.0) });
+    }
+
+    /// The hovered panel's tooltip read anew (code gave it another text).
+    pub fn show_tooltip_again(&mut self, doc: &mut Document) {
+        if let Some(tip) = self.tip.as_mut() {
+            tip.owner = None;
+        }
+        self.tooltip(doc);
     }
 
     fn activate(&mut self, doc: &mut Document, target: usize, events: &mut Vec<Event>) {
@@ -415,7 +454,6 @@ impl Ui {
                 doc.tree.set_hidden(menu, false);
                 doc.tree.set_style(menu, &place);
                 for (k, &o) in options.iter().enumerate() {
-                    let text = doc.tree.panels[o].text.clone().unwrap_or_default();
                     let label = match labels.get(k) {
                         Some(&l) => l,
                         None => {
@@ -426,7 +464,7 @@ impl Ui {
                         }
                     };
                     doc.tree.set_hidden(label, false);
-                    doc.tree.set_text(label, &text);
+                    doc.tree.copy_text(o, label);
                 }
                 // Labels past the options stay made, hidden, for when there are more again.
                 for &l in labels.iter().skip(options.len()) {
@@ -467,8 +505,7 @@ impl Ui {
                     .map(|&o| {
                         let id = doc.tree.panels[o].id.clone();
                         let l = doc.tree.create(menu, "Label", id.as_deref(), &[], "");
-                        let text = doc.tree.panels[o].text.clone().unwrap_or_default();
-                        doc.tree.set_text(l, &text);
+                        doc.tree.copy_text(o, l);
                         l
                     })
                     .collect();
@@ -852,8 +889,7 @@ pub fn choose(doc: &mut Document, d: usize, k: usize) -> bool {
         return false;
     }
     tree.panels[d].value = k as f32;
-    let text = tree.panels[option].text.clone().unwrap_or_default();
-    tree.set_text(label, &text);
+    tree.copy_text(option, label);
     doc.touch(d);
     true
 }
@@ -1000,7 +1036,7 @@ mod tests {
         let mut d = Document::new(tree, vec![Some(0)]);
         relayout(&mut d);
         let mut ui = Ui::new();
-        ui.set_screen((1920, 1080), 0.0);
+        ui.set_screen((1920, 1080));
         (d, ui)
     }
 
@@ -1051,7 +1087,7 @@ mod tests {
             let mut d = Document::new(Tree::new(&root, &[sheet], Default::default()), vec![Some(0)]);
             relayout(&mut d);
             let mut ui = Ui::new();
-            ui.set_screen((1920, 1080), 0.0);
+            ui.set_screen((1920, 1080));
             ui.set_tooltips(find(&d, "Tips"));
             ui.pointer_move(&mut d, 600.0, y + 20.0);
             relayout(&mut d);
@@ -1179,6 +1215,25 @@ mod tests {
     }
 
     #[test]
+    fn what_is_held_as_the_document_goes_is_let_go_and_a_button_pressed_does_nothing() {
+        let css = ".screen { width: 100%; height: 100%; } Slider { width: 200px; height: 20px; x: 100px; } #SliderTrack { width: 100%; height: 8px; } #SliderThumb { width: 10px; height: 12px; } Button { width: 50px; height: 20px; y: 100px; }";
+        let root = node("Panel", &[("class", "screen")], vec![node("Slider", &[("id", "s")], vec![]), node("Button", &[("id", "b")], vec![])]);
+        let (mut d, mut ui) = doc(css, root);
+        let (s, b) = (find(&d, "s"), find(&d, "b"));
+        ui.pointer_move(&mut d, 150.0, 10.0);
+        ui.pointer_button(&mut d, true);
+        assert_eq!(ui.let_go(&mut d), Some(Event::SlideEnded(s, 0.25)));
+        assert!(ui.pointer_move(&mut d, 250.0, 10.0).is_empty(), "it follows the pointer no more");
+        assert!(ui.pointer_button(&mut d, false).is_empty());
+        ui.pointer_move(&mut d, 10.0, 110.0);
+        ui.pointer_button(&mut d, true);
+        assert!(d.tree.has_state(b, PanelState::Active));
+        assert_eq!(ui.let_go(&mut d), None);
+        assert!(!d.tree.has_state(b, PanelState::Active));
+        assert!(ui.pointer_button(&mut d, false).is_empty(), "the next release is no click on it");
+    }
+
+    #[test]
     fn a_text_entry_takes_the_keyboard_on_a_click_and_numbers_only_when_numeric() {
         let css = ".screen { width: 100%; height: 100%; } TextEntry { width: 100px; height: 20px; }";
         let root = node("Panel", &[("class", "screen")], vec![node("TextEntry", &[("id", "e"), ("textmode", "numeric"), ("maxchars", "3"), ("placeholder", "seed")], vec![])]);
@@ -1200,6 +1255,8 @@ mod tests {
         relayout(&mut d);
         let caret = d.tree.panels[d.tree.find(e, crate::tree::CARET).unwrap()].rect;
         assert_eq!(caret.x, 8.0, "after the first character");
+        assert_eq!(ui.text(&mut d, ","), [Event::Typed(e)]);
+        assert_eq!(d.tree.panels[e].text.as_deref(), Some("4.5"), "a decimal comma is a point");
         assert_eq!(ui.key(&mut d, Key::Enter).1, [Event::Submitted(e)]);
         assert_eq!(ui.focus(), None);
         assert!(!ui.key(&mut d, Key::Backspace).0, "nothing focused takes keys");

@@ -1,14 +1,15 @@
 //! What a player wears and carries in the CS2 layer, read from the installed CS2: the items
 //! and their finishes, stickers and charms from CS2's item schema ([`Catalog`]), a player's
-//! pick of them per team ([`loadout`]), and which CS2 weapon stands in for each of the
-//! original's ([`weapons`]).
+//! pick of them per team ([`loadout`]), the kills their StatTrak™ counters show ([`stattrak`]),
+//! and which CS2 weapon stands in for each of the original's ([`weapons`]).
 
 mod catalog;
 pub mod loadout;
+pub mod stattrak;
 pub mod weapons;
 
 pub use catalog::{Catalog, sticker_material};
-pub use loadout::{Loadout, STICKER_SLOTS, Skin, Sticker, TeamLoadout};
+pub use loadout::{Loadout, STICKER_SLOTS, Skin, Sticker, StickerPlace, TeamLoadout};
 pub use weapons::{stand_in_item, stand_in_model};
 
 /// A CS2 knife: the short name that picks it (its model's folder, `knife_m9`) and its item in

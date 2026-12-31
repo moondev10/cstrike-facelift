@@ -1,0 +1,24 @@
+[package]
+name = "cstrike-engine"
+description = "The game in one library, which the program and its plugins share"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+anyhow.workspace = true
+cs-plugin.workspace = true
+cs-plugin-file.workspace = true
+cstrike-game.workspace = true
+# A plugin built by itself has to find the very engine the game has: what plugins ask of the
+# crates they share with it, it is always built with.
+num-traits = { version = "0.2", features = ["i128"] }
+smallvec = { version = "1", features = ["const_new"] }
+wgpu = { workspace = true, features = ["naga-ir", "spirv"] }
+
+[lints]
+workspace = true

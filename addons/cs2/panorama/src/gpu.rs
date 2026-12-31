@@ -1,11 +1,12 @@
 //! The GPU side of Panorama's renderer: a document's textures ([`TextureOp`]), and each
 //! element's canvases drawn from their display lists ([`Canvas`]) — quads in batches by texture,
-//! composition layers drawn into textures of their own (from a pool), blurred, then drawn into
-//! what holds them with their effects. A canvas is drawn when it comes, and kept as a texture
-//! until its element changes.
+//! composition layers drawn into textures of a pool, blurred, then drawn into what holds them
+//! with their effects. A canvas is drawn when it comes, and kept as a texture until its element
+//! changes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cs2_particles::cards::{Cards, Output, Prepared};
 use cs2_particles::textures::{create_texture, write_texture};
@@ -16,8 +17,9 @@ use crate::display::{Canvas, Cmd, Composite, Crosshair, LayerBlend, Particles, Q
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Pool textures are made in steps of this many pixels a side.
 const POOL_STEP: u32 = 64;
-/// Pool textures kept unused between updates.
-const POOL_KEPT: usize = 16;
+/// How long a pool texture no layer takes is kept: longer than the elements that change by the
+/// second (the round's timer) wait for their next drawing.
+pub const POOL_KEPT: Duration = Duration::from_secs(5);
 /// Bytes between passes' uniforms (the dynamic offset alignment).
 const PASS_STRIDE: u64 = 256;
 /// Taps each side a blur takes at most.
@@ -56,6 +58,7 @@ struct Texture {
 
 /// An element's canvas on the GPU: premultiplied RGBA, `generation` new each time the texture
 /// is made again.
+#[derive(Clone)]
 pub struct Target {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -66,7 +69,7 @@ pub struct Target {
 
 /// An element as last drawn: where its canvases lie on the screen, and each one that holds
 /// anything.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Element {
     pub x: i32,
     pub y: i32,
@@ -75,6 +78,16 @@ pub struct Element {
     pub normal: Option<Target>,
     pub additive: Option<Target>,
     pub blur: Option<Target>,
+}
+
+/// What a drawing changed of a document's elements, on the GPU already: they may be drawn on
+/// one thread and shown by another.
+pub struct Painted {
+    /// The first drawing of a document: none of another's elements stays.
+    pub reset: bool,
+    pub elements: Vec<(usize, Element)>,
+    /// [`crate::Drawn::order`].
+    pub order: Vec<usize>,
 }
 
 /// An element's canvases read back: premultiplied RGBA rows (tools drawing them offline).
@@ -90,11 +103,70 @@ pub struct ReadBack {
 
 /// A layer texture of the pool.
 struct Pooled {
-    view: wgpu::TextureView,
-    group: wgpu::BindGroup,
     width: u32,
     height: u32,
+    /// It holds a layer the pass reading it is not planned for yet.
     busy: bool,
+    /// The last update a layer took it in.
+    used: Instant,
+    /// Its view, and the group a pass reads it by; made before the first passes using it run.
+    made: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+/// The textures the composition layers draw into. The passes of an update run in the order they
+/// are planned in, so one is free for the next layer as soon as the pass reading it is planned.
+struct Pool {
+    layers: Vec<Pooled>,
+    /// When the update being planned began.
+    now: Instant,
+}
+
+impl Pool {
+    fn new() -> Pool {
+        Pool { layers: Vec::new(), now: Instant::now() }
+    }
+
+    /// A texture for a layer of `width` × `height`, busy until released: the smallest free one
+    /// that holds it with no more than twice the texels it needs (a small layer is not to keep a
+    /// big texture alive), else a new one.
+    fn acquire(&mut self, (width, height): (u32, u32)) -> usize {
+        let (width, height) = (width.div_ceil(POOL_STEP) * POOL_STEP, height.div_ceil(POOL_STEP) * POOL_STEP);
+        let texels = |w: u32, h: u32| u64::from(w) * u64::from(h);
+        let most = 2 * texels(width, height);
+        let free = self.layers.iter().enumerate().filter(|(_, p)| !p.busy && p.width >= width && p.height >= height && texels(p.width, p.height) <= most);
+        let i = match free.min_by_key(|(_, p)| texels(p.width, p.height)) {
+            Some((i, _)) => i,
+            None => {
+                self.layers.push(Pooled { width, height, busy: false, used: self.now, made: None });
+                self.layers.len() - 1
+            }
+        };
+        (self.layers[i].busy, self.layers[i].used) = (true, self.now);
+        i
+    }
+
+    /// The passes planned from here on may draw into texture `i`.
+    fn release(&mut self, i: usize) {
+        self.layers[i].busy = false;
+    }
+
+    /// The textures no layer took for [`POOL_KEPT`] before `now` go.
+    fn trim(&mut self, now: Instant) {
+        self.layers.retain(|p| now.saturating_duration_since(p.used) < POOL_KEPT);
+    }
+
+    /// Texture `i`'s size in texels.
+    fn size(&self, i: usize) -> [f32; 2] {
+        [self.layers[i].width as f32, self.layers[i].height as f32]
+    }
+
+    fn view(&self, i: usize) -> Option<&wgpu::TextureView> {
+        self.layers[i].made.as_ref().map(|(view, _)| view)
+    }
+
+    fn group(&self, i: usize) -> Option<&wgpu::BindGroup> {
+        self.layers[i].made.as_ref().map(|(_, group)| group)
+    }
 }
 
 /// What a pass draws into.
@@ -125,6 +197,12 @@ struct Node {
     rect: [i32; 4],
     items: Vec<Item>,
     composite: Option<Composite>,
+}
+
+impl Node {
+    fn size(&self) -> (u32, u32) {
+        ((self.rect[2] - self.rect[0]).max(1) as u32, (self.rect[3] - self.rect[1]).max(1) as u32)
+    }
 }
 
 enum Item {
@@ -166,7 +244,7 @@ pub struct Renderer {
     white: wgpu::BindGroup,
     textures: HashMap<TexId, Texture>,
     elements: Vec<Element>,
-    pool: Vec<Pooled>,
+    pool: Pool,
     uniforms: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     quads: Option<wgpu::Buffer>,
     composites: Option<wgpu::Buffer>,
@@ -299,12 +377,12 @@ impl Renderer {
             white,
             textures: HashMap::new(),
             elements: Vec::new(),
-            pool: Vec::new(),
+            pool: Pool::new(),
             uniforms: None,
             quads: None,
             composites: None,
             generation: 0,
-            cards: Cards::new(device, queue, Output { format: FORMAT, depth: None, samples: 1, encode: false }),
+            cards: Cards::new(device, queue, Output { format: FORMAT, depth: None, samples: 1 }),
             crosshair: None,
         }
     }
@@ -319,6 +397,15 @@ impl Renderer {
     /// document drawn frame after frame.
     pub fn build_off_frame(&mut self) {
         self.cards.build_off_frame();
+    }
+
+    /// `drawn`'s canvases drawn after its texture changes, both taken out of it.
+    pub fn paint(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, drawn: &mut crate::Drawn) -> Painted {
+        let (textures, canvases) = (std::mem::take(&mut drawn.textures), std::mem::take(&mut drawn.canvases));
+        let again: Vec<usize> = canvases.iter().map(|(k, _)| *k).collect();
+        self.update(device, queue, drawn.reset, &textures, canvases);
+        let elements = again.into_iter().filter_map(|k| Some((k, self.elements.get(k)?.clone()))).collect();
+        Painted { reset: drawn.reset, elements, order: std::mem::take(&mut drawn.order) }
     }
 
     /// Applies `textures` (in order), then draws `canvases` into their elements' canvases
@@ -336,6 +423,7 @@ impl Renderer {
             return;
         }
         let mut plan = Plan::default();
+        self.pool.now = Instant::now();
         for (k, canvas) in canvases {
             if self.elements.len() <= k {
                 self.elements.resize_with(k + 1, Element::default);
@@ -345,26 +433,35 @@ impl Renderer {
                 continue;
             };
             let size = (canvas.width, canvas.height);
+            // (One that moved gets textures of its own: those it had may be shown where it was
+            // for a frame more.)
+            if (self.elements[k].x, self.elements[k].y) != (canvas.x, canvas.y) {
+                self.elements[k] = Element::default();
+            }
             for (n, list) in [canvas.normal, canvas.additive, canvas.blur].into_iter().enumerate() {
                 if list.is_empty() {
                     *self.slot(k, n) = None;
                     continue;
                 }
                 self.ensure_target(device, k, n, size);
-                let nodes = parse(&list, size);
-                self.plan_node(device, &mut plan, &nodes, 0, Dest::Element(k, n));
+                plan.canvas(&mut self.pool, &parse(&list, size), Dest::Element(k, n));
             }
             self.elements[k].x = canvas.x;
             self.elements[k].y = canvas.y;
             self.elements[k].solid = canvas.solid;
         }
         self.run(device, queue, plan);
-        for p in &mut self.pool {
-            p.busy = false;
+        self.pool.trim(self.pool.now);
+    }
+
+    /// Lets go the layer textures not used for a while: for the frames no canvas comes in, a
+    /// document that stopped changing or showing keeping its canvases only. Whether some are
+    /// kept yet.
+    pub fn trim(&mut self) -> bool {
+        if !self.pool.layers.is_empty() {
+            self.pool.trim(Instant::now());
         }
-        if self.pool.len() > POOL_KEPT {
-            self.pool.truncate(POOL_KEPT);
-        }
+        !self.pool.layers.is_empty()
     }
 
     fn slot(&mut self, k: usize, n: usize) -> &mut Option<Target> {
@@ -415,87 +512,23 @@ impl Renderer {
         *self.slot(k, n) = Some(Target { texture, view, width, height, generation: self.generation });
     }
 
-    /// A pool texture of at least `width` × `height`, busy until the update ends.
-    fn acquire(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> usize {
-        let (w, h) = (width.max(1).div_ceil(POOL_STEP) * POOL_STEP, height.max(1).div_ceil(POOL_STEP) * POOL_STEP);
-        if let Some(i) = self.pool.iter().position(|p| !p.busy && p.width == w && p.height == h) {
-            self.pool[i].busy = true;
-            return i;
+    /// Makes the pool's textures that were planned but are not there yet.
+    fn make_layers(&mut self, device: &wgpu::Device) {
+        for p in self.pool.layers.iter_mut().filter(|p| p.made.is_none()) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("panorama layer"),
+                size: wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let group = texture_bind(device, &self.texture_layout, &view, &self.sampler);
+            p.made = Some((view, group));
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("panorama layer"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let group = texture_bind(device, &self.texture_layout, &view, &self.sampler);
-        self.pool.push(Pooled { view, group, width: w, height: h, busy: true });
-        self.pool.len() - 1
-    }
-
-    /// The passes drawing node `n` (its layers first) into `into`.
-    fn plan_node(&mut self, device: &wgpu::Device, plan: &mut Plan, nodes: &[Node], n: usize, into: Dest) {
-        let node = &nodes[n];
-        let size = ((node.rect[2] - node.rect[0]).max(1) as u32, (node.rect[3] - node.rect[1]).max(1) as u32);
-        let mut draws: Vec<Draw> = Vec::new();
-        for item in &node.items {
-            match item {
-                Item::Quad(q, tex) => {
-                    let at = plan.quads.len() as u32;
-                    plan.quads.push(*q);
-                    match draws.last_mut() {
-                        Some(Draw::Quads { texture, instances }) if texture == tex && instances.end == at => instances.end = at + 1,
-                        _ => draws.push(Draw::Quads { texture: *tex, instances: at..at + 1 }),
-                    }
-                }
-                Item::Particles(p) => {
-                    draws.push(Draw::Particles(plan.particles.len()));
-                    plan.particles.push((Arc::clone(p), [node.rect[0] as f32, node.rect[1] as f32], size));
-                }
-                Item::Crosshair(c) => {
-                    draws.push(Draw::Crosshair(plan.crosshairs.len()));
-                    plan.crosshairs.push((Arc::clone(c), [node.rect[0], node.rect[1]], size));
-                }
-                Item::Layer(child) => {
-                    let c = &nodes[*child];
-                    let Some(composite) = c.composite else { continue };
-                    let csize = ((c.rect[2] - c.rect[0]).max(1) as u32, (c.rect[3] - c.rect[1]).max(1) as u32);
-                    let layer = self.acquire(device, csize);
-                    self.plan_node(device, plan, nodes, *child, Dest::Pool(layer));
-                    if composite.blur > 0.0 {
-                        let temp = self.acquire(device, csize);
-                        let (tw, th) = (self.pool[layer].width as f32, self.pool[layer].height as f32);
-                        let taps = (composite.blur * 3.0).ceil().min(MAX_TAPS);
-                        for (dir, from, to) in [([1.0, 0.0], layer, temp), ([0.0, 1.0], temp, layer)] {
-                            let uniform = plan.uniforms.len() as u32;
-                            plan.uniforms.push(PassUniform { origin: [0.0; 2], size: [csize.0 as f32, csize.1 as f32], blur: [dir[0], dir[1], composite.blur, taps], texel: [1.0 / tw, 1.0 / th, 0.0, 0.0] });
-                            plan.steps.push(Step::Blur { from, into: to, size: csize, uniform });
-                        }
-                    }
-                    let (tw, th) = (self.pool[layer].width as f32, self.pool[layer].height as f32);
-                    let (m, t) = composite.mask.map_or(([0.0; 4], [0.0; 4]), |(_, m)| ([m[0], m[1], m[2], m[3]], [m[4], m[5], 0.0, 0.0]));
-                    let instance = plan.composites.len() as u32;
-                    plan.composites.push(CompositeInstance {
-                        rect: c.rect.map(|v| v as f32),
-                        tint: composite.tint,
-                        params: [composite.saturation, if composite.mask.is_some() { 1.0 } else { 0.0 }, tw, th],
-                        mask_m: m,
-                        mask_t: t,
-                        clip: composite.clip,
-                        radial: composite.radial.unwrap_or([0.0, 0.0, 0.0, -1.0]),
-                    });
-                    draws.push(Draw::Composite { layer, mask: composite.mask.map(|(id, _)| id), instance, blend: composite.blend });
-                }
-            }
-        }
-        let uniform = plan.uniforms.len() as u32;
-        plan.uniforms.push(PassUniform { origin: [node.rect[0] as f32, node.rect[1] as f32], size: [size.0 as f32, size.1 as f32], blur: [0.0; 4], texel: [0.0; 4] });
-        plan.steps.push(Step::Draw { into, size, uniform, draws });
     }
 
     fn buffer(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Buffer>, bytes: &[u8], usage: wgpu::BufferUsages, label: &str) {
@@ -514,6 +547,7 @@ impl Renderer {
         if plan.steps.is_empty() {
             return;
         }
+        self.make_layers(device);
         Self::buffer(device, queue, &mut self.quads, bytemuck::cast_slice(&plan.quads), wgpu::BufferUsages::VERTEX, "panorama quads");
         Self::buffer(device, queue, &mut self.composites, bytemuck::cast_slice(&plan.composites), wgpu::BufferUsages::VERTEX, "panorama layers");
         let mut uniform_bytes = vec![0u8; plan.uniforms.len() * PASS_STRIDE as usize];
@@ -563,11 +597,11 @@ impl Renderer {
                             }
                             .map(|t| &t.view)
                         }
-                        Dest::Pool(i) => Some(&self.pool[i].view),
+                        Dest::Pool(i) => self.pool.view(i),
                     };
                     (view, *size, *uniform)
                 }
-                Step::Blur { into, size, uniform, .. } => (Some(&self.pool[*into].view), *size, *uniform),
+                Step::Blur { into, size, uniform, .. } => (self.pool.view(*into), *size, *uniform),
             };
             let Some(view) = view else { continue };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -588,7 +622,7 @@ impl Renderer {
             match step {
                 Step::Blur { from, .. } => {
                     pass.set_pipeline(&self.blur_pipeline);
-                    pass.set_bind_group(1, &self.pool[*from].group, &[]);
+                    pass.set_bind_group(1, self.pool.group(*from), &[]);
                     pass.draw(0..3, 0..1);
                 }
                 Step::Draw { draws, .. } => {
@@ -622,7 +656,7 @@ impl Renderer {
                                     LayerBlend::Cut => &self.erase_pipeline,
                                     LayerBlend::Add => &self.add_pipeline,
                                 });
-                                pass.set_bind_group(1, &self.pool[*layer].group, &[]);
+                                pass.set_bind_group(1, self.pool.group(*layer), &[]);
                                 pass.set_bind_group(2, mask, &[]);
                                 pass.set_vertex_buffer(0, composites.slice(..));
                                 pass.draw(0..4, *instance..*instance + 1);
@@ -655,6 +689,95 @@ impl Renderer {
         let (width, height) = (any.width, any.height);
         let read = |t: &Option<Target>| t.as_ref().and_then(|t| read_texture(device, queue, &t.texture));
         Some(ReadBack { x: e.x, y: e.y, width, height, normal: read(&e.normal), additive: read(&e.additive), blur: read(&e.blur) })
+    }
+}
+
+impl Plan {
+    /// The passes drawing a canvas's `nodes` into `into`.
+    fn canvas(&mut self, pool: &mut Pool, nodes: &[Node], into: Dest) {
+        let draws = self.draws(pool, nodes, 0);
+        self.pass(pool, &nodes[0], draws, into);
+    }
+
+    /// What node `n` draws, the passes of its layers planned; their textures are busy until the
+    /// pass drawing it is ([`Plan::pass`]).
+    fn draws(&mut self, pool: &mut Pool, nodes: &[Node], n: usize) -> Vec<Draw> {
+        let node = &nodes[n];
+        let mut draws: Vec<Draw> = Vec::new();
+        for item in &node.items {
+            match item {
+                Item::Quad(q, tex) => {
+                    let at = self.quads.len() as u32;
+                    self.quads.push(*q);
+                    match draws.last_mut() {
+                        Some(Draw::Quads { texture, instances }) if texture == tex && instances.end == at => instances.end = at + 1,
+                        _ => draws.push(Draw::Quads { texture: *tex, instances: at..at + 1 }),
+                    }
+                }
+                Item::Particles(p) => {
+                    draws.push(Draw::Particles(self.particles.len()));
+                    self.particles.push((Arc::clone(p), [node.rect[0] as f32, node.rect[1] as f32], node.size()));
+                }
+                Item::Crosshair(c) => {
+                    draws.push(Draw::Crosshair(self.crosshairs.len()));
+                    self.crosshairs.push((Arc::clone(c), [node.rect[0], node.rect[1]], node.size()));
+                }
+                Item::Layer(child) => {
+                    let c = &nodes[*child];
+                    let Some(composite) = c.composite else { continue };
+                    let layer = self.layer(pool, nodes, *child, composite.blur);
+                    let [tw, th] = pool.size(layer);
+                    let (m, t) = composite.mask.map_or(([0.0; 4], [0.0; 4]), |(_, m)| ([m[0], m[1], m[2], m[3]], [m[4], m[5], 0.0, 0.0]));
+                    let instance = self.composites.len() as u32;
+                    self.composites.push(CompositeInstance {
+                        rect: c.rect.map(|v| v as f32),
+                        tint: composite.tint,
+                        params: [composite.saturation, if composite.mask.is_some() { 1.0 } else { 0.0 }, tw, th],
+                        mask_m: m,
+                        mask_t: t,
+                        clip: composite.clip,
+                        radial: composite.radial.unwrap_or([0.0, 0.0, 0.0, -1.0]),
+                    });
+                    draws.push(Draw::Composite { layer, mask: composite.mask.map(|(id, _)| id), instance, blend: composite.blend });
+                }
+            }
+        }
+        draws
+    }
+
+    /// The passes drawing layer `n`, blurred by `blur`, into a texture of the pool, which it
+    /// gives, busy. The texture is taken once the layers in it are planned: layers one in another
+    /// take turns with two.
+    fn layer(&mut self, pool: &mut Pool, nodes: &[Node], n: usize, blur: f32) -> usize {
+        let draws = self.draws(pool, nodes, n);
+        let size = nodes[n].size();
+        let layer = pool.acquire(size);
+        self.pass(pool, &nodes[n], draws, Dest::Pool(layer));
+        if blur > 0.0 {
+            let temp = pool.acquire(size);
+            let taps = (blur * 3.0).ceil().min(MAX_TAPS);
+            for (dir, from, into) in [([1.0, 0.0], layer, temp), ([0.0, 1.0], temp, layer)] {
+                let [tw, th] = pool.size(from);
+                let uniform = self.uniforms.len() as u32;
+                self.uniforms.push(PassUniform { origin: [0.0; 2], size: [size.0 as f32, size.1 as f32], blur: [dir[0], dir[1], blur, taps], texel: [1.0 / tw, 1.0 / th, 0.0, 0.0] });
+                self.steps.push(Step::Blur { from, into, size, uniform });
+            }
+            pool.release(temp);
+        }
+        layer
+    }
+
+    /// The pass drawing `node`'s `draws` into `into`, the last to read their layers' textures.
+    fn pass(&mut self, pool: &mut Pool, node: &Node, draws: Vec<Draw>, into: Dest) {
+        for draw in &draws {
+            if let Draw::Composite { layer, .. } = draw {
+                pool.release(*layer);
+            }
+        }
+        let size = node.size();
+        let uniform = self.uniforms.len() as u32;
+        self.uniforms.push(PassUniform { origin: [node.rect[0] as f32, node.rect[1] as f32], size: [size.0 as f32, size.1 as f32], blur: [0.0; 4], texel: [0.0; 4] });
+        self.steps.push(Step::Draw { into, size, uniform, draws });
     }
 }
 
@@ -795,4 +918,90 @@ fn parse(cmds: &[Cmd], (width, height): (u32, u32)) -> Vec<Node> {
         }
     }
     nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::kind;
+
+    /// The commands of a drawing written as its quads (digits) in its layers (`(…)`, or `[…]` for
+    /// a blurred one), every layer of one size.
+    fn commands(drawing: &str) -> Vec<Cmd> {
+        let pop = |blur: f32| Cmd::Pop(Composite { tint: [1.0; 4], saturation: 1.0, blur, mask: None, clip: [0.0; 4], radial: None, blend: LayerBlend::Over });
+        drawing
+            .chars()
+            .map(|c| match c {
+                '(' | '[' => Cmd::Push([0, 0, 200, 100]),
+                ')' => pop(0.0),
+                ']' => pop(2.0),
+                quad => Cmd::Quad(Quad::new(kind::FILL, [0.0; 6], [0.0; 4], [quad as u32 as f32; 4], [0.0; 4]), None),
+            })
+            .collect()
+    }
+
+    /// What the canvas holds once `plan`'s passes ran in order, written the same way (a layer as
+    /// `(…)`).
+    fn drawn(plan: &Plan) -> String {
+        let mut held: HashMap<usize, String> = HashMap::new();
+        let mut canvas = String::new();
+        for step in &plan.steps {
+            match step {
+                Step::Blur { from, into, .. } => {
+                    let blurred = held[from].clone();
+                    held.insert(*into, blurred);
+                }
+                Step::Draw { into, draws, .. } => {
+                    let mut out = String::new();
+                    for draw in draws {
+                        match draw {
+                            Draw::Quads { instances, .. } => out.extend(plan.quads[instances.start as usize..instances.end as usize].iter().filter_map(|q| char::from_u32(q.color[0] as u32))),
+                            Draw::Composite { layer, .. } => {
+                                assert!(!matches!(into, Dest::Pool(i) if i == layer), "a pass reads what it draws into");
+                                out += &format!("({})", held[layer]);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match into {
+                        Dest::Pool(i) => _ = held.insert(*i, out),
+                        Dest::Element(..) => canvas = out,
+                    }
+                }
+            }
+        }
+        canvas
+    }
+
+    #[test]
+    fn layers_share_textures_and_each_is_read_as_it_was_drawn() {
+        for (drawing, textures) in [("1(2(3(4(5(6)))))7", 2), ("(1)(2)(3)", 3), ("(1(2)(3))4[5(6)7](8[9])", 4), ("[1[2[3]]]", 2)] {
+            let (mut plan, mut pool) = (Plan::default(), Pool::new());
+            // Twice, as two elements of an update: the second takes no more textures.
+            for _ in 0..2 {
+                plan.canvas(&mut pool, &parse(&commands(drawing), (200, 100)), Dest::Element(0, 0));
+                assert_eq!(drawn(&plan), drawing.replace('[', "(").replace(']', ")"));
+                assert_eq!(pool.layers.len(), textures, "{drawing}");
+            }
+            assert!(pool.layers.iter().all(|p| !p.busy), "{drawing}");
+        }
+    }
+
+    #[test]
+    fn a_texture_goes_to_layers_near_its_size_and_unused_goes_away() {
+        let mut pool = Pool::new();
+        let wide = pool.acquire((250, 100));
+        pool.release(wide);
+        assert_eq!(pool.acquire((100, 90)), wide, "half of it");
+        pool.release(wide);
+        let small = pool.acquire((60, 60));
+        assert_ne!(small, wide, "too big for so little");
+        pool.release(small);
+        assert_ne!(pool.acquire((260, 100)), wide, "too small");
+        let later = pool.now + POOL_KEPT;
+        pool.now = later;
+        pool.acquire((60, 60));
+        pool.trim(later);
+        assert_eq!(pool.layers.iter().map(|p| (p.width, p.height)).collect::<Vec<_>>(), [(64, 64)]);
+    }
 }

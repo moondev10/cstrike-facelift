@@ -237,6 +237,8 @@ pub const TESTED: &[(&str, &str, usize, usize, u32, u64)] = &[
     ("csgo_crosshair", "ps", 0, 0, 0, 0x41785252f0eac9af),
     ("legacy_sniper_scope", "vs", 0, 0, 0, 0x4d09c665e456be16),
     ("legacy_sniper_scope", "ps", 0, 0, 0, 0x571d5affc2d50b25),
+    ("cs_compress_bc7", "cs", 0, 0, 0, 0x7264fa14491c7d97),
+    ("cs_compress_bc7", "cs", 0, 1, 0, 0x10d4a23ba8486547),
 ];
 
 /// Whether shader `shader`'s `stage` module as CS2 compiled it (hash `compiled`) has been checked.

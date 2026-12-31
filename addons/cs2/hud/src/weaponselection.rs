@@ -10,6 +10,7 @@
 //! `AddItem` makes them while it builds the list. The held weapon is selected, the original
 //! menu's pick while it is open. The one embedded in the buy menu (`neverfade`) shows everything.
 
+use crate::econ::Dress;
 use cs2_panorama::tree::Tree;
 
 /// The slots: the primary weapons, the pistols, the knife, the grenades, the bomb.
@@ -41,8 +42,8 @@ pub struct Weapon {
     pub icon: Option<String>,
     /// Its name as shown (a token, `#SFUI_WPNHUD_AK47`, or the text itself).
     pub name: String,
-    /// Its finish (a paint kit, `aa_fade`), whose name follows its own.
-    pub finish: Option<String>,
+    /// Its finish, counter and name tag, which its name tells.
+    pub dress: Dress,
     /// How many (grenades of a kind).
     pub count: i32,
     /// Picked in the open list.
@@ -174,7 +175,7 @@ impl WeaponSelectionView {
                 item.shows = Some((w.name.clone(), w.count));
                 changed |= tree.set_class(item.panel, "weapon-selection-item--selected", selected(w));
                 changed |= tree.set_class(item.panel, "weapon-selection-item--has-multiple", w.count > 1);
-                changed |= tree.set_panel_var(item.panel, "WeaponIcon--name", econ.item_name(&w.name, w.finish.as_deref(), localize));
+                changed |= tree.set_panel_var(item.panel, "WeaponIcon--name", econ.item_name(&w.name, &w.dress, localize));
                 changed |= tree.set_panel_var(item.panel, "WeaponIcon--itemcount", w.count.to_string());
                 if let Some(icon) = item.icon {
                     changed |= tree.set_src(icon, w.icon.as_deref());

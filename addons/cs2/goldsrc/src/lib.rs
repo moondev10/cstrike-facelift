@@ -73,7 +73,7 @@ impl gs_render::HdrResolve for Post {
     }
 
     fn prepare(&self, encoder: &mut wgpu::CommandEncoder, view: &View, size: (u32, u32)) {
-        self.post.prepare(encoder, &camera(view, size));
+        self.post.prepare(encoder, &camera(view, size, view.time));
     }
 
     fn resolve(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView, target: &wgpu::TextureView, _size: (u32, u32), samples: u32) {
@@ -93,9 +93,9 @@ impl gs_render::HdrResolve for Post {
     }
 }
 
-/// The engine's view of a frame of `size` as a CS2 camera.
-pub fn camera(view: &View, size: (u32, u32)) -> cs2_render::Camera {
-    cs2_render::Camera { view_proj: gs_render::camera::view_projection(view, size.0, size.1), eye: view.origin, size, time: view.time }
+/// The engine's view of a frame of `size` as a CS2 camera, `time` its scene's clock.
+pub fn camera(view: &View, size: (u32, u32), time: f64) -> cs2_render::Camera {
+    cs2_render::Camera { view_proj: gs_render::camera::view_projection(view, size.0, size.1), eye: view.origin, size, time }
 }
 
 /// The engine's light at a model as CS2's models take it: its ambient level from all round and
@@ -103,4 +103,14 @@ pub fn camera(view: &View, size: (u32, u32)) -> cs2_render::Camera {
 pub fn model_light(light: &StudioLight) -> cs2_render::models::Light {
     let level = |l: i32| light.color.map(|c| c * l as f32 / 255.0);
     cs2_render::models::Light::even(level(light.ambient), level(light.shade), light.dir)
+}
+
+/// The engine's light on each side of what stands in it (+X, −X, +Y, −Y, +Z, −Z), as the engine
+/// shades a model's faces turned that way.
+pub fn sides_light(light: &StudioLight) -> [[f32; 3]; 6] {
+    std::array::from_fn(|side| {
+        let along = if side % 2 == 0 { light.dir[side / 2] } else { -light.dir[side / 2] };
+        let level = light.level(along) / 255.0;
+        light.color.map(|c| c * level)
+    })
 }

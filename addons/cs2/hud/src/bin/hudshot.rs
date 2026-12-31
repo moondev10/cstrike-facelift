@@ -1,23 +1,25 @@
 //! Draws the CS2 HUD elements into a PNG the size of a screen, to compare with the game.
 //!
 //! `hudshot <out.png> [width height] [--tree] [--kills=N] [--at=SECONDS] [--radar=OVERVIEW]`
-//! (`--spectate`: watching a player; `--specbar`: the spectator bar open):
+//! (`--spectate`: watching a player, `--health=N`: theirs told; `--specbar`: the spectator bar
+//! open; `--death`: killed by one, `--given=N`: hit by the player for that):
 //! a player with a rifle, then a moment later hit, firing and with `N` kills this round, drawn
 //! `SECONDS` after that (mid-animation; 1 by default). `--tree` prints the elements' panels as
 //! laid out. `--radar` shows the radar over an original overview (`.../overviews/<map>.txt`)
 //! with a few teammates and a planted bomb. `--teamselect` shows the team select menu with a
 //! few players, the CTs hovered and a failed join. `--win`, `--alert` and `--hint=TEXT` (`--hint`:
-//! a short one) come with the hit, so the win panel, the alert and the hint animate in. Text is in
-//! `--language=` (`russian`; English by default).
+//! a short one) come with the hit, so the win panel, the alert and the hint animate in.
+//! `--scoreboard` shows the scoreboard, a player muted; with `--mouse=N` the mouse is on it, the
+//! row of player `N` (1 to 7) hovered. Text is in `--language=` (`russian`; English by default).
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use cs2_hud::controllers::{Ammo, HealthAmmo, Kill, Money, ReserveIcon, Team, TeamCounter};
+use cs2_hud::controllers::{Ammo, HealthAmmo, Kill, Money, ReserveIcon, Team, TeamCounter, Watched};
 use cs2_hud::buymenu::{BuyItem, BuyMenu, ItemState};
 use cs2_hud::chat::{Chat, ChatLine};
 use cs2_hud::radar::{MapImage, Radar, RadarBomb, RadarMap, RadarPlayer};
-use cs2_hud::scoreboard::{ScorePlayer, Scoreboard, Status, TeamScore};
+use cs2_hud::scoreboard::{ScorePlayer, Scoreboard, Status, TeamScore, Voice};
 use cs2_panorama::tree::Tree;
 use cs2_hud::worker::{ELEMENTS, State, Views, apply};
 use cs2_panorama::Panorama;
@@ -66,11 +68,12 @@ fn main() -> ExitCode {
 
 fn run(out: &str, (width, height): (u32, u32), kills: usize, at: f64, print: bool) -> Result<(), String> {
     let language = std::env::args().find_map(|a| a.strip_prefix("--language=").map(str::to_owned)).unwrap_or_else(|| "english".to_owned());
+    let number = |name: &str| std::env::args().find_map(|a| a.strip_prefix(&format!("--{name}=")).and_then(|v| v.parse::<i32>().ok()));
     let mut hud = Panorama::load(&language).map_err(|e| e.to_string())?;
     for token in std::env::args().filter_map(|a| a.strip_prefix("--token=").map(str::to_owned)) {
         println!("#{token} = {:?}", hud.text(&token));
     }
-    let mut screen = hud.document(cs2_hud::HUD_LAYOUT, &ELEMENTS, &cs2_hud::SNIPPET_LAYOUTS).map_err(|e| e.to_string())?;
+    let mut screen = hud.document(cs2_hud::HUD_LAYOUT, &ELEMENTS, &cs2_hud::SNIPPET_LAYOUTS, cs2_hud::CSS).map_err(|e| e.to_string())?;
     if screen.elements.iter().any(Option::is_none) {
         return Err("the HUD layout lacks an element's panel".to_owned());
     }
@@ -103,7 +106,7 @@ fn run(out: &str, (width, height): (u32, u32), kills: usize, at: f64, print: boo
         pain: if std::env::args().any(|a| a == "--pain") { [0.0, 0.9, 0.0, 0.6] } else { [0.0; 4] },
         progress: std::env::args().any(|a| a == "--progress").then_some(cs2_hud::progress::Progress { elapsed: 2.3, total: 10.0, kind: cs2_hud::progress::Kind::Defuse }),
         spec_bar: std::env::args().any(|a| a == "--specbar").then(spec_bar),
-        killer: std::env::args().any(|a| a == "--death").then(|| cs2_hud::deathpanel::Killer { name: "Leet".into(), team: Team::Terrorist, agent: None, avatar: Some(steam_avatar(76561197960287930)), item: "ak47".into(), weapon: None, finish: None, health: Some(54), suicide: false }),
+        killer: std::env::args().any(|a| a == "--death").then(|| cs2_hud::deathpanel::Killer { name: "Leet".into(), team: Team::Terrorist, agent: None, avatar: Some(steam_avatar(76561197960287930)), item: "ak47".into(), weapon: None, dress: Default::default(), health: Some(54), taken: cs2_hud::deathpanel::Damage { total: 108, health: 100, hits: 4 }, given: number("given").map_or_else(Default::default, |n| cs2_hud::deathpanel::Damage { total: n, health: n, hits: 3 }), suicide: false }),
         win: None,
         speakers: if std::env::args().any(|a| a == "--voice") { vec!["Gordon".into()] } else { Vec::new() },
         menu: std::env::args().any(|a| a == "--radio").then(|| cs2_hud::radio::lines("\\yRadio Commands\\w\n\n1. \"Cover Me\"\n2. \"You Take the Point\"\n3. \"Hold This Position\"\n\n0. Exit")),
@@ -122,7 +125,7 @@ fn run(out: &str, (width, height): (u32, u32), kills: usize, at: f64, print: boo
     let mut hit = HealthAmmo { health: 73, armor: 92, ammo: rifle(29), kills: kinds.iter().copied().cycle().take(kills).collect(), ..calm.health_ammo.clone() };
     // Spectating a player (`--spectate`): dead, its name and team instead.
     if std::env::args().any(|a| a == "--spectate") {
-        hit = HealthAmmo { active: false, team: Team::Terrorist, spectated: Some("Leet".into()), ..hit };
+        hit = HealthAmmo { active: false, team: Team::Terrorist, spectated: Some(Watched { name: "Leet".into(), health: number("health") }), ..hit };
     }
     // The round's end, a hint, an alert and a pickup come as the event, so they animate in
     // (`--win`, `--hint`, `--alert`, `--pickup`: the AK-47, the list showing as the game shows it
@@ -226,15 +229,17 @@ fn radar(txt: &str) -> Result<Radar, String> {
 }
 
 /// Two teams of a few players each (the local player with a chosen agent, one with a Steam
-/// avatar, a bot, a dead one, the bomb and a kit) and a spectator.
+/// avatar, a bot, a dead one, the bomb and a kit, one muted) and a spectator; a music kit chosen.
 fn scoreboard() -> Scoreboard {
-    let p = |name: &str, team: Option<Team>, kills, deaths, ping, status| ScorePlayer { name: name.to_owned(), team, kills, deaths, ping, bot: false, status, money: None, local: false, ours: false, agent: None, avatar: None, headshots: Some(if kills > 0 { 100 * (kills / 3) / kills } else { 0 }) };
+    let hover = std::env::args().find_map(|a| a.strip_prefix("--mouse=").and_then(|n| n.parse().ok()));
+    let p = |name: &str, team: Option<Team>, kills, deaths, ping, status| ScorePlayer { name: name.to_owned(), team, kills, deaths, ping, bot: false, status, money: None, local: false, ours: false, agent: None, avatar: None, headshots: Some(if kills > 0 { 100 * (kills / 3) / kills } else { 0 }), voice: None };
+    let voice = |player, muted| Some(Voice { player, muted });
     let mut players = vec![
         ScorePlayer { local: true, money: Some(4350), agent: Some("customplayer_ctm_st6_variante".to_owned()), ..p("Player", Some(Team::Ct), 12, 4, 23, Status::None) },
-        ScorePlayer { ours: true, avatar: Some(steam_avatar(76561197960287930)), ..p("Gordon", Some(Team::Ct), 7, 8, 41, Status::Defuser) },
-        p("Barney <3", Some(Team::Ct), 3, 9, 77, Status::Dead),
-        p("Leet", Some(Team::Terrorist), 15, 6, 52, Status::Bomb),
-        p("Phoenix", Some(Team::Terrorist), 5, 10, 33, Status::None),
+        ScorePlayer { ours: true, avatar: Some(steam_avatar(76561197960287930)), voice: voice(2, false), ..p("Gordon", Some(Team::Ct), 7, 8, 41, Status::Defuser) },
+        ScorePlayer { voice: voice(3, false), ..p("Barney <3", Some(Team::Ct), 3, 9, 77, Status::Dead) },
+        ScorePlayer { voice: voice(4, true), ..p("Leet", Some(Team::Terrorist), 15, 6, 52, Status::Bomb) },
+        ScorePlayer { voice: voice(5, false), ..p("Phoenix", Some(Team::Terrorist), 5, 10, 33, Status::None) },
         p("Guerilla", Some(Team::Terrorist), 0, 2, 102, Status::Dead),
         p("HLTV", None, 0, 0, 5, Status::None),
     ];
@@ -247,8 +252,10 @@ fn scoreboard() -> Scoreboard {
         server: "Counter-Strike 1.6 Server".to_owned(),
         map: "de_dust2".to_owned(),
         game_time: "12:34".to_owned(),
-        mouse: None,
+        music_kit: Some("skog_01".to_owned()),
+        mouse: hover.map(|_| (0.0, 0.0)),
         wheel: 0,
+        hover,
         timeline: {
             use cs2_hud::scoreboard::{RoundEnd, RoundResult, Timeline};
             let ends = [RoundEnd::Elimination, RoundEnd::Bomb, RoundEnd::Defuse, RoundEnd::Time, RoundEnd::Rescue];
@@ -310,7 +317,7 @@ fn counter_players() -> Vec<cs2_hud::controllers::CounterPlayer> {
 /// with `open` (`--bombzone`: the bomb in a bomb zone), the AK-47 not yet owned `before_pickup`.
 fn weapon_selection(open: bool, before_pickup: bool) -> cs2_hud::weaponselection::WeaponSelection {
     use cs2_hud::weaponselection::{Weapon, WeaponSelection};
-    let weapon = |slot, icon: &str, name: &str, count, picked| Weapon { slot, icon: Some(format!("panorama/images/icons/equipment/{icon}.vsvg")), name: name.to_owned(), finish: None, count, picked, held: picked };
+    let weapon = |slot, icon: &str, name: &str, count, picked| Weapon { slot, icon: Some(format!("panorama/images/icons/equipment/{icon}.vsvg")), name: name.to_owned(), dress: Default::default(), count, picked, held: picked };
     WeaponSelection {
         weapons: vec![
             weapon(0, "ak47", "#SFUI_WPNHUD_AK47", if before_pickup { 0 } else { 1 }, !before_pickup),

@@ -15,12 +15,13 @@ struct Frame {
     sun_color: vec4<f32>,
     // The light around where no probe volume reaches: dot(row, (n, 1)) per channel.
     ambient: array<vec4<f32>, 3>,
-    // xy: the lightmap UVs' scale; z: the probe volumes; w: 0.
+    // xy: the lightmap UVs' scale; z: the probe volumes; w: a GoldSrc map's light style 0 in the
+    // lightmaps' light (`style_lit`; 1 as baked).
     counts: vec4<f32>,
     // CS2's cubemap fog (its view constants): [−start / span, 1 / span, the mip's fade with the
     // fog, falloff exponent] [height offset, height scale, height exponent, the sky's last mip]
-    // [nearest distance², height limit, height sign, most opacity] [the sky's brightness, on, 0,
-    // 0]
+    // [nearest distance², height limit, height sign, most opacity] [its sky's brightness, on,
+    // the sky's own as water mirrors it, 0]
     fog: array<vec4<f32>, 4>,
     // The water's mirror: [its height, 1 drawing the mirrored map (what is under the water
     // dropped, the light left linear), 1 with the reflection drawn this frame, 0].
@@ -40,7 +41,7 @@ struct Frame {
     // client.dll's per-view constants for wet surfaces (view attributes, their defaults without
     // weather): [rain, ripples, the ripples' turn, wetness]
     weather: vec4<f32>,
-    // [the wetness's drying (0), `r_csgo_microshadowing`, 0, 0]
+    // [the wetness's drying (0), `r_csgo_microshadowing`, the engine's dynamic lights, 0]
     view: vec4<f32>,
     // The world's wind (client.dll's per-view csgo constants +272, +288.x): xyz towards, w its
     // strength.
@@ -104,6 +105,21 @@ struct EnvMap {
 @group(0) @binding(14) var foliage_noise: texture_3d<f32>;
 @group(0) @binding(15) var trilinear_wrap: sampler;
 
+// A dynamic light of a GoldSrc map's engine (`dlights.rs`'s `DynamicLight`): xyz where, w how
+// far it reaches; the level (`LightCurve`) of each unit of its reach, w the least it shows.
+struct DynamicLight {
+    origin: vec4<f32>,
+    color: vec4<f32>,
+}
+
+// The frame's (`frame.view.z` of them), with `LightCurve`'s white.
+struct DynamicLights {
+    white: vec4<f32>,
+    lights: array<DynamicLight, 32>,
+}
+
+@group(0) @binding(16) var<uniform> dynamic_lights: DynamicLights;
+
 // The sky's light at each pixel (drawn by CS2's sky shader before the frame's pass).
 @group(3) @binding(0) var sky_light: texture_2d<f32>;
 
@@ -121,6 +137,11 @@ struct VertexIn {
     @location(10) env: u32,
     @location(11) uv2: vec2<f32>,
     @location(12) vcolor: vec4<f32>,
+    // How far the instance's scrolling surfaces' textures have moved (uv2.x: the U for each
+    // unit of it).
+    @location(13) scroll: f32,
+    // How much nearer than it is the instance is drawn (clip space z).
+    @location(14) lift: f32,
 }
 
 // Each module declares its own `VertexOut` (its own varyings), with at least these, which the
@@ -146,6 +167,7 @@ fn to_world(v: VertexIn) -> mat4x4<f32> {
 fn placed(v: VertexIn, m: mat4x4<f32>, world: vec3<f32>) -> VertexOut {
     var out: VertexOut;
     out.clip = frame.view_proj * vec4(world, 1.0);
+    out.clip.z -= v.lift;
     out.world = world;
     out.normal = normalize((m * vec4(v.normal, 0.0)).xyz);
     out.normal_c = out.normal;
@@ -416,6 +438,43 @@ fn lights_at(p: vec3<f32>, brdf: Brdf, shadow_texel: vec4<f32>) -> Lit {
     return out;
 }
 
+// How far (units) a light on a surface, or behind it, is lifted off it for the surface's relief
+// to stand out in its light, and how far behind it a light still shows on it (the engine's
+// lights light both sides of a wall) [INFERENCE: both chosen by eye, as is how strongly the
+// relief shows below].
+const DYNAMIC_LIFT: f32 = 32.0;
+const DYNAMIC_BEHIND: f32 = 16.0;
+
+// What the engine's dynamic lights add at `p` of a surface (its vertex normal `vn`, its shading
+// one `n`) where `there` is the light on it: each reaches as in `R_AddDynamicLights` (its radius
+// less how far the surface's plane is from it and how far along the plane `p` is), the surface's
+// relief facing it more or less; their levels summed with the light there as the engine sums
+// them (`LightCurve::added`).
+fn dynamic_light(p: vec3<f32>, vn: vec3<f32>, n: vec3<f32>, there: vec3<f32>) -> vec3<f32> {
+    let count = u32(frame.view.z);
+    if count == 0u {
+        return vec3(0.0);
+    }
+    var level = vec3(0.0);
+    for (var i = 0u; i < count; i++) {
+        let l = dynamic_lights.lights[i];
+        let to = l.origin.xyz - p;
+        let off = dot(to, vn);
+        let reach = l.origin.w - abs(off) - length(to - vn * off);
+        if reach <= l.color.w || off <= -DYNAMIC_BEHIND {
+            continue;
+        }
+        let towards = normalize(to + vn * max(DYNAMIC_LIFT - off, 0.0));
+        let relief = clamp(dot(n, towards) / max(dot(vn, towards), 0.2), 0.0, 2.0);
+        level += l.color.rgb * (reach * relief * smoothstep(-DYNAMIC_BEHIND, 0.0, off));
+    }
+    if all(level == vec3(0.0)) {
+        return vec3(0.0);
+    }
+    let white = dynamic_lights.white.rgb;
+    return max(curve_light(curve_level(there / white) + level) * white - there, vec3(0.0));
+}
+
 // A point or direction in environment map `e`'s own space.
 fn env_point(e: EnvMap, p: vec4<f32>) -> vec3<f32> {
     return vec3(dot(e.to_local[0], p), dot(e.to_local[1], p), dot(e.to_local[2], p));
@@ -558,8 +617,22 @@ struct Baked {
     dir: vec3<f32>,
 }
 
+// The baked light `light` at lightmap `uv` of a surface facing `n` under the map's light style 0
+// (`frame.counts.w`): up to its normal, that share of it; past it, the style's value, which
+// brightens it as the engine does the light on the surface with its sun, up to white.
+fn style_lit(light: vec3<f32>, uv: vec2<f32>, n: vec3<f32>) -> vec3<f32> {
+    let value = frame.counts.w;
+    if value <= 1.0 {
+        return light * value;
+    }
+    let reached = baked_visibility(textureSampleLevel(baked_shadows, clamp_linear, uv, 0.0), frame.sun_dir.w);
+    let sun = frame.sun_color.rgb * (max(dot(n, frame.sun_dir.xyz), 0.0) * reached);
+    let level = curve_level((light + sun) / dynamic_lights.white.rgb);
+    return light * (curve_light(level * value) + 1e-6) / (curve_light(level) + 1e-6);
+}
+
 fn baked_light(uv: vec2<f32>, vn: vec3<f32>, world: vec3<f32>, tn: vec3<f32>) -> Baked {
-    let irr = textureSample(irradiance, clamp_linear, uv).rgb;
+    let irr = style_lit(textureSample(irradiance, clamp_linear, uv).rgb, uv, vn);
     if frame.lighting.z < 0.5 {
         return Baked(irr, vec3(0.0, 0.0, 1.0));
     }
@@ -754,6 +827,7 @@ fn shade(in: VertexOut, front: bool, s: Shaded) -> Shading {
     out.direct += lit.diffuse;
     out.highlights += lit.specular;
     out.transmitted += lit.transmitted;
+    out.direct += dynamic_light(in.world, vn, s.normal, baked + out.direct);
     if !s.indirect {
         out.baked = baked * ao;
         out.highlights = vec3(0.0);

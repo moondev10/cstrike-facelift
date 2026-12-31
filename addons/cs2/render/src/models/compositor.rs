@@ -2,16 +2,20 @@
 //! composite shader (`csgo_customweapon`, the glove compositor …) read from
 //! `shaders_vulkan_dir.vpk`, its static combo picked by the material's features, its constants
 //! derived from the material's parameters by the shader's own expressions, drawn over the
-//! texture's square in screen space; a mip chain is filtered down from the result.
+//! texture's square in screen space; a mip chain is filtered down from the result, and the whole
+//! made BC7 by CS2's own compressor ([`crate::compress`]). A texture made of the same is made
+//! once while a model shows it (CS2's cache of composite materials, by their hash).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Weak};
 
 use cs2_assets::spirv::BindingKind;
 use cs2_assets::{read_resource, texture};
 
 use super::Loader;
 use super::composite::{Bag, Generator, Prop, Tex};
+use crate::compress::Compressor;
 use crate::vfx::{Combos, Library, Pipe, Samplers, Shader, Target};
 
 /// Generated textures are stored sRGB (CS2's targets are; data passes linearise their output)
@@ -29,10 +33,27 @@ const SAMPLER_STATES: &[&str] = &["AddressU", "AddressV", "AddressW", "Filter", 
 /// nothing, so their style decides.
 const COLOUR_PATTERN_STYLES: &[i64] = &[6, 7, 8];
 
+/// A texture made here, for as long as the models showing it hold it: what it was made of
+/// ([`Compositor::key`]) and itself.
+#[derive(Debug)]
+pub struct Made {
+    key: u64,
+    texture: wgpu::Texture,
+}
+
 pub struct Compositor {
     library: Library,
     pipes: HashMap<(String, usize, usize), Option<Arc<Pipe>>>,
-    generated: Vec<wgpu::Texture>,
+    generated: Vec<Arc<Made>>,
+    /// Those of them the model being loaded shows.
+    shown: Vec<Arc<Made>>,
+    /// Those models show, by what they were made of: a gun in the hands and the same gun in the
+    /// world wear one skin.
+    alive: HashMap<u64, Weak<Made>>,
+    /// CS2's compressor, made with the first texture (`Some(None)`: there is none).
+    compressor: Option<Option<Compressor>>,
+    /// The texture the last was drawn in, for the next of its size.
+    scratch: Option<wgpu::Texture>,
     /// Textures generated so far (names the diagnostic dumps).
     made: usize,
     blits: Option<[wgpu::RenderPipeline; 2]>,
@@ -50,18 +71,129 @@ impl Default for Compositor {
 impl Compositor {
     /// CS2's shaders; without them nothing is generated (skins keep the plain textures).
     pub fn new() -> Self {
-        Self { library: Library::new(), pipes: HashMap::new(), generated: Vec::new(), made: 0, blits: None, samplers: Samplers::default(), averages: HashMap::new() }
+        Self {
+            library: Library::new(),
+            pipes: HashMap::new(),
+            generated: Vec::new(),
+            shown: Vec::new(),
+            alive: HashMap::new(),
+            compressor: None,
+            scratch: None,
+            made: 0,
+            blits: None,
+            samplers: Samplers::default(),
+            averages: HashMap::new(),
+        }
     }
 
     /// Generated texture `id`, read as sRGB colour or as stored.
-    pub fn view(&self, id: usize, srgb: bool) -> Option<wgpu::TextureView> {
-        let t = self.generated.get(id)?;
-        Some(t.create_view(&wgpu::TextureViewDescriptor { format: Some(if srgb { FORMAT } else { LINEAR }), ..Default::default() }))
+    fn view(&self, id: usize, srgb: bool) -> Option<wgpu::TextureView> {
+        let texture = &self.generated.get(id)?.texture;
+        let stored = texture.format();
+        let format = if srgb { stored.add_srgb_suffix() } else { stored.remove_srgb_suffix() };
+        Some(texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() }))
     }
 
-    /// Drops the generated textures (a new loadout makes its own).
+    /// [`Compositor::view`] for a material of the model being loaded.
+    pub(super) fn show(&mut self, id: usize, srgb: bool) -> Option<wgpu::TextureView> {
+        let made = self.generated.get(id)?;
+        if !self.shown.iter().any(|s| Arc::ptr_eq(s, made)) {
+            self.shown.push(Arc::clone(made));
+        }
+        self.view(id, srgb)
+    }
+
+    /// The textures the model loaded shows, for it to hold.
+    pub(super) fn shown(&mut self) -> Vec<Arc<Made>> {
+        std::mem::take(&mut self.shown)
+    }
+
+    /// The texture made of `key` already, while a model shows it, among the generated ones; its
+    /// id.
+    fn again(&mut self, key: u64) -> Option<usize> {
+        let made = self.alive.get(&key)?.upgrade()?;
+        self.generated.push(made);
+        Some(self.generated.len() - 1)
+    }
+
+    /// `texture`, made of `key`, among the generated ones; its id.
+    fn keep(&mut self, key: u64, texture: wgpu::Texture) -> usize {
+        let made = Arc::new(Made { key, texture });
+        self.alive.insert(key, Arc::downgrade(&made));
+        self.generated.push(made);
+        self.generated.len() - 1
+    }
+
+    /// What `param`'s texture `size` across is made of: the shader and the material's
+    /// properties, a texture made here by what that was made of.
+    fn key(&self, bag: &Bag, size: u32, param: &str) -> u64 {
+        let mut h = DefaultHasher::new();
+        (&bag.shader, size, param).hash(&mut h);
+        for (name, value) in &bag.props {
+            (name, std::mem::discriminant(value)).hash(&mut h);
+            match value {
+                Prop::Int(i) => i.hash(&mut h),
+                Prop::Bool(b) => b.hash(&mut h),
+                Prop::Float(f) => f.map(f32::to_bits).hash(&mut h),
+                Prop::Text(t) => t.hash(&mut h),
+                Prop::Texture(texture) => {
+                    std::mem::discriminant(texture).hash(&mut h);
+                    match texture {
+                        Tex::Resource(path) | Tex::Color(path) => path.hash(&mut h),
+                        Tex::Generated(id) => self.generated.get(*id).map(|m| m.key).hash(&mut h),
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// `texture`, drawn whole, as a material is to have it: made BC7, `texture` the next one's to
+    /// be drawn in; itself where nothing compresses it.
+    fn finished(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, param: &str, texture: wgpu::Texture) -> wgpu::Texture {
+        match self.compressor.get_or_insert_with(|| Compressor::new(device)) {
+            Some(compressor) => {
+                let compressed = compressor.compress(device, queue, param, &texture);
+                self.scratch = Some(texture);
+                compressed
+            }
+            None => texture,
+        }
+    }
+
+    /// A texture of `width` × `height` sRGB pixels (RGBA) made elsewhere, its mips filtered down,
+    /// among the generated ones; its id.
+    pub fn insert(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, rgba: &[u8]) -> usize {
+        let key = {
+            let mut h = DefaultHasher::new();
+            (width, height, rgba).hash(&mut h);
+            h.finish()
+        };
+        if let Some(id) = self.again(key) {
+            return id;
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cs2 made texture"),
+            size,
+            mip_level_count: size.max_mips(wgpu::TextureDimension::D2),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[LINEAR],
+        });
+        queue.write_texture(texture.as_image_copy(), rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) }, size);
+        self.mips(device, queue, &texture, true);
+        self.keep(key, texture)
+    }
+
+    /// Drops the generated textures no model holds, and what they were drawn in.
     pub fn clear(&mut self) {
         self.generated.clear();
+        self.shown.clear();
+        self.scratch = None;
+        self.alive.retain(|_, made| made.strong_count() > 0);
     }
 
     fn shader(&mut self, name: &str) -> Option<Arc<Shader>> {
@@ -83,7 +215,7 @@ impl Compositor {
         if let Some(p) = self.pipes.get(&key) {
             return p.clone();
         }
-        let target = Target { format: Some(FORMAT), blend: None, write: wgpu::ColorWrites::ALL, extra: Vec::new(), topology: wgpu::PrimitiveTopology::TriangleList, cull: None, depth: None, samples: 1, encode: false, unfilterable: &[] };
+        let target = Target { format: Some(FORMAT), blend: None, write: wgpu::ColorWrites::ALL, extra: Vec::new(), topology: wgpu::PrimitiveTopology::TriangleList, cull: None, depth: None, samples: 1, unfilterable: &[] };
         // One vertex buffer, the inputs in location order.
         let vertex = |reflected: &[cs2_assets::spirv::Input]| {
             let mut offset = 0;
@@ -169,11 +301,16 @@ impl Generator for Gpu<'_, '_> {
         let name = bag.shader.trim_end_matches(".vfx").to_owned();
         let Loader { device, queue, vpk, textures, compositor } = &mut *self.l;
         let (device, queue, vpk) = (*device, *queue, *vpk);
+        let size = resolution.max(1);
+        let key = compositor.key(bag, size, param);
+        if let Some(id) = compositor.again(key) {
+            log::debug!("CS2 skin: {param} of {name} at {size}² is made already");
+            return Some(id);
+        }
         let shader = compositor.shader(&name)?;
         let features: Vec<i64> = shader.features.combos.iter().map(|f| bag.int(&f.name).unwrap_or(0)).collect();
         let combos = (shader.vs.combo(&features)?, shader.ps.combo(&features)?);
         let pipe = compositor.pipe(device, &name, &shader, combos)?;
-        let size = resolution.max(1);
         let colour_pattern = bag.int("F_PAINT_STYLE").is_some_and(|s| COLOUR_PATTERN_STYLES.contains(&s));
         let mut params: Vec<(String, [f32; 4])> = bag.props.iter().filter_map(|(k, v)| Some((k.clone(), v.number()?))).collect();
         for (k, v) in &bag.props {
@@ -229,8 +366,8 @@ impl Generator for Gpu<'_, '_> {
                                 textures.solid_cube(device, queue, fallback)
                             } else {
                                 match source {
-                                    Some(Prop::Texture(Tex::Resource(path))) => textures.get(device, queue, vpk, path, srgb),
-                                    Some(Prop::Texture(Tex::Color(path))) => textures.get(device, queue, vpk, path, true),
+                                    Some(Prop::Texture(Tex::Resource(path))) => textures.lend(device, queue, vpk, path, srgb),
+                                    Some(Prop::Texture(Tex::Color(path))) => textures.lend(device, queue, vpk, path, true),
                                     Some(Prop::Texture(Tex::Generated(id))) => compositor.view(*id, srgb),
                                     _ => None,
                                 }
@@ -271,16 +408,17 @@ impl Generator for Gpu<'_, '_> {
             }
         }
         let vertex_buffer = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some(&name), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
-        let mips = 32 - size.leading_zeros();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(param),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[LINEAR],
+        let texture = compositor.scratch.take().filter(|t| t.width() == size).unwrap_or_else(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(param),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 32 - size.leading_zeros(),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[LINEAR],
+            })
         });
         let target = texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() });
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -311,9 +449,9 @@ impl Generator for Gpu<'_, '_> {
         compositor.mips(device, queue, &texture, param == "g_tColor");
         compositor.made += 1;
         dump(device, queue, &texture, &format!("{:03}_{name}_{param}.tga", compositor.made));
-        compositor.generated.push(texture);
+        let texture = compositor.finished(device, queue, param, texture);
         log::debug!("CS2 skin: {param} generated with {name} {combos:?} at {size}²");
-        Some(compositor.generated.len() - 1)
+        Some(compositor.keep(key, texture))
     }
 }
 
